@@ -8,6 +8,8 @@ vi.mock('../src/components/FAQ', () => ({ FAQIcon: () => null }))
 const POLL_INTERVAL_MS = 3000
 const PREVIEW_DEBOUNCE_MS = 400
 const NEW_ADDRESS = '10.0.0.113'
+// Раннер CI в разы медленнее рабочей машины: секунды по умолчанию на первую отрисовку не хватает
+const WAIT = { timeout: 5000 }
 
 const COUNTDOWN = /откат через \d+ с/
 const CANCEL = 'Отменить (откатить)'
@@ -83,12 +85,12 @@ async function addAddressToSecondCard() {
   })
   render(<NetworkAddressesCard serverId={5} />)
 
-  fireEvent.click(await screen.findByRole('button', { name: /Добавить IP/ }))
+  fireEvent.click(await screen.findByRole('button', { name: /Добавить IP/ }, WAIT))
   fireEvent.change(screen.getByRole('combobox'), { target: { value: 'enp2s0' } })
   fireEvent.change(screen.getByPlaceholderText(/203\.0\.113\.10/), { target: { value: `${NEW_ADDRESS}/24` } })
   await act(() => vi.advanceTimersByTimeAsync(PREVIEW_DEBOUNCE_MS + 100))
   fireEvent.click(screen.getByRole('button', { name: 'Применить' }))
-  await screen.findByText(COUNTDOWN)
+  await screen.findByText(COUNTDOWN, {}, WAIT)
 }
 
 describe('Адрес на второй карте: ответы через свою карту включаются сами', () => {
@@ -122,7 +124,7 @@ describe('Адрес на второй карте: ответы через св�
     })
     await nextPoll()
 
-    expect(await screen.findByText(AUTO_ON)).toBeTruthy()
+    expect(await screen.findByText(AUTO_ON, {}, WAIT)).toBeTruthy()
     expect(screen.getByRole('button', { pressed: true })).toBeTruthy()
     expect(screen.queryByText(REPLIES_VIA_MAIN)).toBeNull()
   })
@@ -139,7 +141,7 @@ describe('Адрес на второй карте: ответы через св�
     })
     await nextPoll()
 
-    expect(await screen.findByText(AUTO_FAILED)).toBeTruthy()
+    expect(await screen.findByText(AUTO_FAILED, {}, WAIT)).toBeTruthy()
     expect(screen.getByRole('button', { pressed: false })).toBeTruthy()
     expect(screen.getByText(REPLIES_VIA_MAIN)).toBeTruthy()
   })
@@ -150,7 +152,7 @@ describe('Адрес на второй карте: ответы через св�
     nodeState = network({ added: true, routingOn: true, job: job({ phase: 'done', status: 'confirmed' }) })
     await nextPoll()
 
-    expect(await screen.findByText(/Подтверждено — адреса закреплены/)).toBeTruthy()
+    expect(await screen.findByText(/Подтверждено — адреса закреплены/, {}, WAIT)).toBeTruthy()
     expect(screen.queryByText(AUTO_ON)).toBeNull()
     expect(screen.queryByText(AUTO_FAILED)).toBeNull()
   })
