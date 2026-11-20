@@ -25,6 +25,10 @@ routes.list на пропавшей карте не роняет ни самол
 Третий — опущенная карта: транзакция поднимает её вместе с адресом и шлюзом,
 откат опускает обратно, restore-runtime поднимает после «перезагрузки», снятие
 последнего адреса опускает карту, а откат этого снятия возвращает и линк, и адрес.
+Четвёртый — карта, которую облако после полного выключения вернуло под другим
+именем: restore-runtime и цикл самолечения находят её по MAC, переписывают списки
+и поднимают; при двух картах с этим MAC и при виртуальном интерфейсе с ним списки
+не трогаются.
 """
 
 import shutil
@@ -295,6 +299,98 @@ grep -qx eth1 "$STATE/links.list" || fail "rollback did not return links.list"
 echo "LINK OK"
 """
 
+# Облако подключило карту к работающей ВМ (слот горячего подключения, enp6s0), а
+# после полного выключения собрало ВМ заново — та же карта вернулась как enp2s0.
+# У dummy-карт нет device/, «настоящие» подсовываются через EXTRA_IPS_SYS_NET.
+RENAME_SCENARIO = r"""
+set -u
+SCRIPT="$1"
+export EXTRA_IPS_STATE_DIR="$(mktemp -d)"
+export EXTRA_IPS_SYS_NET="$(mktemp -d)"
+STATE="$EXTRA_IPS_STATE_DIR"
+fail() { echo "FAIL: $*"; exit 1; }
+mark_physical() { mkdir -p "$EXTRA_IPS_SYS_NET/$1/device"; }
+
+mount -t sysfs sysfs /sys || fail "cannot mount sysfs"
+ip link add eth0 type dummy && ip link set eth0 up
+ip addr add 10.0.0.2/24 dev eth0
+ip route add default via 10.0.0.1 dev eth0
+ip link add enp6s0 type dummy
+mark_physical eth0
+mark_physical enp6s0
+MAC=$(cat /sys/class/net/enp6s0/address)
+
+b64() { printf '%s' "$1" | base64 -w0; }
+NL='
+'
+printf 'TX_ID=20260925-150000-aaaa\nIFACE=enp6s0\nBACKEND=fallback\nDETAIL=x\nTIMEOUT=30\nADD=8.8.4.4/32\nREMOVE=\nPROTECTED=10.0.0.2\nMANAGED_B64=%s\nROUTES_B64=%s\nSUPPRESSED_B64=\nLINKS_B64=%s\nLINK=up\n' \
+    "$(b64 "enp6s0 8.8.4.4/32$NL")" "$(b64 "enp6s0 8.8.4.4 8.8.4.1 1001$NL")" "$(b64 "enp6s0$NL")" \
+    | bash "$SCRIPT" apply >/dev/null || fail "apply"
+bash "$SCRIPT" confirm 20260925-150000-aaaa >/dev/null || fail "confirm"
+grep -qx "enp6s0 $MAC" "$STATE/nics.list" || fail "the MAC of the card is not remembered"
+
+link_up() { ip -o link show dev "$1" 2>/dev/null | grep -qE '<([^>]*,)?UP(,[^>]*)?>'; }
+has_addr() { ip addr show dev "$1" 2>/dev/null | grep -q "8.8.4.4/32"; }
+routed() { ip route get 8.8.8.8 from 8.8.4.4 2>/dev/null | grep -q "via 8.8.4.1 dev $1"; }
+lists_name() {
+    grep -qx "$1" "$STATE/links.list" && grep -qx "$1 8.8.4.4/32" "$STATE/managed.list" \
+        && grep -qx "$1 8.8.4.4 8.8.4.1 1001" "$STATE/routes.list" && grep -qx "$1 $MAC" "$STATE/nics.list"
+}
+# cold_start <old> <new>: the card comes back bare, the kernel remembers nothing
+cold_start() {
+    ip link set "$1" down
+    ip addr flush dev "$1"
+    ip link set "$1" name "$2"
+    mv "$EXTRA_IPS_SYS_NET/$1" "$EXTRA_IPS_SYS_NET/$2"
+    while ip rule del priority 1000 2>/dev/null; do :; done
+    while ip rule del priority 999 2>/dev/null; do :; done
+    ip route flush table 1001 2>/dev/null
+}
+works_as() {
+    link_up "$1" || fail "$1 was not brought up"
+    has_addr "$1" || fail "$1 did not get the address back"
+    routed "$1" || fail "the gateway route does not go through $1"
+    lists_name "$1" || fail "the lists do not name $1"
+}
+
+cold_start enp6s0 enp2s0
+bash "$SCRIPT" restore-runtime || fail "restore-runtime after the first power cycle"
+works_as enp2s0
+grep -q enp6s0 "$STATE"/*.list && fail "the old name is still in the lists"
+
+cold_start enp2s0 enp7s0
+out=$(bash "$SCRIPT" sync-runtime) || fail "self-heal after a rename"
+printf '%s\n' "$out" | grep -qx "NICS_RENAMED=1" || fail "self-heal did not report the rename: $out"
+works_as enp7s0
+bash "$SCRIPT" sync-runtime | grep -qx "NICS_RENAMED=0" || fail "idle self-heal renames again"
+
+# Two real cards with this MAC: nothing tells which one is ours
+cold_start enp7s0 enp3s0
+ip link add twin0 address "$MAC" type dummy
+mark_physical twin0
+bash "$SCRIPT" restore-runtime || fail "restore-runtime with an ambiguous MAC"
+lists_name enp7s0 || fail "the lists followed an ambiguous MAC"
+link_up enp3s0 && fail "a card with an ambiguous MAC was brought up"
+
+# The card is detached, and a virtual interface carries its MAC (a VLAN or a bond
+# takes the MAC of the card under it): that is not the card
+ip link del twin0
+ip link del enp3s0
+rm -r "$EXTRA_IPS_SYS_NET/twin0" "$EXTRA_IPS_SYS_NET/enp3s0"
+ip link add virt0 address "$MAC" type dummy
+bash "$SCRIPT" restore-runtime || fail "restore-runtime with only a virtual interface left"
+lists_name enp7s0 || fail "the lists followed a virtual interface"
+link_up virt0 && fail "a virtual interface was brought up as the card"
+
+# The card is attached again and is the only one with its MAC
+ip link del virt0
+ip link add enp9s0 address "$MAC" type dummy
+mark_physical enp9s0
+bash "$SCRIPT" restore-runtime || fail "restore-runtime after the card is back"
+works_as enp9s0
+echo "RENAME OK"
+"""
+
 
 def netns_available() -> bool:
     if sys.platform == "win32" or not shutil.which("unshare"):
@@ -327,6 +423,12 @@ class GatewayRoutesNetnsTest(unittest.TestCase):
         code, output = run_in_netns(LINK_SCENARIO)
         self.assertEqual(code, 0, output)
         self.assertIn("LINK OK", output)
+
+    @unittest.skipUnless(netns_available(), "needs Linux with unprivileged user and network namespaces")
+    def test_card_renamed_by_a_power_cycle_is_found_by_mac(self):
+        code, output = run_in_netns(RENAME_SCENARIO)
+        self.assertEqual(code, 0, output)
+        self.assertIn("RENAME OK", output)
 
     @unittest.skipUnless(netns_available() and shutil.which("nsenter") and shutil.which("ping"),
                          "needs user/network namespaces, nsenter and ping")
