@@ -12,6 +12,10 @@ INLINE_WAIT_SECONDS и отдаёт снимок; дальше UI поллит �
 Удаление адреса хостера нода делает поверх его конфига: адрес снимается с
 интерфейса и снимается снова, когда конфиг хостера его вернёт. Такой адрес
 можно вернуть (`restore`) — нода перестаёт его снимать.
+
+После подтверждения панель сама включает «Ответы через свою карту», если новый
+адрес стоит на второй карте без своего шлюза: иначе он молчит, пока оператор
+не найдёт переключатель.
 """
 
 import asyncio
@@ -34,7 +38,7 @@ from app.services.http_client import (
     node_auth_headers,
 )
 from app.services.net_utils import host_to_ip
-from app.services.network_addresses import AddressSpec
+from app.services.network_addresses import AddressFamily, AddressSpec
 from app.services.reserved_ports_sync import _version_tuple
 
 logger = logging.getLogger(__name__)
@@ -53,6 +57,8 @@ STATE_TIMEOUT_SECONDS = 10.0
 # Не больше proxy_read_timeout у location /api/system/network/ на ноде (тест-инвариант)
 APPLY_TIMEOUT_SECONDS = 180.0
 CONTROL_TIMEOUT_SECONDS = 20.0
+# Проход по картам и `systemctl enable --now` на хосте ноды — секунды; nginx панели режет /api/ на 60 с
+NIC_ROUTING_TIMEOUT_SECONDS = 30.0
 CONFIRM_POLL_INTERVAL_SEC = 3.0
 # apply повторяется, пока соединение с нодой не открывается: запрос не ушёл, повтор
 # безопасен. На пути до ноды бывают окна потерь по 10–20 с (VK Cloud: до 40% новых
@@ -70,6 +76,10 @@ STATE_PATH = "/api/system/network/state"
 APPLY_PATH = "/api/system/network/apply"
 CONFIRM_PATH = "/api/system/network/confirm"
 ROLLBACK_PATH = "/api/system/network/rollback"
+NIC_ROUTING_PATH = "/api/system/network/nic-routing"
+
+# Роль карты в отчёте ноды: «Ответы через свою карту» ставят правила только таким
+NIC_ROLE_ROUTED = "routed"
 
 
 class TransactionStatus(str, Enum):
@@ -164,6 +174,9 @@ class NetworkJob:
     rolled_back: bool = False
     warnings: list[str] = field(default_factory=list)
     reachability: Optional[dict[str, bool]] = None
+    # «Ответы через свою карту», которые панель включала сама; None — не понадобились
+    nic_routing_enabled: Optional[bool] = None
+    nic_routing_error: Optional[str] = None
     finished_at: Optional[float] = None
     task: Optional[asyncio.Task] = None
 
@@ -186,6 +199,8 @@ class NetworkJob:
             "rolled_back": self.rolled_back,
             "warnings": list(self.warnings),
             "reachability": dict(self.reachability) if self.reachability is not None else None,
+            "nic_routing_enabled": self.nic_routing_enabled,
+            "nic_routing_error": self.nic_routing_error,
         }
 
 
@@ -314,6 +329,23 @@ def gateway_conflicts(specs: list[AddressSpec], iface_state: dict, default_gatew
     return problems
 
 
+def needs_own_nic_replies(state: dict, interface: str, added: list[AddressSpec]) -> bool:
+    """Молчали бы новые адреса без «Ответов через свою карту», пока те выключены.
+
+    Карта с ролью `routed` — не основная и со шлюзом: её адрес отвечает через
+    основную карту, и облако такой ответ отбрасывает. Адрес со своим шлюзом
+    ведут правила доп. IP, IPv6 служба не трогает."""
+    routing = state.get("nic_routing") or {}
+    if not routing.get("supported") or routing.get("enabled"):
+        return False
+    roles = {nic.get("name"): nic.get("role") for nic in routing.get("interfaces") or []}
+    if roles.get(interface) != NIC_ROLE_ROUTED:
+        return False
+    iface_state = next((i for i in state.get("interfaces") or [] if i.get("name") == interface), {})
+    with_own_gateway = {addr.get("address") for addr in iface_state.get("addresses") or [] if addr.get("gateway")}
+    return any(spec.family == AddressFamily.IPV4 and spec.address not in with_own_gateway for spec in added)
+
+
 def _status_from(value: Optional[str]) -> Optional[TransactionStatus]:
     try:
         return TransactionStatus(value or "")
@@ -434,6 +466,12 @@ async def send_rollback(server: Server, transaction_id: str) -> dict:
     return await _request(get_node_apply_client(server), "POST", f"{server.url}{ROLLBACK_PATH}",
                           headers=node_auth_headers(server), timeout=APPLY_TIMEOUT_SECONDS,
                           json_data={"transaction_id": transaction_id})
+
+
+async def send_nic_routing(server: Server, enabled: bool) -> dict:
+    return await _request(get_node_client(server), "POST", f"{server.url}{NIC_ROUTING_PATH}",
+                          headers=node_auth_headers(server), timeout=NIC_ROUTING_TIMEOUT_SECONDS,
+                          json_data={"enabled": enabled})
 
 
 async def access_address(server: Server) -> Optional[str]:
@@ -581,9 +619,14 @@ async def _run_job(server: Server, job: NetworkJob, payload: dict) -> None:
                 return
             job.deadline_at = parse_deadline(result.get("deadline_at"), datetime.now(timezone.utc))
             job.phase = JobPhase.CONFIRMING
-        await _confirm_loop(server, job)
-        if job.status == TransactionStatus.CONFIRMED:
+        status, message = await _confirm_loop(server, job)
+        if status == TransactionStatus.CONFIRMED:
+            # Статус виден сразу, а done — после доделок: увидев done, карточка
+            # перестаёт опрашивать панель и их итога уже не получит
+            job.status = status
             job.reachability = await _reachability(server, job)
+            await _enable_own_nic_replies(server, job)
+        _finish(job, status, message=message, rolled_back=status == TransactionStatus.ROLLED_BACK)
         logger.info(
             "network_apply_finished server_id=%s status=%s added=%d removed=%d restored=%d attempts=%d",
             server.id, job.status.value, len(job.add), len(job.remove), len(job.restore), job.attempts,
@@ -598,7 +641,8 @@ async def _run_job(server: Server, job: NetworkJob, payload: dict) -> None:
             _finish(job, job.status)
 
 
-async def _confirm_loop(server: Server, job: NetworkJob) -> None:
+async def _confirm_loop(server: Server, job: NetworkJob) -> tuple[TransactionStatus, Optional[str]]:
+    """Чем закончилась транзакция на ноде и что нода об этом сказала."""
     while True:
         try:
             state = await fetch_state(server, fresh_connection=True)
@@ -606,14 +650,12 @@ async def _confirm_loop(server: Server, job: NetworkJob) -> None:
             job.attempts += 1
             job.last_error = exc.reason
             if deadline_passed(job.deadline_at, datetime.now(timezone.utc)):
-                _finish(job, TransactionStatus.ROLLED_BACK, rolled_back=True,
-                        message="Панель не смогла достучаться до ноды до истечения таймера — нода откатила изменения сама")
-                return
+                return (TransactionStatus.ROLLED_BACK,
+                        "Панель не смогла достучаться до ноды до истечения таймера — нода откатила изменения сама")
             await asyncio.sleep(CONFIRM_POLL_INTERVAL_SEC)
             continue
         except NodeNetworkError as exc:
-            _finish(job, TransactionStatus.FAILED, message=exc.detail or f"нода ответила {exc.status_code}")
-            return
+            return TransactionStatus.FAILED, exc.detail or f"нода ответила {exc.status_code}"
 
         transaction = state.get("transaction") or {}
         if job.transaction_id is None and transaction.get("id"):
@@ -622,14 +664,10 @@ async def _confirm_loop(server: Server, job: NetworkJob) -> None:
             history = state.get("history") or []
             found = next((h for h in history if h.get("id") == job.transaction_id), None)
             if found:
-                status = _status_from(found.get("status")) or TransactionStatus.FAILED
-                _finish(job, status, message=found.get("message"), rolled_back=status == TransactionStatus.ROLLED_BACK)
-                return
+                return _status_from(found.get("status")) or TransactionStatus.FAILED, found.get("message")
             if job.transaction_id is None:
-                _finish(job, TransactionStatus.FAILED, message="нода не получила запрос — изменения не применялись")
-                return
-            _finish(job, TransactionStatus.FAILED, message="нода не сообщила о транзакции")
-            return
+                return TransactionStatus.FAILED, "нода не получила запрос — изменения не применялись"
+            return TransactionStatus.FAILED, "нода не сообщила о транзакции"
 
         status = transaction.get("status")
         if status == "applying":
@@ -644,15 +682,32 @@ async def _confirm_loop(server: Server, job: NetworkJob) -> None:
                 await asyncio.sleep(CONFIRM_POLL_INTERVAL_SEC)
                 continue
             except NodeNetworkError as exc:
-                _finish(job, TransactionStatus.FAILED, message=exc.detail or f"нода ответила {exc.status_code}")
-                return
-            confirmed = _status_from(result.get("status")) or TransactionStatus.CONFIRMED
-            _finish(job, confirmed, message=result.get("message") or "подтверждено",
-                    rolled_back=confirmed == TransactionStatus.ROLLED_BACK)
-            return
-        final = _status_from(status) or TransactionStatus.FAILED
-        _finish(job, final, message=transaction.get("message"), rolled_back=final == TransactionStatus.ROLLED_BACK)
+                return TransactionStatus.FAILED, exc.detail or f"нода ответила {exc.status_code}"
+            return (_status_from(result.get("status")) or TransactionStatus.CONFIRMED,
+                    result.get("message") or "подтверждено")
+        return _status_from(status) or TransactionStatus.FAILED, transaction.get("message")
+
+
+async def _enable_own_nic_replies(server: Server, job: NetworkJob) -> None:
+    """Включает «Ответы через свою карту», когда новым адресам без них не ответить.
+    Сбой транзакцию не портит: адреса уже закреплены, переключатель остаётся в карточке."""
+    if not job.add or not node_supports_nic_routing(server.node_version):
         return
+    try:
+        state = await fetch_state(server)
+        if not needs_own_nic_replies(state, job.interface, job.add):
+            return
+        result = await send_nic_routing(server, True)
+    except (NodeUnreachableError, NodeNetworkError) as exc:
+        job.nic_routing_enabled, job.nic_routing_error = False, str(exc)
+        logger.warning("network_nic_routing_auto_failed server_id=%s interface=%s reason=%s",
+                       server.id, job.interface, exc)
+        return
+    job.nic_routing_enabled = bool(result.get("enabled"))
+    if not job.nic_routing_enabled:
+        job.nic_routing_error = result.get("message") or None
+    logger.info("network_nic_routing_auto server_id=%s interface=%s enabled=%s",
+                server.id, job.interface, job.nic_routing_enabled)
 
 
 async def rollback(server: Server, transaction_id: str) -> dict:

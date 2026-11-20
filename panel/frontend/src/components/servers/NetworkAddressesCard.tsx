@@ -711,7 +711,7 @@ function TransactionProgress({ job, transaction, now, busy, canCancel, onCancel,
         <div className="flex items-center gap-2 text-dark-200">{stepIcon(0)}{t('server_details.network_step_apply')}</div>
         <div className="flex items-center gap-2 text-dark-200">
           {stepIcon(1)}{t('server_details.network_step_probe')}
-          {phase === 'confirming' && left !== null && (
+          {phase === 'confirming' && status === 'pending' && left !== null && (
             <span className="text-dark-500 text-xs">{t('server_details.network_deadline_in', { seconds: left })}</span>
           )}
         </div>
@@ -744,6 +744,17 @@ function TransactionProgress({ job, transaction, now, busy, canCancel, onCancel,
             )
           })}
         </div>
+      )}
+
+      {done && job?.nic_routing_enabled === true && (
+        <p className="mt-2 text-xs text-dark-400">
+          {t('server_details.network_nic_routing_auto_on', { interface: job.interface })}
+        </p>
+      )}
+      {done && job?.nic_routing_enabled === false && (
+        <p className="mt-2 text-xs text-warning">
+          {t('server_details.network_nic_routing_auto_failed', { error: job.nic_routing_error || '' })}
+        </p>
       )}
 
       {job?.error_log && (

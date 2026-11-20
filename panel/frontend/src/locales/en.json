@@ -470,6 +470,8 @@
     "network_nic_routing_needs_node": "Update the node to {{version}} so that addresses of the second NIC reply through it.",
     "network_nic_routing_toast_on": "Replies via their own NIC are on",
     "network_nic_routing_toast_off": "Replies via their own NIC are off",
+    "network_nic_routing_auto_on": "Replies via their own NIC were turned on: without them addresses on {{interface}} would reply through the main NIC and the cloud would drop those replies. The switch below turns them off.",
+    "network_nic_routing_auto_failed": "Could not turn on replies via their own NIC: {{error}}. While they are off the new address may stay silent. Turn them on with the switch below.",
     "network_primary_badge": "primary",
     "network_managed_badge": "via panel",
     "network_locked_access": "The panel reaches the node through this address — it cannot be removed",

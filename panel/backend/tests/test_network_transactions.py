@@ -1,7 +1,8 @@
 """Транзакции доп. IP: гейт версии ноды, адрес и порт ноды из URL, дедлайн с
 запасом на расхождение часов, вычитание уже стоящих адресов, отбор адресов
 хостера для удаления и снятых — для возврата, снимок задачи, отказ старой ноде
-в адресах на опущенной карте, повтор apply, пока соединение с нодой не открывается.
+в адресах на опущенной карте, повтор apply, пока соединение с нодой не открывается,
+автоматическое включение ответов через свою карту после подтверждения.
 
 Запуск из panel/backend:  python -m unittest discover -s tests -p "test_*.py"
 """
@@ -12,6 +13,7 @@ import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -33,12 +35,14 @@ try:
         LinkUpUnsupportedError,
         NetworkJob,
         NodeConnectError,
+        NodeNetworkError,
         NodeUnreachableError,
         TransactionStatus,
         deadline_passed,
         gateway_conflicts,
         hoster_on_interface,
         missing_on_interface,
+        needs_own_nic_replies,
         node_api_port,
         node_host,
         node_supports_hoster_removal,
@@ -212,6 +216,114 @@ class ConnectRetryTests(unittest.TestCase):
         self.assertEqual(job.status.value, "confirmed")
 
 
+class OwnNicRepliesTests(unittest.TestCase):
+    """Адрес на второй карте без своего шлюза молчит, пока выключены «Ответы через
+    свою карту», — панель включает их сама, когда транзакция подтверждена."""
+
+    SERVER = SimpleNamespace(id=9003, node_version=MIN_NODE_VERSION_NETWORK_NIC_ROUTING, url="https://1.2.3.4:9100")
+    MODULE = "app.services.network_transactions"
+    ADDED = [AddressSpec("10.0.0.113", 24)]
+
+    def state(self, *, enabled: bool = False, role: str = "routed", supported: bool = True,
+              gateway: Optional[str] = None, transaction: str = "pending") -> dict:
+        return {
+            "transaction": {"id": "tx1", "status": transaction},
+            "interfaces": [{"name": "enp2s0", "addresses": [
+                {"address": "10.0.0.113", "prefix": 24, "managed": True, "gateway": gateway},
+            ]}],
+            "nic_routing": {"supported": supported, "enabled": enabled, "interfaces": [
+                {"name": "enp1s0", "role": "primary"}, {"name": "enp2s0", "role": role},
+            ]},
+        }
+
+    def job(self, add: Optional[list[AddressSpec]] = None, remove: Optional[list[AddressSpec]] = None) -> NetworkJob:
+        return NetworkJob(id="9003-1", server_id=9003, interface="enp2s0",
+                          add=self.ADDED if add is None else add, remove=remove or [], started_at=0.0)
+
+    def run_job(self, job: NetworkJob, state: dict, send_nic_routing, server=None) -> NetworkJob:
+        applied = {"success": True, "transaction_id": "tx1", "deadline_at": None}
+        with (
+            patch(f"{self.MODULE}.send_apply", AsyncMock(return_value=applied)),
+            patch(f"{self.MODULE}.fetch_state", AsyncMock(return_value=state)),
+            patch(f"{self.MODULE}.send_confirm", AsyncMock(return_value={"status": "confirmed"})),
+            patch(f"{self.MODULE}._reachability", AsyncMock(return_value=None)),
+            patch(f"{self.MODULE}.send_nic_routing", send_nic_routing),
+        ):
+            asyncio.run(_run_job(server or self.SERVER, job, {}))
+        return job
+
+    def test_needed_for_a_routed_card_while_the_switch_is_off(self):
+        self.assertTrue(needs_own_nic_replies(self.state(), "enp2s0", self.ADDED))
+        self.assertFalse(needs_own_nic_replies(self.state(enabled=True), "enp2s0", self.ADDED))
+        self.assertFalse(needs_own_nic_replies(self.state(supported=False), "enp2s0", self.ADDED))
+        for role in ("primary", "no_gateway", "out_of_range"):
+            self.assertFalse(needs_own_nic_replies(self.state(role=role), "enp2s0", self.ADDED), role)
+        # Карты нет в отчёте ноды; нода без поля nic_routing
+        self.assertFalse(needs_own_nic_replies(self.state(), "enp9s0", self.ADDED))
+        self.assertFalse(needs_own_nic_replies({"interfaces": []}, "enp2s0", self.ADDED))
+
+    def test_not_needed_for_an_address_with_its_own_gateway_or_ipv6(self):
+        # Адрес со своим шлюзом ведут правила доп. IP, IPv6 служба не трогает
+        own = AddressSpec("10.0.0.113", 24, "10.0.0.254")
+        self.assertFalse(needs_own_nic_replies(self.state(gateway="10.0.0.254"), "enp2s0", [own]))
+        self.assertFalse(needs_own_nic_replies(self.state(), "enp2s0", [AddressSpec("2001:db8::2", 64)]))
+        # Хватает одного адреса без шлюза; шлюз основной карты нода за свой не считает
+        self.assertTrue(needs_own_nic_replies(self.state(), "enp2s0", [AddressSpec("2001:db8::2", 64), *self.ADDED]))
+        self.assertTrue(needs_own_nic_replies(self.state(), "enp2s0", [AddressSpec("10.0.0.113", 24, "10.0.0.1")]))
+
+    def test_switch_is_turned_on_before_the_job_is_done(self):
+        job = self.job()
+        seen = {}
+
+        async def send_nic_routing(server, enabled):
+            seen.update(enabled=enabled, phase=job.phase, status=job.status)
+            return {"supported": True, "enabled": True}
+
+        self.run_job(job, self.state(), send_nic_routing)
+        # Карточка опрашивает панель, пока задача не done: итог она должна
+        # увидеть уже с включённым переключателем
+        self.assertEqual(seen, {"enabled": True, "phase": JobPhase.CONFIRMING, "status": TransactionStatus.CONFIRMED})
+        self.assertEqual((job.phase, job.status), (JobPhase.DONE, TransactionStatus.CONFIRMED))
+        snapshot = job.snapshot()
+        self.assertIs(snapshot["nic_routing_enabled"], True)
+        self.assertIsNone(snapshot["nic_routing_error"])
+
+    def test_switch_is_left_alone_when_the_address_does_not_need_it(self):
+        send = AsyncMock()
+        for state in (self.state(enabled=True), self.state(role="no_gateway")):
+            job = self.run_job(self.job(), state, send)
+            self.assertEqual(job.status, TransactionStatus.CONFIRMED)
+            self.assertIsNone(job.snapshot()["nic_routing_enabled"])
+        # Удаление адреса и нода, которая этого не умеет
+        self.run_job(self.job(add=[], remove=self.ADDED), self.state(), send)
+        old_node = SimpleNamespace(id=9003, node_version="10.32.0", url=self.SERVER.url)
+        self.run_job(self.job(), self.state(), send, server=old_node)
+        send.assert_not_awaited()
+
+    def test_rolled_back_transaction_does_not_turn_it_on(self):
+        send = AsyncMock()
+        job = self.run_job(self.job(), self.state(transaction="rolled_back"), send)
+        self.assertEqual((job.phase, job.status), (JobPhase.DONE, TransactionStatus.ROLLED_BACK))
+        self.assertTrue(job.rolled_back)
+        send.assert_not_awaited()
+
+    def test_failure_to_turn_it_on_keeps_the_address_confirmed(self):
+        errors = (NodeNetworkError(400, "systemctl enable failed"), NodeUnreachableError("read timeout", timeout=True))
+        for error in errors:
+            job = self.run_job(self.job(), self.state(), AsyncMock(side_effect=error))
+            self.assertEqual((job.phase, job.status), (JobPhase.DONE, TransactionStatus.CONFIRMED))
+            snapshot = job.snapshot()
+            self.assertIs(snapshot["nic_routing_enabled"], False)
+            self.assertEqual(snapshot["nic_routing_error"], str(error))
+
+    def test_node_that_did_not_turn_it_on_is_reported(self):
+        refused = {"supported": False, "enabled": False, "message": "systemd is not available"}
+        job = self.run_job(self.job(), self.state(), AsyncMock(return_value=refused))
+        self.assertEqual(job.status, TransactionStatus.CONFIRMED)
+        self.assertIs(job.nic_routing_enabled, False)
+        self.assertEqual(job.nic_routing_error, "systemd is not available")
+
+
 class GatewayTests(unittest.TestCase):
     IFACE = {"name": "eth0", "addresses": [
         {"address": "1.2.3.4", "prefix": 24, "managed": False},
@@ -262,6 +374,8 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(snapshot["deadline_at"], "2026-09-02T12:02:00Z")
         self.assertTrue(snapshot["started_at"].endswith("Z"))
         self.assertIsNone(snapshot["reachability"])
+        self.assertIsNone(snapshot["nic_routing_enabled"])
+        self.assertIsNone(snapshot["nic_routing_error"])
         import json
         json.dumps(snapshot)
 

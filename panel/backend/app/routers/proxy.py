@@ -796,10 +796,6 @@ async def hoster_access_purge(
 # заново подключившись к ноде (см. services/network_transactions.py).
 
 
-# Проход по картам и `systemctl enable --now` на хосте ноды — секунды; nginx панели режет /api/ на 60 с
-NIC_ROUTING_TIMEOUT = 30.0
-
-
 class NetworkPreviewRequest(BaseModel):
     add_text: str = ""
     gateway: str = Field("", max_length=64)
@@ -1041,7 +1037,7 @@ async def set_nic_routing(
         )
     return await proxy_request(
         server, "/api/system/network/nic-routing", method="POST",
-        json_data=data.model_dump(), timeout=NIC_ROUTING_TIMEOUT,
+        json_data=data.model_dump(), timeout=network_transactions.NIC_ROUTING_TIMEOUT_SECONDS,
     )
 
 

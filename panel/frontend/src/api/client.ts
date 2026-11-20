@@ -3870,6 +3870,9 @@ export interface NetworkJobSnapshot {
   rolled_back: boolean
   warnings: string[]
   reachability: Record<string, boolean> | null
+  /** Ответы через свою карту, которые панель включала сама; null — не понадобились */
+  nic_routing_enabled: boolean | null
+  nic_routing_error: string | null
 }
 
 /** primary — карта основного default, отвечает через неё и так; routed — через свою таблицу */
