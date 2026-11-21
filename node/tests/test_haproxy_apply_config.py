@@ -11,6 +11,7 @@ hard-stop-after (1 ч) обрывает долгие VPN-сессии. Проп�
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -29,6 +30,8 @@ WITH_SRV3 = BASE.replace(SRV2, SRV2 + "    server srv3 10.0.0.3:443 check\n")
 WITH_SRV3_AND_SRV4 = WITH_SRV3.replace("srv3 10.0.0.3:443 check\n",
                                        "srv3 10.0.0.3:443 check\n    server srv4 10.0.0.4:443 check\n")
 WITHOUT_SRV2 = BASE.replace(SRV2, "")
+# Сколько тест ждёт фоновый круг, прежде чем счесть его вставшим на замке
+ROUND_WAIT_SEC = 0.2
 
 
 class ManagerFixture:
@@ -44,6 +47,7 @@ class ManagerFixture:
 
     def make_manager(self) -> HAProxyManager:
         manager = HAProxyManager.__new__(HAProxyManager)
+        manager._config_change_lock = threading.RLock()
         manager.config_path = self.config_path
         manager._loaded_config = None
         manager._loaded_mark_path = self.mark_path
@@ -64,6 +68,22 @@ class ManagerFixture:
     def restart_agent(self):
         self.manager = self.make_manager()
         self.manager._recall_loaded()
+
+    def round_in_another_thread(self, run_round, events: list[str]) -> threading.Thread:
+        """Фоновый круг в своём потоке; тест ждёт его ROUND_WAIT_SEC — дольше он стоит только на замке."""
+        def background() -> None:
+            run_round()
+            events.append("round")
+
+        thread = threading.Thread(target=background)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        thread.join(ROUND_WAIT_SEC)
+        return thread
+
+    def settled_round(self) -> None:
+        with self.manager.config_settled():
+            pass
 
 
 class ApplyConfigTests(ManagerFixture, unittest.TestCase):
@@ -175,6 +195,45 @@ class ApplyConfigTests(ManagerFixture, unittest.TestCase):
         self.manager.apply_config(CONFIG_B)
         self.assertEqual((seen, self.config_path.read_text()), ([None], CONFIG_A))
 
+    def test_config_stays_settled_until_the_reload_is_remembered(self):
+        events: list[str] = []
+        rounds: list[threading.Thread] = []
+        reload, remember = self.manager.reload, self.manager._remember_loaded
+
+        def reload_with_a_round(auto_start: bool = True) -> tuple[bool, str]:
+            rounds.append(self.round_in_another_thread(self.settled_round, events))
+            events.append("reloaded")
+            return reload(auto_start)
+
+        def remember_loaded(content: str) -> None:
+            remember(content)
+            events.append("remembered")
+
+        self.manager.reload, self.manager._remember_loaded = reload_with_a_round, remember_loaded
+        self.assertEqual(self.manager.apply_config(CONFIG_A), (True, "Config applied and reloaded", True))
+        rounds[0].join(5)
+        self.assertEqual(events, ["reloaded", "remembered", "round"])
+
+    def test_rule_change_keeps_the_config_unsettled_until_its_reload(self):
+        self.config_path.write_text(BASE)
+        events: list[str] = []
+        rounds: list[threading.Thread] = []
+        reload = self.manager.reload
+
+        def check_config() -> tuple[bool, str]:
+            rounds.append(self.round_in_another_thread(self.settled_round, events))
+            events.append("checked")
+            return True, ""
+
+        def reload_after_the_check(auto_start: bool = True) -> tuple[bool, str]:
+            events.append("reloaded")
+            return reload(auto_start)
+
+        self.manager.check_config, self.manager.reload = check_config, reload_after_the_check
+        self.assertEqual(self.manager.delete_rule("lb"), (True, "Rule deleted"))
+        rounds[0].join(5)
+        self.assertEqual(events, ["checked", "reloaded", "round"])
+
 
 class LiveApplyConfigTests(ManagerFixture, unittest.TestCase):
     """Правка строк server уходит в работающий HAProxy через сокет; любое сомнение — прежний reload."""
@@ -264,6 +323,27 @@ class LiveApplyConfigTests(ManagerFixture, unittest.TestCase):
         self.assertEqual(self.manager.apply_config(BASE), (True, "Config unchanged, reload skipped", False))
         self.assertEqual(self.manager.apply_config(WITH_SRV3), (True, "Config applied without reload: +1 server", False))
         self.assertEqual(self.reloads, 0)
+
+    def test_config_stays_settled_until_the_live_change_is_remembered(self):
+        self.loaded()
+        events: list[str] = []
+        rounds: list[threading.Thread] = []
+        run, remember = self.haproxy.run, self.manager._remember_loaded
+
+        def runtime_command(command: str) -> str:
+            if not rounds:
+                rounds.append(self.round_in_another_thread(self.settled_round, events))
+            events.append("command")
+            return run(command)
+
+        def remember_loaded(content: str) -> None:
+            remember(content)
+            events.append("remembered")
+
+        self.manager.runtime_command, self.manager._remember_loaded = runtime_command, remember_loaded
+        self.assertEqual(self.manager.apply_config(WITH_SRV3)[1], "Config applied without reload: +1 server")
+        rounds[0].join(5)
+        self.assertEqual(events, ["command"] * 3 + ["remembered", "round"])
 
     def test_failed_write_keeps_the_loaded_config_known(self):
         self.loaded()
@@ -358,7 +438,8 @@ class LiveRemovalUnderQuarantineTests(ManagerFixture, unittest.TestCase):
         self.socket = QuarantineSocket((LB, [server("srv1", ("10.0.0.1", 443)), server("srv2", ("10.0.0.2", 443))]))
         super().setUp()
         self.quarantine = Quarantine(self.socket.run, self.socket.read, self.config_path.with_name("quarantine.json"),
-                                     read_config=self.manager.get_config, loaded_config=self.manager.loaded_config)
+                                     read_config=self.manager.get_config, loaded_config=self.manager.loaded_config,
+                                     config_settled=self.manager.config_settled)
 
     def make_manager(self) -> HAProxyManager:
         manager = super().make_manager()
@@ -393,6 +474,31 @@ class LiveRemovalUnderQuarantineTests(ManagerFixture, unittest.TestCase):
         self.assertNotIn(f"set server {LB}/srv2 state ready", self.socket.commands)
         self.quarantine.reconcile()
         self.assertEqual(self.socket.row(LB, "srv2")["status"], "UP")
+
+    def test_round_waits_while_a_config_that_brings_the_row_back_is_validated(self):
+        # srv2 убран на лету и удерживается в обслуживании; конфиг с ним снова будет отклонён
+        self.manager.apply_config(BASE)
+        self.quarantine.apply([("10.0.0.2", 443)], 180, 50, True)
+        self.manager.apply_config(WITHOUT_SRV2)
+        self.quarantine.apply([], 180, 50, True)
+        events: list[str] = []
+        rounds: list[threading.Thread] = []
+        waiting: list[bool] = []
+
+        def check_config() -> tuple[bool, str]:
+            # На диске уже файл с srv2: круг, ушедший сейчас, вернул бы его в работу
+            rounds.append(self.round_in_another_thread(self.quarantine.reconcile, events))
+            waiting.append(rounds[0].is_alive())
+            return False, "bad"
+
+        self.manager.check_config = check_config
+        self.assertEqual(self.manager.apply_config(BASE), (False, "Config validation failed: bad", False))
+        rounds[0].join(5)
+        self.assertEqual((waiting, events), ([True], ["round"]))
+        self.assertNotIn(f"set server {LB}/srv2 state ready", self.socket.commands)
+        self.assertEqual(self.socket.row(LB, "srv2")["status"], "MAINT")
+        self.assertIn((LB, "srv2"), self.quarantine.quarantined_rows())
+        self.assertEqual(self.manager.loaded_config(), WITHOUT_SRV2)
 
 
 if __name__ == "__main__":

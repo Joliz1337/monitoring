@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -170,10 +171,21 @@ class HAProxyManager:
         self._stats_cache_time: float = 0
         self._stats_cache_ttl: float = 2.0
         self._cert_info_cache: dict[str, tuple[float, dict]] = {}
+        # Держится от записи файла до того, как знание о загруженном конфиге устоялось (запомнено
+        # или откачено); повторный вход — у apply_config поверх _config_rollback
+        self._config_change_lock = threading.RLock()
         # Конфиг, к которому агент сам привёл HAProxy последним reload или правкой через сокет
         self._loaded_config: Optional[str] = None
         self._loaded_mark_path = Path(self.settings.traffic_db_path).parent / LOADED_MARK_NAME
         self._recall_loaded()
+
+    @contextmanager
+    def config_settled(self) -> Iterator[None]:
+        """Внутри блока изменение конфига не идёт: файл на диске, HAProxy и знание о загруженном
+        конфиге не в середине правки. Фоновые круги, которые по файлу шлют команды HAProxy,
+        проходят целиком внутри него; чтение конфига и сокета этот замок не берёт."""
+        with self._config_change_lock:
+            yield
 
     def _remember_loaded(self, content: str) -> None:
         self._loaded_config = content
@@ -288,21 +300,23 @@ class HAProxyManager:
 
         Имя снимка уникально: с общим haproxy.cfg.bak откат одной операции
         подхватывал снимок другой, шедшей параллельно, и возвращал конфиг к
-        чужому состоянию."""
-        backup_path: Optional[Path] = None
-        if self.config_path.exists():
-            backup_path = self.config_path.with_name(f"{self.config_path.name}.{uuid4().hex}.bak")
-            shutil.copy(self.config_path, backup_path)
+        чужому состоянию. Вся правка идёт под замком изменения конфига: файл
+        на диске может откатиться, и фоновым кругам по нему действовать нельзя."""
+        with self._config_change_lock:
+            backup_path: Optional[Path] = None
+            if self.config_path.exists():
+                backup_path = self.config_path.with_name(f"{self.config_path.name}.{uuid4().hex}.bak")
+                shutil.copy(self.config_path, backup_path)
 
-        def rollback() -> None:
-            if backup_path and backup_path.exists():
-                self._replace_config(backup_path.read_bytes())
+            def rollback() -> None:
+                if backup_path and backup_path.exists():
+                    self._replace_config(backup_path.read_bytes())
 
-        try:
-            yield rollback
-        finally:
-            if backup_path:
-                backup_path.unlink(missing_ok=True)
+            try:
+                yield rollback
+            finally:
+                if backup_path:
+                    backup_path.unlink(missing_ok=True)
 
     def _read_nofile_limit(self) -> int:
         """HAProxy's real RLIMIT_NOFILE ceiling, from the tuning facts file.
@@ -489,8 +503,9 @@ resolvers mydns
     def init_config(self) -> tuple[bool, str]:
         """Initialize base HAProxy config if not exists"""
         if not self.config_path.exists():
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            self._write_config(self._generate_base_config())
+            with self._config_change_lock:
+                self.config_path.parent.mkdir(parents=True, exist_ok=True)
+                self._write_config(self._generate_base_config())
             logger.info("HAProxy config initialized")
             return True, "Config initialized"
         return True, "Config already exists"
@@ -1501,6 +1516,13 @@ backend {backend_name}
             self._sync_silent_drop_guard(config_content)
             return True, CONFIG_UNCHANGED_MESSAGE, False
 
+        # Фоновые круги шлют команды HAProxy по файлу на диске, а он до конца правки может
+        # откатиться: круг, прошедший в этом окне, менял бы HAProxy в обход отката
+        with self._config_change_lock:
+            return self._change_config(config_content, reload_after, ensure_started)
+
+    def _change_config(self, config_content: str, reload_after: bool, ensure_started: bool) -> tuple[bool, str, bool]:
+        """Запись, проверка и применение нового конфига; ответ — как у apply_config."""
         # До записи: запись стирает знание о загруженном конфиге, а план и откат считаются от него
         loaded = self.loaded_config()
         live_plan = self._live_plan(loaded, config_content) if reload_after and not ensure_started else None
@@ -1563,8 +1585,9 @@ backend {backend_name}
         return content == self.loaded_config() and self.is_running()
 
     def _roll_back_untouched(self, rollback: Callable[[], None], loaded: Optional[str]) -> None:
-        """Откат до reload и команд сокета: HAProxy не трогали, и вернувшийся файл — тот, с которым
-        он работает. Без этого один отклонённый конфиг стоил бы reload при следующем сохранении."""
+        """Откат до reload и команд сокета: HAProxy не трогали ни мы, ни фоновые круги (они ждут
+        замка изменения конфига), и вернувшийся файл — тот, с которым он работает. Без этого
+        один отклонённый конфиг стоил бы reload при следующем сохранении."""
         rollback()
         if loaded is not None and self._read_config() == loaded:
             self._remember_loaded(loaded)

@@ -12,6 +12,8 @@ import asyncio
 import os
 import sys
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from typing import Optional
 from unittest import mock
 
@@ -152,7 +154,38 @@ class RemovedRowsTestCase(unittest.TestCase):
         self.haproxy = relay_rows()
         self.clock = Clock()
         self.config: Optional[str] = CONFIG
-        self.rows = RemovedRows(self.haproxy.run, self.haproxy.read, lambda: self.config, self.clock)
+        # Вход в config_settled() и выход из него: сколько команд HAProxy к этому моменту ушло
+        self.settled: list[tuple[str, int]] = []
+        self.rows = RemovedRows(self.haproxy.run, self.haproxy.read, lambda: self.config, self.clock,
+                                config_settled=self.config_settled)
+
+    @contextmanager
+    def config_settled(self) -> Iterator[None]:
+        self.settled.append(("enter", len(self.haproxy.commands)))
+        try:
+            yield
+        finally:
+            self.settled.append(("exit", len(self.haproxy.commands)))
+
+
+class SettledConfigTests(RemovedRowsTestCase):
+    """Проход целиком внутри config_settled(): пока менеджер меняет конфиг, круг команд не шлёт."""
+
+    def test_pass_sends_commands_only_inside(self):
+        self.assertEqual(self.rows.tick(), [(LB, "srv2")])
+        self.assertEqual(self.settled, [("enter", 0), ("exit", 1)])
+
+    def test_failed_pass_leaves_it(self):
+        self.haproxy.commands_fail = True
+        with self.assertLogs(removed_module.logger, "WARNING"):
+            self.assertEqual(self.rows.tick(), [])
+        self.assertEqual(self.settled, [("enter", 0), ("exit", 1)])
+
+    def test_idle_round_does_not_wait_for_it(self):
+        self.rows.tick()
+        self.settled.clear()
+        self.assertEqual(self.rows.tick(), [])
+        self.assertEqual(self.settled, [])
 
 
 class SweepTests(RemovedRowsTestCase):
@@ -355,7 +388,7 @@ class SingletonTests(unittest.TestCase):
     def test_sweep_runs_against_the_config_haproxy_is_known_to_run(self):
         haproxy = relay_rows()
         manager = mock.Mock(runtime_command=haproxy.run, read_live_proxies=haproxy.read,
-                            loaded_config=mock.Mock(return_value=CONFIG))
+                            loaded_config=mock.Mock(return_value=CONFIG), config_settled=nullcontext)
         with mock.patch.object(removed_module, "_removed_rows", None), \
                 mock.patch.object(removed_module, "get_haproxy_manager", return_value=manager):
             self.assertEqual(get_removed_rows().tick(), [(LB, "srv2")])

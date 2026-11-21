@@ -381,6 +381,18 @@ class ApplyLiveTests(unittest.TestCase):
         reason = apply_live(LivePlan(add=(NEW_SRV3,)), self.haproxy.run, truncated)
         self.assertIn(f"added {LB}/srv3", reason)
 
+    def test_added_row_cut_inside_its_status_is_an_error(self):
+        # Колонка addr идёт после status: пустой addr — строка обрезана, статус «MAI» недочитан
+        def truncated() -> list[dict]:
+            proxies = self.haproxy.read()
+            for row in proxies[0]["servers"]:
+                if row["name"] == "srv3":
+                    row["status"], row["addr"] = "MAI", None
+            return proxies
+
+        reason = apply_live(LivePlan(add=(NEW_SRV3,)), self.haproxy.run, truncated)
+        self.assertIn(f"added {LB}/srv3", reason)
+
     def test_added_row_missing_from_show_stat_is_an_error(self):
         row = NewRow(LB, "srv3", ServerLine("10.0.0.3:443", (), ()))
         self.haproxy.answers[f"add server {LB}/srv3 10.0.0.3:443"] = REGISTERED_REPLY

@@ -28,12 +28,12 @@ import json
 import logging
 import threading
 import time
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Callable, Collection, Mapping, Optional, Sequence
+from typing import Callable, Collection, ContextManager, Mapping, Optional, Sequence
 
 from app.config import get_settings
 from app.services.haproxy_down_counter import RowKey, Target, get_down_counter
@@ -236,9 +236,12 @@ class Quarantine:
         read_config: Callable[[], str] = lambda: "",
         local_ips: Callable[[], Collection[str]] = tuple,
         loaded_config: Optional[Callable[[], Optional[str]]] = None,
+        config_settled: Callable[[], ContextManager[None]] = nullcontext,
     ):
         self._run_command = run_command
         self._read_proxies = read_proxies
+        # Проход целиком внутри: пока менеджер меняет конфиг, файл на диске ещё может откатиться
+        self._config_settled = config_settled
         self._read_config = read_config
         # Конфиг, с которым работает HAProxy (None — неизвестно); не задан — HAProxy работает с файлом на диске
         self._loaded_config = loaded_config or read_config
@@ -274,7 +277,8 @@ class Quarantine:
               exits: Mapping[Target, str] = MappingProxyType({})) -> list[TargetResult]:
         """Полный список отключённых адресов релея; срез show stat читается до
         любых изменений — мёртвый сокет не должен менять сроки."""
-        with self._lock:
+        # Замки всюду в одном порядке: сначала изменения конфига, потом свой
+        with self._config_settled(), self._lock:
             proxies = self._read_proxies()
             now = self._clock()
             self._leases = {target: _Lease(now + ttl_seconds, target in dead, exits.get(target))
@@ -286,7 +290,7 @@ class Quarantine:
     def reconcile(self) -> None:
         """Истёкшие сроки — вернуть; действующие — привести HAProxy к ним: после
         reload отключить заново, при упавшем соседе вернуть последний сервер."""
-        with self._lock:
+        with self._config_settled(), self._lock:
             if not (self._leases or self._owned or self._reserve or self._retired):
                 return
             self._enforce(self._read_proxies(), self._clock(), retry_refused=False)
@@ -506,5 +510,6 @@ def get_quarantine() -> Quarantine:
             read_config=manager.get_config,
             local_ips=_local_addresses,
             loaded_config=manager.loaded_config,
+            config_settled=manager.config_settled,
         )
     return _quarantine

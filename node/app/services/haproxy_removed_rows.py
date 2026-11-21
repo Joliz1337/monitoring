@@ -14,9 +14,9 @@
 import asyncio
 import logging
 import time
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from enum import Enum
-from typing import Callable, Optional
+from typing import Callable, ContextManager, Optional
 
 from app.services.haproxy_config_lines import RowKey
 from app.services.haproxy_manager import get_haproxy_manager
@@ -43,9 +43,12 @@ class RemovedRows:
         read_proxies: Callable[[], list[dict]],
         read_config: Callable[[], Optional[str]],
         clock: Callable[[], float] = time.monotonic,
+        config_settled: Callable[[], ContextManager[None]] = nullcontext,
     ):
         self._run_command = run_command
         self._read_proxies = read_proxies
+        # Проход целиком внутри: пока менеджер меняет конфиг, команды HAProxy не уходят
+        self._config_settled = config_settled
         # Конфиг, с которым работает HAProxy; None — неизвестно, и по файлу на диске кандидатов не ищут
         self._read_config = read_config
         self._clock = clock
@@ -67,23 +70,24 @@ class RemovedRows:
         """Строки, удалённые за проход. Прохода нет, пока его не запросили и ничего не ждёт удаления."""
         if not (self._requested or self._first_seen):
             return []
-        # Снимается до чтения конфига: запрос, пришедший во время прохода, достаётся следующему.
-        # Незаконченный проход оставляет запрос, чтобы следующий начал с начала
-        self._requested = False
-        deleted: list[RowKey] = []
-        try:
-            finished = self._sweep(deleted)
-        except OSError as e:
-            # Сокет молчит (reload, HAProxy остановлен) или конфиг не читается: строки ждут следующего круга
-            if not self._failing:
-                logger.warning("Removed HAProxy rows sweep stopped, will retry: %s", e)
-            self._failing = True
-            finished = False
-        else:
-            self._failing = False
-        if not finished:
-            self._requested = True
-        return deleted
+        with self._config_settled():
+            # Снимается до чтения конфига: запрос, пришедший во время прохода, достаётся следующему.
+            # Незаконченный проход оставляет запрос, чтобы следующий начал с начала
+            self._requested = False
+            deleted: list[RowKey] = []
+            try:
+                finished = self._sweep(deleted)
+            except OSError as e:
+                # Сокет молчит (reload, HAProxy остановлен) или конфиг не читается: строки ждут следующего круга
+                if not self._failing:
+                    logger.warning("Removed HAProxy rows sweep stopped, will retry: %s", e)
+                self._failing = True
+                finished = False
+            else:
+                self._failing = False
+            if not finished:
+                self._requested = True
+            return deleted
 
     def _sweep(self, deleted: list[RowKey]) -> bool:
         """False — проход не закончен: конфиг, с которым работает HAProxy, неизвестен или сменился."""
@@ -172,5 +176,6 @@ def get_removed_rows() -> RemovedRows:
     global _removed_rows
     if _removed_rows is None:
         manager = get_haproxy_manager()
-        _removed_rows = RemovedRows(manager.runtime_command, manager.read_live_proxies, manager.loaded_config)
+        _removed_rows = RemovedRows(manager.runtime_command, manager.read_live_proxies, manager.loaded_config,
+                                    config_settled=manager.config_settled)
     return _removed_rows

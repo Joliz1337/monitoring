@@ -295,8 +295,9 @@ def _mismatch(plan: LivePlan, live: Mapping[RowKey, dict]) -> Optional[str]:
         if row is None:
             return f"show stat: added {_target(new.backend, new.name)} is missing"
         status = row.get("status") or ""
-        # Пустой статус — строка CSV, обрезанная лимитом ответа сокета: что со строкой, неизвестно
-        if not status or in_maintenance(row):
+        # Строку CSV, обрезанную лимитом ответа сокета, видно по пустому статусу или пустому addr:
+        # колонка addr идёт после status, без неё статус мог оборваться посреди слова («MAI»)
+        if not status or not row.get("addr") or in_maintenance(row):
             return f"show stat: added {_target(new.backend, new.name)} is not in work ({status or 'no status'})"
     for key in plan.remove:
         row = live.get(key)

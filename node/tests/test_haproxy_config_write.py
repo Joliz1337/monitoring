@@ -11,6 +11,7 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -32,6 +33,7 @@ class ConfigWriteTests(unittest.TestCase):
         self.directory = Path(tmp.name)
         self.config_path = self.directory / "haproxy.cfg"
         self.manager = HAProxyManager.__new__(HAProxyManager)
+        self.manager._config_change_lock = threading.RLock()
         self.manager.config_path = self.config_path
         self.manager._loaded_config = None
         self.manager._loaded_mark_path = self.directory / "haproxy_loaded.json"
@@ -107,6 +109,7 @@ class ConfigRollbackTests(unittest.TestCase):
         self.directory = Path(tmp.name)
         self.config_path = self.directory / "haproxy.cfg"
         self.manager = HAProxyManager.__new__(HAProxyManager)
+        self.manager._config_change_lock = threading.RLock()
         self.manager.config_path = self.config_path
         self.manager._loaded_config = None
         self.manager._loaded_mark_path = self.directory / "haproxy_loaded.json"

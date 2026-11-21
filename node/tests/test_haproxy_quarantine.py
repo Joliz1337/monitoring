@@ -16,6 +16,8 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 from unittest import mock
@@ -146,6 +148,9 @@ class QuarantineTestCase(unittest.TestCase):
         self.released: list[tuple[str, int]] = []
         self.config_reads = 0
         self.loaded_reads = 0
+        # Вход в config_settled() и выход из него: сколько команд HAProxy к этому моменту ушло
+        self.settled: list[tuple[str, int]] = []
+        self.own_lock_held_on_enter: list[bool] = []
         self.haproxy = self.make_haproxy()
         self.quarantine = self.make_quarantine()
 
@@ -159,7 +164,17 @@ class QuarantineTestCase(unittest.TestCase):
             self.haproxy.run, self.haproxy.read, self.state_path, clock=self.clock,
             on_maint=self.maint_rows.append, on_release=self.released.append,
             read_config=self.read_config, loaded_config=self.loaded_config, local_ips=self.node_addresses,
+            config_settled=self.config_settled,
         )
+
+    @contextmanager
+    def config_settled(self) -> Iterator[None]:
+        self.settled.append(("enter", len(self.haproxy.commands)))
+        self.own_lock_held_on_enter.append(self.quarantine._lock.locked())
+        try:
+            yield
+        finally:
+            self.settled.append(("exit", len(self.haproxy.commands)))
 
     def read_config(self) -> str:
         self.config_reads += 1
@@ -609,6 +624,28 @@ class RemovedFromConfigTests(QuarantineTestCase):
         self.quarantine.reconcile()
         self.apply(A)
         self.assertEqual((self.config_reads, self.loaded_reads), (0, 0))
+
+
+class SettledConfigTests(QuarantineTestCase):
+    """Проход целиком внутри config_settled(): пока менеджер меняет конфиг, круг команд не шлёт."""
+
+    def test_apply_and_reconcile_send_commands_only_inside(self):
+        self.apply(A)
+        self.clock.now += TTL
+        self.quarantine.reconcile()
+        self.assertEqual(self.settled, [("enter", 0), ("exit", 2), ("enter", 2), ("exit", 3)])
+        self.assertEqual(self.haproxy.commands[-1], f"set server {LB}/srv1 state ready")
+        # Порядок замков один на всех: сначала менеджера, потом свой — встречный порядок сцепил бы потоки
+        self.assertEqual(self.own_lock_held_on_enter, [False, False])
+
+    def test_failed_pass_leaves_it(self):
+        self.apply(A)
+        self.haproxy.broken = True
+        with self.assertRaises(OSError):
+            self.quarantine.reconcile()
+        with self.assertRaises(OSError):
+            self.apply(B)
+        self.assertEqual(self.settled[-4:], [("enter", 2), ("exit", 2), ("enter", 2), ("exit", 2)])
 
 
 class ReloadTests(QuarantineTestCase):
