@@ -8,12 +8,14 @@ hard-stop-after (1 ч) обрывает долгие VPN-сессии. Проп�
 когда агент сам загрузил этот конфиг и HAProxy с ним работает.
 """
 
+import logging
 import os
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -33,6 +35,7 @@ WITH_SRV3 = BASE.replace(SRV2, SRV2 + "    server srv3 10.0.0.3:443 check\n")
 WITH_SRV3_AND_SRV4 = WITH_SRV3.replace("srv3 10.0.0.3:443 check\n",
                                        "srv3 10.0.0.3:443 check\n    server srv4 10.0.0.4:443 check\n")
 WITHOUT_SRV2 = BASE.replace(SRV2, "")
+SWAPPED = WITH_SRV3.replace(SRV2, "")
 # Сколько тест ждёт фоновый круг, прежде чем счесть его вставшим на замке
 ROUND_WAIT_SEC = 0.2
 
@@ -59,6 +62,7 @@ class ManagerFixture:
         manager.config_path = self.config_path
         manager._loaded_config = None
         manager._loaded_mark_path = self.mark_path
+        manager._reload_owed = manager._owed_reload_failing = False
         manager._prepare_config = lambda content: content
         manager._sync_silent_drop_guard = lambda content: None
         manager.check_config = lambda: (True, "")
@@ -387,9 +391,87 @@ class LiveApplyConfigTests(ManagerFixture, unittest.TestCase):
         self.assertIsNone(self.manager._loaded_config)
         self.assertFalse(self.mark_path.exists())
         self.reload_result = RELOADED
+        # HAProxy отказал уже первой команде и ничего не менял: повторять reload незачем
+        self.manager.settle_reload_debt()
+        self.assertEqual(self.reloads, 1)
         self.haproxy.commands.clear()
         self.assertEqual(self.manager.apply_config(BASE), (True, "Config applied and reloaded", True))
         self.assertEqual(self.haproxy.commands, [])
+
+    def half_sent_change_with_a_failed_reload(self) -> tuple[tuple[bool, str, bool], list[logging.LogRecord]]:
+        """Команды «+srv3, −srv2» ушли в сокет, сверка не прочиталась, запасной reload отказал."""
+        self.loaded()
+
+        def unreadable() -> list[dict]:
+            raise OSError("socket timed out")
+
+        self.manager.read_live_proxies = unreadable
+        self.reload_result = (False, "Reload failed: timeout")
+        with self.assertLogs("app.services.haproxy_manager", "WARNING") as logs:
+            result = self.manager.apply_config(SWAPPED)
+        self.manager.read_live_proxies = self.haproxy.read
+        self.reloads = 0
+        return result, logs.records
+
+    def test_half_sent_change_leaves_a_reload_owed(self):
+        result, records = self.half_sent_change_with_a_failed_reload()
+        self.assertEqual(result, (False, "Reload failed: Reload failed: timeout", False))
+        self.assertEqual(self.haproxy.commands, [f"add server {LB}/srv3 10.0.0.3:443 check", f"enable health {LB}/srv3",
+                                                 f"set server {LB}/srv3 state ready", f"set server {LB}/srv2 state maint"])
+        self.assertEqual((self.config_path.read_text(), self.manager.loaded_config()), (BASE, None))
+        [error] = [record for record in records if record.levelno == logging.ERROR]
+        self.assertIn("retries the reload", error.getMessage())
+        self.reload_result = RELOADED
+        with self.assertLogs("app.services.haproxy_manager", "INFO"):
+            self.manager.settle_reload_debt()
+        self.assertEqual((self.reloads, self.manager.loaded_config()), (1, BASE))
+        self.manager.settle_reload_debt()
+        self.assertEqual(self.reloads, 1)
+        self.assertEqual(self.manager.apply_config(BASE), (True, "Config unchanged, reload skipped", False))
+
+    def test_failed_retry_keeps_the_reload_owed(self):
+        self.half_sent_change_with_a_failed_reload()
+        with self.assertLogs("app.services.haproxy_manager", "WARNING"):
+            self.manager.settle_reload_debt()
+        self.assertIsNone(self.manager.loaded_config())
+        self.reload_result = RELOADED
+        self.manager.settle_reload_debt()
+        self.assertEqual((self.reloads, self.manager.loaded_config()), (2, BASE))
+
+    def test_successful_apply_pays_the_owed_reload(self):
+        self.half_sent_change_with_a_failed_reload()
+        self.reload_result = RELOADED
+        self.assertEqual(self.manager.apply_config(WITH_SRV3)[2], True)
+        self.manager.settle_reload_debt()
+        self.assertEqual(self.reloads, 1)
+
+    def test_rule_change_pays_the_owed_reload(self):
+        self.half_sent_change_with_a_failed_reload()
+        self.reload_result = RELOADED
+        self.assertEqual(self.manager.delete_rule("lb"), (True, "Rule deleted"))
+        self.manager.settle_reload_debt()
+        self.assertEqual(self.reloads, 1)
+
+    def test_stopped_haproxy_drops_the_owed_reload(self):
+        # Остановленный HAProxy при старте прочитает восстановленный файл сам
+        self.half_sent_change_with_a_failed_reload()
+        self.reload_result = (True, "Config saved (HAProxy not running)")
+        self.manager.settle_reload_debt()
+        self.assertIsNone(self.manager.loaded_config())
+        self.reload_result = RELOADED
+        self.manager.settle_reload_debt()
+        self.assertEqual(self.reloads, 1)
+
+    def test_nothing_owed_touches_nothing(self):
+        self.loaded()
+        untouchable = ("reload", "runtime_command", "read_live_proxies", "_read_config", "check_config", "is_running")
+        for name in untouchable:
+            setattr(self.manager, name, mock.Mock())
+        self.manager._executor = mock.Mock()
+        self.manager.settle_reload_debt()
+        for name in untouchable + ("_executor",):
+            with self.subTest(name):
+                self.assertEqual(getattr(self.manager, name).mock_calls, [])
 
     def test_crash_between_the_file_and_the_socket_means_reload(self):
         self.loaded()

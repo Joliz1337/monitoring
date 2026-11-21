@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives import hashes
 
 from app.config import get_settings
 from app.services import cpu_affinity
-from app.services.haproxy_live_apply import LIVE_MIN_HAPROXY, LivePlan, apply_live, plan_live_change
+from app.services.haproxy_live_apply import LIVE_MIN_HAPROXY, LivePlan, LiveRefusal, apply_live, plan_live_change
 from app.services.host_executor import get_host_executor
 
 logger = logging.getLogger(__name__)
@@ -192,6 +192,11 @@ class HAProxyManager:
         # Конфиг, к которому агент сам привёл HAProxy последним reload или правкой через сокет
         self._loaded_config: Optional[str] = None
         self._loaded_mark_path = Path(self.settings.traffic_db_path).parent / LOADED_MARK_NAME
+        # Долг reload: часть правки ушла в сокет, а запасной reload не прошёл — HAProxy работает не с
+        # восстановленным файлом, пока reload не удастся. Только в памяти: после рестарта агента
+        # загруженное и так неизвестно, и первое применение перезагрузит HAProxy
+        self._reload_owed = False
+        self._owed_reload_failing = False
         self._recall_loaded()
 
     @contextmanager
@@ -1319,7 +1324,7 @@ resolvers mydns
             refused = [combined for combined in changed + stale if not self.refresh_certificate(combined)]
             if not refused:
                 return
-            success, message = self.reload(auto_start=False)
+            success, message = self._reload_from_file(auto_start=False)
             if not success:
                 logger.error("HAProxy still serves old certificates %s: %s",
                              ", ".join(map(str, refused)), message)
@@ -1471,13 +1476,13 @@ backend {backend_name}
                 return False, f"Config validation failed: {error}"
 
             # Reload with auto_start=False - don't fail if service not running
-            success, reload_msg = self.reload(auto_start=False)
+            success, reload_msg = self._reload_from_file(auto_start=False)
             if not success:
                 rollback()
                 return False, f"Reload failed: {reload_msg}"
 
         # Return message based on reload result
-        if "not running" in reload_msg or "stopped" in reload_msg:
+        if self._left_stopped(reload_msg):
             return True, f"Rule created ({reload_msg})"
         return True, "Rule created"
 
@@ -1511,13 +1516,13 @@ backend {backend_name}
                 return False, f"Config validation failed: {error}"
 
             # Reload with auto_start=False - don't fail if service not running
-            success, reload_msg = self.reload(auto_start=False)
+            success, reload_msg = self._reload_from_file(auto_start=False)
             if not success:
                 rollback()
                 return False, f"Reload failed: {reload_msg}"
 
         # Return message based on reload result
-        if "not running" in reload_msg or "stopped" in reload_msg:
+        if self._left_stopped(reload_msg):
             return True, f"Rule deleted ({reload_msg})"
         return True, "Rule deleted"
     
@@ -1617,13 +1622,13 @@ backend {backend_name}
                 return False, f"Config validation failed: {error}"
 
             # Reload with auto_start=False - don't fail if service not running
-            success, reload_msg = self.reload(auto_start=False)
+            success, reload_msg = self._reload_from_file(auto_start=False)
             if not success:
                 rollback()
                 return False, f"Reload failed: {reload_msg}"
 
         # Return message based on reload result
-        if "not running" in reload_msg or "stopped" in reload_msg:
+        if self._left_stopped(reload_msg):
             return True, f"Rule updated ({reload_msg})"
         return True, "Rule updated"
     
@@ -1683,19 +1688,24 @@ backend {backend_name}
             if not reload_after:
                 return True, "Config applied (reload skipped)", False
 
-            if live_plan is not None and self._applied_live(live_plan):
-                self._remember_loaded(config_content)
-                return True, f"Config applied without reload: {live_plan.summary()}", False
+            refusal: Optional[LiveRefusal] = None
+            if live_plan is not None:
+                refusal = self._apply_live(live_plan)
+                if refusal is None:
+                    self._remember_loaded(config_content)
+                    return True, f"Config applied without reload: {live_plan.summary()}", False
 
             # ensure_started=True поднимает остановленный сервис (start + enable),
             # иначе только reload работающего, а остановленный остаётся лежать
-            success, reload_msg = self.reload(auto_start=ensure_started)
+            success, reload_msg = self._reload_from_file(auto_start=ensure_started)
             if not success:
+                # Откат и тут: файл мог пройти haproxy -c, но не подняться
                 rollback()
+                if refusal is not None and refusal.touched:
+                    self._owe_reload(refusal.reason, reload_msg)
                 return False, f"Reload failed: {reload_msg}", False
 
-        # Check if HAProxy was actually reloaded or just config saved
-        if "not running" in reload_msg or "stopped" in reload_msg:
+        if self._left_stopped(reload_msg):
             return True, f"Config applied ({reload_msg})", False
         self._remember_loaded(config_content)
         return True, "Config applied and reloaded", True
@@ -1742,13 +1752,52 @@ backend {backend_name}
             return None
         return plan
 
-    def _applied_live(self, plan: LivePlan) -> bool:
-        reason = apply_live(plan, self.runtime_command, self.read_live_proxies)
-        if reason is not None:
-            logger.warning("HAProxy live apply refused, falling back to reload: %s", reason)
-            return False
+    def _apply_live(self, plan: LivePlan) -> Optional[LiveRefusal]:
+        refusal = apply_live(plan, self.runtime_command, self.read_live_proxies)
+        if refusal is not None:
+            logger.warning("HAProxy live apply refused, falling back to reload: %s", refusal.reason)
+            return refusal
         logger.info("HAProxy config applied without reload: %s", plan.summary())
-        return True
+        return None
+
+    @staticmethod
+    def _left_stopped(reload_message: str) -> bool:
+        """reload лишь сохранил конфиг: HAProxy остановлен и прочитает файл при старте."""
+        return "not running" in reload_message or "stopped" in reload_message
+
+    def _reload_from_file(self, auto_start: bool) -> tuple[bool, str]:
+        """reload под замком изменения конфига: удавшийся привёл HAProxy к файлу на диске и снял долг reload."""
+        success, message = self.reload(auto_start=auto_start)
+        if success:
+            self._reload_owed = self._owed_reload_failing = False
+        return success, message
+
+    def _owe_reload(self, live_reason: str, reload_message: str) -> None:
+        self._reload_owed, self._owed_reload_failing = True, False
+        logger.error("HAProxy may run servers that are not in its config: the change was partly sent through the "
+                     "stats socket (%s) and the fallback reload failed (%s). The config file is restored; the agent "
+                     "retries the reload until it succeeds", live_reason, reload_message)
+
+    def settle_reload_debt(self) -> None:
+        """Повтор reload, оставшегося долгом: HAProxy должен работать с восстановленным файлом, а не с
+        частью команд сокета. Долга нет — ни файла, ни сокета, ни systemctl."""
+        if not self._reload_owed:
+            return
+        with self.config_settled():
+            # Пока ждали замка, долг мог снять reload применения
+            if not self._reload_owed:
+                return
+            success, message = self._reload_from_file(auto_start=False)
+            if not success:
+                if not self._owed_reload_failing:
+                    logger.warning("Owed HAProxy reload failed again, will retry: %s", message)
+                self._owed_reload_failing = True
+                return
+            if self._left_stopped(message):
+                logger.info("HAProxy is stopped: the owed reload is dropped, it reads the restored config at start")
+                return
+            self._remember_loaded(self._read_config())
+            logger.info("Owed HAProxy reload done: HAProxy runs the restored config")
     
     def get_available_certs(self) -> list[str]:
         """Get list of available certificates from /etc/letsencrypt/live/"""

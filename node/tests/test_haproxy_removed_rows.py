@@ -11,6 +11,7 @@ hard-stop-after.
 import asyncio
 import os
 import sys
+import threading
 import unittest
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -383,9 +384,44 @@ class BackgroundLoopTests(unittest.IsolatedAsyncioTestCase):
             await rows.stop()
         self.assertGreater(len(rounds), 1)
 
+    async def test_owed_reload_is_retried_off_the_event_loop_before_each_pass(self):
+        loop_thread = threading.get_ident()
+        steps: list[tuple[str, bool]] = []
 
-class SingletonTests(unittest.TestCase):
-    """Боевая сборка подключает круг к менеджеру HAProxy: к его замку и к конфигу, с которым HAProxy работает."""
+        def settle_reload_debt() -> None:
+            steps.append(("reload debt", threading.get_ident() != loop_thread))
+
+        def tick() -> list:
+            steps.append(("pass", threading.get_ident() != loop_thread))
+            return []
+
+        rows = RemovedRows(lambda command: "", lambda: [], lambda: CONFIG, settle_reload_debt=settle_reload_debt)
+        rows.tick = tick
+        with mock.patch.object(removed_module, "SWEEP_SECONDS", 0.01):
+            await rows.start()
+            await asyncio.sleep(0.1)
+            await rows.stop()
+        self.assertEqual(steps[:4], [("reload debt", True), ("pass", True)] * 2)
+
+    async def test_failed_reload_retry_does_not_skip_the_pass(self):
+        passes = []
+
+        def settle_reload_debt() -> None:
+            raise ValueError("unexpected")
+
+        rows = RemovedRows(lambda command: "", lambda: [], lambda: CONFIG, settle_reload_debt=settle_reload_debt)
+        rows.tick = lambda: passes.append(True) or []
+        with mock.patch.object(removed_module, "SWEEP_SECONDS", 0.01), \
+                self.assertLogs(removed_module.logger, level="ERROR"):
+            await rows.start()
+            await asyncio.sleep(0.1)
+            await rows.stop()
+        self.assertTrue(passes)
+
+
+class SingletonTests(unittest.IsolatedAsyncioTestCase):
+    """Боевая сборка подключает круг к менеджеру HAProxy: к его замку, к конфигу, с которым HAProxy
+    работает, и к повтору reload, оставшегося долгом."""
 
     def setUp(self):
         self.haproxy = relay_rows()
@@ -409,6 +445,14 @@ class SingletonTests(unittest.TestCase):
         self.assertEqual(get_removed_rows().tick(), [(LB, "srv2")])
         self.assertEqual(self.settled, [("enter", 0), ("exit", 1)])
         self.manager.loaded_config.assert_called_with()
+
+    async def test_loop_retries_the_reload_owed_by_the_manager(self):
+        with mock.patch.object(removed_module, "SWEEP_SECONDS", 0.01):
+            rows = get_removed_rows()
+            await rows.start()
+            await asyncio.sleep(0.1)
+            await rows.stop()
+        self.manager.settle_reload_debt.assert_called_with()
 
 
 class ApplyRouteTests(unittest.TestCase):

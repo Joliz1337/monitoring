@@ -379,32 +379,36 @@ class ApplyLiveTests(unittest.TestCase):
 
     def test_refused_add_is_an_error(self):
         self.haproxy.add_reply = REFUSED_ADD
-        reason = apply_live(LivePlan(add=(NEW_SRV3,), remove=((LB, "srv1"),)), self.haproxy.run, self.haproxy.read)
-        self.assertIn(ADD_SRV3, reason)
-        self.assertIn(REFUSED_ADD, reason)
+        refusal = apply_live(LivePlan(add=(NEW_SRV3,), remove=((LB, "srv1"),)), self.haproxy.run, self.haproxy.read)
+        self.assertIn(ADD_SRV3, refusal.reason)
+        self.assertIn(REFUSED_ADD, refusal.reason)
         self.assertEqual((self.haproxy.commands, self.haproxy.reads), ([ADD_SRV3], 0))
+        self.assertFalse(refusal.touched)
 
     def test_failed_enable_health_is_an_error(self):
         # Без enable health строка встала бы в работу без проверок, а сверка этого не видит
         self.haproxy.answers[f"enable health {LB}/srv3"] = "Health checks are not configured on this server.\n"
-        reason = apply_live(LivePlan(add=(NEW_SRV3,)), self.haproxy.run, self.haproxy.read)
-        self.assertIn(f"enable health {LB}/srv3", reason)
+        refusal = apply_live(LivePlan(add=(NEW_SRV3,)), self.haproxy.run, self.haproxy.read)
+        self.assertIn(f"enable health {LB}/srv3", refusal.reason)
         self.assertNotIn(f"set server {LB}/srv3 state ready", self.haproxy.commands)
+        self.assertTrue(refusal.touched)
 
     def test_error_reply_to_a_state_command_is_an_error(self):
         self.haproxy.answers[f"set server {LB}/srv1 state maint"] = PERMISSION_DENIED
         plan = LivePlan(remove=((LB, "srv1"), (LB, "srv2")))
-        reason = apply_live(plan, self.haproxy.run, self.haproxy.read)
-        self.assertIn(f"set server {LB}/srv1 state maint", reason)
-        self.assertIn("Permission denied", reason)
+        refusal = apply_live(plan, self.haproxy.run, self.haproxy.read)
+        self.assertIn(f"set server {LB}/srv1 state maint", refusal.reason)
+        self.assertIn("Permission denied", refusal.reason)
         self.assertEqual((len(self.haproxy.commands), self.haproxy.reads), (1, 0))
+        self.assertFalse(refusal.touched)
 
     def test_added_row_left_in_maint_is_an_error(self):
         # HAProxy промолчал, но строку не включил — это видит только сверка
         self.haproxy.answers[f"set server {LB}/srv3 state ready"] = ""
-        reason = apply_live(LivePlan(add=(NEW_SRV3,)), self.haproxy.run, self.haproxy.read)
-        self.assertIn(f"{LB}/srv3", reason)
-        self.assertIn("MAINT", reason)
+        refusal = apply_live(LivePlan(add=(NEW_SRV3,)), self.haproxy.run, self.haproxy.read)
+        self.assertIn(f"{LB}/srv3", refusal.reason)
+        self.assertIn("MAINT", refusal.reason)
+        self.assertTrue(refusal.touched)
 
     def test_added_row_without_status_is_an_error(self):
         # Строку CSV, обрезанную лимитом ответа сокета, _parse_show_stat отдаёт с пустым статусом
@@ -415,8 +419,9 @@ class ApplyLiveTests(unittest.TestCase):
                     row["status"] = ""
             return proxies
 
-        reason = apply_live(LivePlan(add=(NEW_SRV3,)), self.haproxy.run, truncated)
-        self.assertIn(f"added {LB}/srv3", reason)
+        refusal = apply_live(LivePlan(add=(NEW_SRV3,)), self.haproxy.run, truncated)
+        self.assertIn(f"added {LB}/srv3", refusal.reason)
+        self.assertTrue(refusal.touched)
 
     def test_added_row_cut_inside_its_status_is_an_error(self):
         # Колонка addr идёт после status: пустой addr — строка обрезана, статус «MAI» недочитан
@@ -427,28 +432,32 @@ class ApplyLiveTests(unittest.TestCase):
                     row["status"], row["addr"] = "MAI", None
             return proxies
 
-        reason = apply_live(LivePlan(add=(NEW_SRV3,)), self.haproxy.run, truncated)
-        self.assertIn(f"added {LB}/srv3", reason)
+        refusal = apply_live(LivePlan(add=(NEW_SRV3,)), self.haproxy.run, truncated)
+        self.assertIn(f"added {LB}/srv3", refusal.reason)
+        self.assertTrue(refusal.touched)
 
     def test_added_row_missing_from_show_stat_is_an_error(self):
         row = NewRow(LB, "srv3", ServerLine("10.0.0.3:443", (), ()))
         self.haproxy.answers[f"add server {LB}/srv3 10.0.0.3:443"] = REGISTERED_REPLY
         self.haproxy.answers[f"set server {LB}/srv3 state ready"] = ""
-        reason = apply_live(LivePlan(add=(row,)), self.haproxy.run, self.haproxy.read)
-        self.assertIn(f"{LB}/srv3", reason)
-        self.assertIn("missing", reason)
+        refusal = apply_live(LivePlan(add=(row,)), self.haproxy.run, self.haproxy.read)
+        self.assertIn(f"{LB}/srv3", refusal.reason)
+        self.assertIn("missing", refusal.reason)
+        self.assertTrue(refusal.touched)
 
     def test_address_that_did_not_change_is_an_error(self):
         self.haproxy.answers[f"set server {LB}/srv2 addr 10.0.0.9 port 8443"] = PERMISSION_DENIED
-        reason = apply_live(LivePlan(readdress=(Readdress(LB, "srv2", "10.0.0.9", 8443),)),
+        refusal = apply_live(LivePlan(readdress=(Readdress(LB, "srv2", "10.0.0.9", 8443),)),
                             self.haproxy.run, self.haproxy.read)
-        self.assertIn(f"{LB}/srv2", reason)
-        self.assertIn("10.0.0.2:443", reason)
+        self.assertIn(f"{LB}/srv2", refusal.reason)
+        self.assertIn("10.0.0.2:443", refusal.reason)
+        self.assertTrue(refusal.touched)
 
     def test_removed_row_still_in_work_is_an_error(self):
         self.haproxy.answers[f"set server {LB}/srv1 state maint"] = ""
-        reason = apply_live(LivePlan(remove=((LB, "srv1"),)), self.haproxy.run, self.haproxy.read)
-        self.assertIn(f"removed {LB}/srv1 is still UP", reason)
+        refusal = apply_live(LivePlan(remove=((LB, "srv1"),)), self.haproxy.run, self.haproxy.read)
+        self.assertIn(f"removed {LB}/srv1 is still UP", refusal.reason)
+        self.assertTrue(refusal.touched)
 
     def test_removed_row_deleted_before_the_check_is_fine(self):
         # Строку в maint, которой нет в конфиге на диске, круг удаления может убрать ещё до сверки
@@ -459,18 +468,20 @@ class ApplyLiveTests(unittest.TestCase):
     def test_socket_failure_is_an_error(self):
         self.haproxy.socket_down = True
         plan = LivePlan(add=(NEW_SRV3,), readdress=(Readdress(LB, "srv2", "10.0.0.9", 8443),))
-        reason = apply_live(plan, self.haproxy.run, self.haproxy.read)
-        self.assertIn(f"set server {LB}/srv2 addr 10.0.0.9 port 8443", reason)
-        self.assertIn("Connection refused", reason)
+        refusal = apply_live(plan, self.haproxy.run, self.haproxy.read)
+        self.assertIn(f"set server {LB}/srv2 addr 10.0.0.9 port 8443", refusal.reason)
+        self.assertIn("Connection refused", refusal.reason)
         self.assertEqual(len(self.haproxy.commands), 1)
+        self.assertTrue(refusal.touched)
 
     def test_unreadable_show_stat_is_an_error(self):
         def unreadable() -> list[dict]:
             raise OSError("HAProxy did not answer 'show stat'")
 
-        reason = apply_live(LivePlan(remove=((LB, "srv1"),)), self.haproxy.run, unreadable)
-        self.assertIn("show stat", reason)
-        self.assertIn("did not answer", reason)
+        refusal = apply_live(LivePlan(remove=((LB, "srv1"),)), self.haproxy.run, unreadable)
+        self.assertIn("show stat", refusal.reason)
+        self.assertIn("did not answer", refusal.reason)
+        self.assertTrue(refusal.touched)
 
     def test_empty_plan_touches_nothing(self):
         self.assertIsNone(apply_live(LivePlan(), self.haproxy.run, self.haproxy.read))

@@ -75,6 +75,14 @@ class LivePlan:
         return ", ".join(parts) or "no functional changes"
 
 
+@dataclass(frozen=True)
+class LiveRefusal:
+    """Почему правка идёт через reload. touched — в HAProxy могла уйти хоть одна команда сокета:
+    тогда без reload он работает не с файлом на диске."""
+    reason: str
+    touched: bool = False
+
+
 def _plural(count: int) -> str:
     return "" if count == 1 else "s"
 
@@ -324,22 +332,25 @@ def _mismatch(plan: LivePlan, live: Mapping[RowKey, dict]) -> Optional[str]:
 
 
 def apply_live(plan: LivePlan, run_command: Callable[[str], str],
-               read_proxies: Callable[[], list[dict]]) -> Optional[str]:
+               read_proxies: Callable[[], list[dict]]) -> Optional[LiveRefusal]:
     """Выполняет план через админ-сокет и сверяет итог по свежему show stat.
 
     None — применено; иначе причина отказа с командой или строкой, на которой не сошлось. После
     первого сбоя команды не идут: вызывающий всё равно делает reload, и тот приведёт HAProxy к файлу."""
     if plan.is_empty:
         return None
-    for command, accepted in _steps(plan):
+    for sent, (command, accepted) in enumerate(_steps(plan)):
         try:
             reply = run_command(command)
         except OSError as e:
-            return f"{command}: stats socket failed: {e}"
+            # Ответ не пришёл — команда могла и выполниться
+            return LiveRefusal(f"{command}: stats socket failed: {e}", touched=True)
         if accepted is not None and not accepted(reply):
-            return f"{command}: HAProxy answered {reply.strip()!r}"
+            # Отказанную команду HAProxy не выполнил: в нём только то, что прошло до неё
+            return LiveRefusal(f"{command}: HAProxy answered {reply.strip()!r}", touched=sent > 0)
     try:
         proxies = read_proxies()
     except OSError as e:
-        return f"show stat after the changes: stats socket failed: {e}"
-    return _mismatch(plan, _live_rows(proxies))
+        return LiveRefusal(f"show stat after the changes: stats socket failed: {e}", touched=True)
+    mismatch = _mismatch(plan, _live_rows(proxies))
+    return None if mismatch is None else LiveRefusal(mismatch, touched=True)

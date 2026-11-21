@@ -44,11 +44,14 @@ class RemovedRows:
         read_config: Callable[[], Optional[str]],
         clock: Callable[[], float] = time.monotonic,
         config_settled: Callable[[], ContextManager[None]] = nullcontext,
+        settle_reload_debt: Callable[[], None] = lambda: None,
     ):
         self._run_command = run_command
         self._read_proxies = read_proxies
         # Проход целиком внутри: пока менеджер меняет конфиг, команды HAProxy не уходят
         self._config_settled = config_settled
+        # Повтор reload, который менеджер остался должен; своего круга у повтора нет, он идёт с этим
+        self._settle_reload_debt = settle_reload_debt
         # Конфиг, с которым работает HAProxy; None — неизвестно, и по файлу на диске кандидатов не ищут
         self._read_config = read_config
         self._clock = clock
@@ -162,6 +165,11 @@ class RemovedRows:
     async def _loop(self) -> None:
         while True:
             await asyncio.sleep(SWEEP_SECONDS)
+            # До прохода: после удавшегося reload загруженный конфиг известен, и проход не откладывается
+            try:
+                await asyncio.to_thread(self._settle_reload_debt)
+            except Exception:
+                logger.exception("Owed HAProxy reload retry failed, will retry")
             try:
                 await asyncio.to_thread(self.tick)
             except Exception:
@@ -177,5 +185,6 @@ def get_removed_rows() -> RemovedRows:
     if _removed_rows is None:
         manager = get_haproxy_manager()
         _removed_rows = RemovedRows(manager.runtime_command, manager.read_live_proxies, manager.loaded_config,
-                                    config_settled=manager.config_settled)
+                                    config_settled=manager.config_settled,
+                                    settle_reload_debt=manager.settle_reload_debt)
     return _removed_rows
