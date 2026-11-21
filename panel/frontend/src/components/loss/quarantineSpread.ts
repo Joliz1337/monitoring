@@ -29,7 +29,8 @@ export function indexProbes(targets: LossTarget[]): ProbeIndex {
 
 // Не работает — релей есть в списке автоотключения либо его замер прямо сейчас говорит то же:
 // сервер не отвечает на проверку «как клиент» или потери не ниже порога отключения. Так считаются
-// и релеи, которым отключать запрещено или у которых автоотключение приостановлено.
+// и релеи, которым отключать запрещено или у которых автоотключение приостановлено. Релей, который
+// ведёт сервер через запасной адрес, работает, хотя замер с его выходного адреса — «не отвечает».
 // null — адреса нет в таблице потерь (сколько релеев его держат, неизвестно) или он везде работает
 export function spreadOf(
   group: AddressGroup, mergePorts: boolean, probes: ProbeIndex, lossThreshold: number | null,
@@ -39,11 +40,12 @@ export function spreadOf(
     : group.ports.flatMap(port => probes.byTarget.get(`${group.ip}:${port}`) ?? [])
   if (probed.length === 0) return null
 
-  const failing = new Set(group.items.map(item => item.server_id))
-  const holding = new Set(failing)
-  for (const { relays } of probed) {
+  const holding = new Set(group.items.map(item => item.server_id))
+  const failing = new Set(group.items.filter(item => item.exit === null).map(item => item.server_id))
+  for (const { relays, reserve } of probed) {
     for (const relay of relays) {
       holding.add(relay.server_id)
+      if (String(relay.server_id) in reserve) continue
       const lossy = lossThreshold !== null && relay.loss_pct >= lossThreshold
       if (relay.answers === false || lossy) failing.add(relay.server_id)
     }

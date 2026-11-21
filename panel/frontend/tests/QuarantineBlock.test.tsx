@@ -342,6 +342,40 @@ describe('Потери: блок «Отключённые адреса»', () =>
     expect(row.textContent).toContain('Отключён на 1 релее · Вк мост 5')
   })
 
+  it('в сводке карточки пары на запасном — своим числом, а не среди отключённых', () => {
+    show(overview([
+      item('193.141.60.121:8449', BRIDGE_3),
+      item('193.141.60.129:8443', BRIDGE_3, { exit: '10.0.0.113' }),
+    ]))
+
+    expect(card('Тубо 2').textContent).toContain('2 адреса · отключено 1 · на запасном: 1')
+  })
+
+  it('карточка, где единственная пара на запасном, отключённых не называет', () => {
+    show(overview([item('193.141.60.129:8443', BRIDGE_3, { exit: '10.0.0.113' })]))
+    const summary = card('Тубо 2').querySelector('header')?.textContent
+
+    expect(summary).toContain('1 адрес · на запасном: 1')
+    expect(summary).not.toContain('отключено')
+  })
+
+  it('релей, который ведёт адрес через запасной, в «N из M» неработающим не считается', () => {
+    const view = overview([
+      item('193.141.60.129:8443', BRIDGE_3, { exit: '10.0.0.113' }),
+      item('193.141.60.129:8443', BRIDGE_5),
+    ])
+    // Замер с выходного адреса у переведённого релея по-прежнему «не отвечает»
+    const moved = { ...probed('193.141.60.129:8443', [measured(BRIDGE_3, 100, false), measured(BRIDGE_5, 100, false)]), reserve: { '3': '10.0.0.113' } }
+    const { unmount } = show(view, { targets: [moved] })
+    expect(rowOf('193.141.60.129:8443').textContent).toContain('1 из 2')
+    unmount()
+
+    show(overview([item('193.141.60.129:8443', BRIDGE_3, { exit: '10.0.0.113' })]), {
+      targets: [{ ...probed('193.141.60.129:8443', [measured(BRIDGE_3, 100, false)]), reserve: { '3': '10.0.0.113' } }],
+    })
+    expect(rowOf('193.141.60.129:8443').textContent).not.toContain(' из ')
+  })
+
   it('сервер на запасном адресе можно вернуть, как отключённый', async () => {
     const release = vi.spyOn(lossApi, 'releaseQuarantine').mockResolvedValue({ data: { released: true } } as never)
     const { onReleased } = show(overview([item('193.141.60.129:8443', BRIDGE_3, { exit: '10.0.0.113' })]))

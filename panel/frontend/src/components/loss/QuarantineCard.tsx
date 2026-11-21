@@ -4,7 +4,7 @@ import { toast } from 'sonner'
 import { Loader2, Network, Server } from 'lucide-react'
 import QuarantineAddressRow, { type AddressActions } from './QuarantineAddressRow'
 import { releaseItems } from './quarantineRelease'
-import { releasable, type AddressGroup, type CardGroup } from './quarantineGroups'
+import { releasable, situationState, type AddressGroup, type CardGroup, type SituationState } from './quarantineGroups'
 import { spreadOf, type ProbeIndex } from './quarantineSpread'
 
 // У ноды и у релея бывают десятки отключённых адресов — карточка показывает первые
@@ -68,8 +68,8 @@ function ReleaseAllButton({ count, releasing, onConfirmed }: ReleaseAllProps) {
   )
 }
 
-function countWith(addresses: AddressGroup[], state: 'would_disable' | 'blocked'): number {
-  return addresses.filter(address => address.items.some(item => item.state === state)).length
+function countWith(addresses: AddressGroup[], states: SituationState[]): number {
+  return addresses.filter(address => address.items.some(item => states.includes(situationState(item)))).length
 }
 
 export default function QuarantineCard({ group, byRelay, mergePorts, now, probes, lossThreshold, ...actions }: Props) {
@@ -81,12 +81,16 @@ export default function QuarantineCard({ group, byRelay, mergePorts, now, probes
   const name = group.title ?? t('loss.owner_unknown')
   const Icon = byRelay ? Network : Server
   const returnable = group.addresses.filter(address => releasable(address.items).length > 0)
-  const wouldDisable = countWith(group.addresses, 'would_disable')
-  const refused = countWith(group.addresses, 'blocked')
+  // Пара на запасном для клиентов работает — в «отключено» она не входит, у неё своё число
+  const disabled = countWith(group.addresses, ['disabled', 'pending'])
+  const onReserve = countWith(group.addresses, ['on_reserve'])
+  const wouldDisable = countWith(group.addresses, ['would_disable'])
+  const refused = countWith(group.addresses, ['blocked'])
   const shown = showAll ? group.addresses : group.addresses.slice(0, ADDRESSES_SHOWN)
   // Сводка под именем карточки: каждое число переносится на новую строку целиком
   const facts = [{ text: t('loss.quarantine_node_addresses', { count: group.addresses.length }), alarming: false }]
-  if (returnable.length > 0) facts.push({ text: t('loss.quarantine_node_disabled', { count: returnable.length }), alarming: false })
+  if (disabled > 0) facts.push({ text: t('loss.quarantine_node_disabled', { count: disabled }), alarming: false })
+  if (onReserve > 0) facts.push({ text: t('loss.quarantine_node_on_reserve', { count: onReserve }), alarming: false })
   if (wouldDisable > 0) facts.push({ text: t('loss.quarantine_node_would_disable', { count: wouldDisable }), alarming: false })
   if (refused > 0) facts.push({ text: t('loss.quarantine_node_blocked', { count: refused }), alarming: true })
 
