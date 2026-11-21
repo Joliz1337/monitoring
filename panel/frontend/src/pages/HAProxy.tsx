@@ -1384,7 +1384,8 @@ export default function HAProxy() {
                                         serverName={server?.name ?? ''}
                                         addr={row.addr}
                                         probe={row.probe}
-                                        ways={row.addr ? waysByAddr.get(row.addr) : undefined}
+                                        // Запасная строка и есть путь с другого IP: метке «там лучше» у неё не место
+                                        ways={row.addr && !row.reserve_exit ? waysByAddr.get(row.addr) : undefined}
                                       />
                                     )}
                                   </td>

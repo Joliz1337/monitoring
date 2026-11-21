@@ -802,7 +802,8 @@ class LossProbe:
             return []
         exits, spare = self.exits_for(target), self.spare_for(target)
         # Счётчики HAProxy видят, что клиентам сервер отвечает: значит, он просто не говорит
-        # с незнакомцем, и молчание на проверку ничего не значит — как в общем вердикте адреса
+        # с незнакомцем, и молчание на проверку ничего не значит — как в общем вердикте адреса.
+        # У пути запасной строки в работе клиенты свои — и счётчики её собственные
         silence_counts = self._stalled(target) is not False
         active_exit = self._active_exit(target)
         used = [
@@ -812,10 +813,19 @@ class LossProbe:
         ]
         unused = [
             self._way_row(self._spare_windows.get((target, local_ip)), self._spare_answers.get((target, local_ip)),
-                          local_ip, False, len(spare), silence_counts, active=local_ip == active_exit)
+                          local_ip, False, len(spare),
+                          self._reserve_silence_counts(target) if local_ip == active_exit else silence_counts,
+                          active=local_ip == active_exit)
             for local_ip in spare
         ]
         return [row for row in used + unused if row is not None]
+
+    def _reserve_silence_counts(self, target: Target) -> bool:
+        return self._reserve_stalled(target) is not False
+
+    def _fresh_answer(self, seen: Optional[Seen], queue: int, silence_counts: bool) -> Optional[bool]:
+        answers = seen.answered if seen is not None and seen.fresh(self._clock(), queue) else None
+        return None if answers is False and not silence_counts else answers
 
     def all_ways(self, readable: set[Source]) -> list[dict]:
         """Разбивка по своим адресам для всех адресов назначения разом: панель отмечает на
@@ -832,11 +842,10 @@ class LossProbe:
         stats = window.stats() if window else None
         if stats is None:
             return None
-        answers = seen.answered if seen is not None and seen.fresh(self._clock(), queue) else None
         return {
             "local_ip": local_ip, "used": used, "active": active,
             "loss_pct": stats.loss_pct, "rtt_ms": stats.rtt_ms, "samples": stats.samples,
-            "answers": None if answers is False and not silence_counts else answers,
+            "answers": self._fresh_answer(seen, queue, silence_counts),
             # Адреса очереди проверяются по одному за раунд: окно пути набрано за столько секунд
             "span_sec": round(stats.samples * ATTEMPT_INTERVAL_SEC * queue),
         }
@@ -876,10 +885,24 @@ class LossProbe:
             stats.answers = self._client_verdict(target)
         return stats
 
+    def reserve_stats(self, target: Optional[Target], exit_ip: str) -> Optional[ProbeStats]:
+        """Итог пути через запасной адрес — для запасной строки: справочное окно пути и ответ
+        сервера с этого адреса. Вердикт основного адреса сюда не входит: у переведённого сервера
+        он «не отвечает», а через запасной сервер работает."""
+        window = self._spare_windows.get((target, exit_ip)) if target else None
+        stats = window.stats() if window else None
+        if stats is not None:
+            stats.answers = self._fresh_answer(self._spare_answers.get((target, exit_ip)),
+                                               len(self.spare_for(target)), self._reserve_silence_counts(target))
+        return stats
+
     def annotate_haproxy(self, stats: HAProxyStatsResponse) -> HAProxyStatsResponse:
+        """Строка с `reserve_exit` (запасная, её метит роутер) — замер своего пути, остальные — адреса."""
         for proxy in stats.proxies:
             for server in proxy.servers:
-                server.probe = self.stats_for(parse_addr(server.addr or ""))
+                target = parse_addr(server.addr or "")
+                server.probe = (self.reserve_stats(target, server.reserve_exit) if server.reserve_exit
+                                else self.stats_for(target))
         return stats
 
     def annotate_dnat(self, state: DnatStateResponse) -> DnatStateResponse:

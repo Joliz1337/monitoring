@@ -1568,6 +1568,37 @@ class FrequentProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(MAX_TARGETS * 2 * CLIENT_PROBE_TIMEOUT_SEC / MAX_CONCURRENT_CLIENT_PROBES,
                              CLIENT_PROBE_INTERVAL_SEC)
 
+    @staticmethod
+    def annotated(probe: LossProbe) -> tuple:
+        """Основная строка сервера и его запасная строка в работе — как их размечает роутер статистики."""
+        stats = HAProxyStatsResponse(available=True, proxies=[HAProxyProxyStats(name="backend_tcp_lb", servers=[
+            server_row("srv9", "10.0.0.5:443"),
+            HAProxyStatRow(name="srv9_rsv_10.0.0.113", kind="server", status="UP", addr="10.0.0.5:443",
+                           reserve_exit="10.0.0.113"),
+        ])])
+        main, reserve = probe.annotate_haproxy(stats).proxies[0].servers
+        return main.probe, reserve.probe
+
+    async def test_reserve_row_shows_the_measurement_of_its_own_path(self):
+        probe = self.make({BACKEND: False, (*BACKEND, "10.0.0.113"): True}, reserve=True, active_exit="10.0.0.113")
+        await self.round(probe)
+        main, reserve = self.annotated(probe)
+        self.assertEqual((main.answers, main.samples), (False, 1))
+        self.assertEqual((reserve.answers, reserve.loss_pct, reserve.rtt_ms, reserve.samples),
+                         (True, 0.0, 10.0, REFERENCE_WINDOW_ATTEMPTS))
+
+    async def test_silence_on_the_reserve_path_is_judged_by_the_traffic_of_the_reserve_row(self):
+        # Вето основной строки к пути через запасной не относится: у переведённого сервера клиенты идут по запасной
+        verdicts = {BACKEND: False}
+        for stalled, reserve_stalled, shown in ((False, None, False), (None, False, None)):
+            with self.subTest(stalled=stalled, reserve_stalled=reserve_stalled):
+                probe = self.make(verdicts, reserve=True, active_exit="10.0.0.113", stalled=stalled,
+                                  reserve_stalled=reserve_stalled)
+                await self.round(probe)
+                self.assertIs(self.annotated(probe)[1].answers, shown)
+                active = next(way for way in probe.ways(BACKEND) if way["active"])
+                self.assertIs(active["answers"], shown)
+
     async def test_ways_mark_the_address_in_use(self):
         probe = self.make({BACKEND: False, (*BACKEND, "10.0.0.113"): True}, reserve=True, active_exit="10.0.0.113")
         await self.round(probe)

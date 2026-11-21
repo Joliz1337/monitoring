@@ -354,6 +354,33 @@ describe('Живая статистика: сервер, переведённы�
     expect(screen.queryByText(QUARANTINED)).toBeNull()
   })
 
+  it('у запасной строки — замер её пути и нет метки «с другого IP отвечает»', async () => {
+    const rows = [
+      serverRow('srv9', {
+        status: 'MAINT', quarantined: true, probe: { loss_pct: 0, rtt_ms: 40, samples: 60, answers: false },
+      }),
+      serverRow('srv9_rsv_10.0.0.113', {
+        reserve_exit: '10.0.0.113', probe: { loss_pct: 0, rtt_ms: 39, samples: 30, answers: true },
+      }),
+    ]
+    const stats = { ...liveStats, proxies: [{ name: 'vless', mode: 'tcp', frontend: null, backend: null, servers: rows }] }
+    const way = (local_ip: string, used: boolean, answers: boolean) =>
+      ({ local_ip, used, answers, loss_pct: 0, rtt_ms: 40, samples: 30, span_sec: 60, active: !used })
+    const node = mockApi(() => respond(panelCopy({ stats })))
+    node.live.stats.mockImplementation(() => respond(stats))
+    node.live.ways.mockImplementation(() => respond({
+      status: 'ok', targets: [{ target: '193.141.60.129:8443', ways: [way('10.0.0.97', true, false), way('10.0.0.113', false, true)] }],
+    }))
+    renderPage()
+
+    await waitFor(() => expect(screen.getAllByText('с другого IP отвечает')).toHaveLength(1), WAIT)
+    const reserveRow = screen.getByText('через 10.0.0.113').closest('tr') as HTMLElement
+    expect(within(reserveRow).getByText('0%')).toBeTruthy()
+    expect(within(reserveRow).getByText('39 мс')).toBeTruthy()
+    expect(within(reserveRow).queryByText('с другого IP отвечает')).toBeNull()
+    expect(within(reserveRow).queryByText('не отвечает')).toBeNull()
+  })
+
   it('отключённый сервер без запасной строки в своём правиле — по-прежнему «отключён панелью»', async () => {
     showRules({
       vless: [
