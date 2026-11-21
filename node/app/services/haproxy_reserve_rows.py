@@ -10,6 +10,7 @@ import ipaddress
 from enum import Enum
 from typing import Callable, Collection, Iterable, Optional, Sequence
 
+from .haproxy_config_lines import server_lines, template_has_server as _template_has_server, template_member
 from .haproxy_down_counter import RowKey
 from .haproxy_traffic_watch import CONFIG_SECTIONS
 
@@ -50,12 +51,6 @@ def parse_reserve_row(name: str) -> Optional[tuple[str, str]]:
     return server, exit_ip
 
 
-def _template_has_server(prefix: str, count: str, server: str) -> bool:
-    number = server[len(prefix):]
-    return (server.startswith(prefix) and count.isdigit() and number.isdigit()
-            and 1 <= int(number) <= int(count))
-
-
 def _configured_rows(config: str, rows: Collection[RowKey]) -> set[RowKey]:
     """Какие из строк заданы в конфиге на диске — строкой server или шаблоном server-template."""
     names: dict[str, set[str]] = {}
@@ -93,31 +88,8 @@ def reserve_rows(rows: Iterable[RowKey], read_config: Callable[[], str]) -> froz
 def effective_options(config: str, backend: str, server: str) -> Optional[list[str]]:
     """Опции строки с учётом default-server: из `defaults` он действует на все секции за ней,
     из backend/listen — только на строки ниже себя. Нет такой строки — None."""
-    kind = section = ""
-    from_defaults: list[str] = []
-    inherited: list[str] = []
-    for line in config.splitlines():
-        words = line.split("#", 1)[0].split()
-        if not words:
-            continue
-        keyword = words[0]
-        if keyword in CONFIG_SECTIONS:
-            kind, section = keyword, (words[1] if len(words) > 1 else "")
-            if kind == "defaults":
-                from_defaults = []
-            inherited = list(from_defaults)
-        elif keyword == "default-server":
-            inherited = inherited + words[1:]
-            if kind == "defaults":
-                from_defaults = inherited
-        elif kind not in SERVER_SECTIONS or section != backend:
-            continue
-        elif keyword == "server" and len(words) >= 3 and words[1] == server:
-            return inherited + words[3:]
-        elif (keyword == "server-template" and len(words) >= 4
-              and _template_has_server(words[1], words[2], server)):
-            return inherited + words[4:]
-    return None
+    line = server_lines(config).get((backend, server)) or template_member(config, backend, server)
+    return list(line.options) if line else None
 
 
 def has_check(options: Sequence[str]) -> bool:
