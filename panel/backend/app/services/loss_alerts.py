@@ -201,15 +201,18 @@ AlertEvent = LossEvent | RelayEvent
 
 
 def collect_observations(snapshots: list[RelaySnapshot], excluded: set[int],
-                         rules: TargetRules = TargetRules()) -> dict[str, list[RelayReading]]:
-    """Адрес → что видит каждый релей; окно короче MIN_SAMPLES и скрытые
-    адреса не считаются."""
+                         rules: TargetRules = TargetRules(),
+                         on_reserve: frozenset[tuple[int, str]] = frozenset()) -> dict[str, list[RelayReading]]:
+    """Адрес → что видит каждый релей; окно короче MIN_SAMPLES, скрытые адреса и
+    пары на запасном адресе (сервер отвечает оттуда, а замер идёт с основного) не считаются."""
     observations: dict[str, list[RelayReading]] = {}
     for snapshot in snapshots:
         if snapshot.server_id in excluded:
             continue
         for reading in snapshot.readings:
             if reading.samples < MIN_SAMPLES or rules.mode(reading) is TargetMode.HIDDEN:
+                continue
+            if (snapshot.server_id, reading.key) in on_reserve:
                 continue
             observations.setdefault(reading.key, []).append(
                 RelayReading(snapshot.server_id, snapshot.name, reading)

@@ -167,9 +167,12 @@ async def get_overview():
     targets = build_overview(
         registry.fresh(), registry.owners(), get_server_alerter().loss_episodes(), registry.target_rules(),
     )
-    disabled_on = get_quarantine_runner().disabled_relays()
+    runner = get_quarantine_runner()
+    disabled_on = runner.disabled_relays()
+    reserve_on = runner.reserve_relays()
     for row in targets:
         row["quarantined"] = disabled_on.get(row["target"], [])
+        row["reserve"] = {str(relay_id): exit_ip for relay_id, exit_ip in reserve_on.get(row["target"], {}).items()}
     return {"targets": targets}
 
 

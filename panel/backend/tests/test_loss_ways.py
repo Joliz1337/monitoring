@@ -30,9 +30,9 @@ from app.services.loss_overview import (  # noqa: E402
 
 IP, PORT = "176.97.210.52", 8443
 USED = {"local_ip": "146.185.243.157", "used": True, "loss_pct": 0.0, "rtt_ms": 41.5, "samples": 60,
-        "answers": False, "span_sec": 120}
+        "answers": False, "span_sec": 120, "active": True}
 SPARE = {"local_ip": "10.0.0.97", "used": False, "loss_pct": 3.3, "rtt_ms": 38.0, "samples": 30,
-         "answers": True, "span_sec": 60}
+         "answers": True, "span_sec": 60, "active": False}
 NOTHING = {"status": CheckStatus.UNREACHABLE, "ways": []}
 
 
@@ -106,6 +106,11 @@ class WaysFromServerTests(unittest.IsolatedAsyncioTestCase):
                          httpx.Response(200, json={"ways": "many"}), httpx.Response(502, json={"ways": [USED]})):
             with self.subTest(status=response.status_code, body=response.text[:20]):
                 self.assertEqual(await self.ask(response), NOTHING)
+
+    async def test_way_of_an_older_node_without_the_flag_is_not_active(self):
+        older = {key: value for key, value in USED.items() if key != "active"}
+        result = await self.ask(httpx.Response(200, json={"ways": [older]}))
+        self.assertIs(result["ways"][0]["active"], False)
 
     async def test_rows_that_are_not_objects_are_dropped(self):
         result = await self.ask(httpx.Response(200, json={"ways": [USED, "junk", None, 5]}))

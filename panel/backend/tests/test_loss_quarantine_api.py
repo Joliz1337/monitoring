@@ -154,6 +154,7 @@ class QuarantineRouteTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.runner = mock.Mock()
         self.registry = LossRegistry()
+        self.runner.reserve_relays.return_value = {}
         for name, replacement in (
             ("get_quarantine_runner", mock.Mock(return_value=self.runner)),
             ("get_loss_registry", mock.Mock(return_value=self.registry)),
@@ -195,6 +196,17 @@ class QuarantineRouteTests(unittest.IsolatedAsyncioTestCase):
             response = await loss_router.get_overview()
         marks = {row["target"]: row["quarantined"] for row in response["targets"]}
         self.assertEqual(marks, {"10.0.0.5:443": [1, 4], "10.0.0.6:443": []})
+
+
+    async def test_overview_names_the_reserve_address_of_a_relay_on_the_reserve(self):
+        self.observe(10, "10.9.0.1", "10.0.0.5", "10.0.0.6")
+        self.runner.disabled_relays.return_value = {}
+        self.runner.reserve_relays.return_value = {"10.0.0.5:443": {10: "10.0.0.113"}}
+        alerter = SimpleNamespace(loss_episodes=lambda: {})
+        with mock.patch.object(loss_router, "get_server_alerter", return_value=alerter):
+            response = await loss_router.get_overview()
+        reserve = {row["target"]: row["reserve"] for row in response["targets"]}
+        self.assertEqual(reserve, {"10.0.0.5:443": {"10": "10.0.0.113"}, "10.0.0.6:443": {}})
 
 
 class CheckRouteTests(unittest.IsolatedAsyncioTestCase):

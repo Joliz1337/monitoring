@@ -61,7 +61,8 @@ def _failing(pairs: Iterable[Pair], mode: Mode) -> dict[str, list[Pair]]:
     counted = (PairState.WOULD_DISABLE,) if mode is Mode.OBSERVE else WANTED_STATES
     failing: dict[str, list[Pair]] = {}
     for pair in pairs:
-        if pair.state in counted:
+        # Сервер на запасном адресе клиентам отвечает: «не отвечает» — показание с основного адреса релея
+        if pair.state in counted and not pair.on_reserve:
             failing.setdefault(pair.target, []).append(pair)
     return failing
 

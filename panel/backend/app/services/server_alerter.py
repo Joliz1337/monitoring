@@ -1173,7 +1173,9 @@ class ServerAlerter:
         excluded = excluded_ids | self._trigger_excluded.get("packet_loss", set()) | unsettled
         policy = self._loss_policy(settings)
         rules = registry.target_rules()
-        observations = collect_observations(registry.fresh(), excluded, rules)
+        from app.services.backend_quarantine_runner import get_quarantine_runner
+        on_reserve = get_quarantine_runner().tracker.reserve_pairs()
+        observations = collect_observations(registry.fresh(), excluded, rules, on_reserve)
         events = self._loss.evaluate(
             observations, policy, now, total_only_targets(observations, rules),
             held_targets(observations, held_ips),

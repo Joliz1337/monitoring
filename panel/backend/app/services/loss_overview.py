@@ -26,7 +26,7 @@ WAYS_PATH = "/api/loss-probe/ways"
 ALL_WAYS_PATH = "/api/loss-probe/ways/all"
 # Подсказка открывается по наведению: дольше ждать ноду незачем
 WAYS_TIMEOUT_SEC = 5.0
-WAY_FIELDS = ("local_ip", "used", "loss_pct", "rtt_ms", "samples", "answers", "span_sec")
+WAY_FIELDS = ("local_ip", "used", "loss_pct", "rtt_ms", "samples", "answers", "span_sec", "active")
 CHECK_CONCURRENCY = 20
 # Серия на ноде — пара секунд; запас на медленный канал до ноды
 CHECK_TIMEOUT_SEC = 15.0
@@ -192,7 +192,11 @@ def _way_rows(ways: object) -> Optional[list[dict]]:
     """Строки путей из ответа ноды, только известные поля; None — на месте списка что-то другое."""
     if not isinstance(ways, list):
         return None
-    return [{field: way.get(field) for field in WAY_FIELDS} for way in ways if isinstance(way, dict)]
+    rows = [{field: way.get(field) for field in WAY_FIELDS} for way in ways if isinstance(way, dict)]
+    for row in rows:
+        # Нода старой версии флага не присылает
+        row["active"] = row["active"] is True
+    return rows
 
 
 async def ways_from_server(server: Server, ip: str, port: int) -> dict:

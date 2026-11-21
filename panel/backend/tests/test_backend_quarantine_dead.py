@@ -118,6 +118,25 @@ class DyingTests(DeadTestCase):
         self.assertEqual((event.relay_id, event.relay_name), (3, "relay03"))
 
 
+class ReserveTests(DeadTestCase):
+    def on_reserve(self, relay_id: int) -> Pair:
+        reserved = pair(relay_id)
+        reserved.exit, reserved.exit_active = "10.0.0.113", True
+        return reserved
+
+    def test_address_disabled_on_every_relay_dies(self):
+        self.assertEqual(kinds(self.die(1, 2)), [EventKind.DEAD])
+
+    def test_pair_on_the_reserve_address_does_not_count(self):
+        failing = [pair(1), self.on_reserve(2)]
+        self.assertEqual(kinds(self.observe(failing, votes(1, 2))), [])
+
+    def test_pair_with_an_unconfirmed_reserve_still_counts(self):
+        waiting = pair(2)
+        waiting.exit = "10.0.0.113"
+        self.assertEqual(kinds(self.observe([pair(1), waiting], votes(1, 2))), [EventKind.DEAD])
+
+
 class DenominatorTests(DeadTestCase):
     """Перебой связи панели с релеями состав релеев адреса не меняет."""
 

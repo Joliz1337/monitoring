@@ -243,6 +243,19 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual([r.relay_id for r in observations["10.0.0.5:443"]], [1])
 
 
+    def test_readings_of_pairs_on_the_reserve_are_left_out(self):
+        snapshots = [
+            RelaySnapshot(1, "a", (LossReading("10.0.0.5", 443, 100.0, None, 60),), frozenset(), 0),
+            RelaySnapshot(2, "b", (LossReading("10.0.0.5", 443, 50.0, 1.0, 60),), frozenset(), 0),
+        ]
+        reserve = frozenset({(1, "10.0.0.5:443")})
+        left = collect_observations(snapshots, set(), on_reserve=reserve)
+        self.assertEqual([r.relay_id for r in left["10.0.0.5:443"]], [2])
+        self.assertEqual(len(collect_observations(snapshots, set())["10.0.0.5:443"]), 2)
+        only_reserved = collect_observations(snapshots[:1], set(), on_reserve=reserve)
+        self.assertNotIn("10.0.0.5:443", only_reserved)
+
+
 class EpisodeTests(unittest.TestCase):
     def test_new_only_after_sustained(self):
         tracker = LossTracker()
