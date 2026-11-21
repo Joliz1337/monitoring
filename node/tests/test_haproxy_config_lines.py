@@ -6,7 +6,6 @@ from app.services.haproxy_config_lines import (
     server_lines,
     template_lines,
     template_member,
-    template_rows,
 )
 
 CONFIG = """# шапка
@@ -126,9 +125,12 @@ class ServerLinesTests(unittest.TestCase):
         self.assertIsNone(template_member(CONFIG, "backend_tcp_lb", "tpl4"))
         self.assertIsNone(template_member(CONFIG, "backend_tcp_lb", "tpl"))
 
-    def test_template_rows_check_the_range_and_the_rule(self):
-        rows = [("backend_tcp_lb", "tpl3"), ("backend_tcp_lb", "tpl4"), ("other", "tpl1"), ("backend_tcp_lb", "srv1")]
-        self.assertEqual(template_rows(CONFIG, rows), frozenset({("backend_tcp_lb", "tpl3")}))
+    def test_templates_belong_to_the_section_of_their_rule(self):
+        sections = parse_sections(CONFIG)
+        self.assertEqual([section.templates for section in sections[:-1]], [()] * (len(sections) - 1))
+        rule = sections[-1]
+        self.assertEqual([(template.prefix, template.count) for template in rule.templates], [("tpl", "3")])
+        self.assertEqual((rule.template_of("tpl3"), rule.template_of("tpl4")), (rule.templates[0], None))
 
     def test_new_defaults_section_forgets_the_previous_default_server(self):
         config = "defaults\n    default-server check\ndefaults\n    mode tcp\nbackend b\n    server s 1.1.1.1:1\n"

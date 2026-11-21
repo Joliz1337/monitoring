@@ -15,16 +15,25 @@ import asyncio
 import logging
 import time
 from contextlib import suppress
+from enum import Enum
 from typing import Callable, Optional
 
 from app.services.haproxy_config_lines import RowKey
 from app.services.haproxy_manager import get_haproxy_manager
-from app.services.haproxy_server_rows import DELETED_REPLY, draining_rows
+from app.services.haproxy_server_rows import DELETED_REPLY, HAS_CONNECTIONS_REPLY, draining_rows
 
 logger = logging.getLogger(__name__)
 
 SWEEP_SECONDS = 30
 DRAIN_LIMIT_SEC = 3600
+
+
+class Removal(str, Enum):
+    DELETED = "deleted"
+    # HAProxy отказал: строка ждёт следующего прохода
+    WAITING = "waiting"
+    # Конфиг прохода больше не загружен: идёт применение, команды не шлются
+    STOPPED = "stopped"
 
 
 class RemovedRows:
@@ -44,6 +53,8 @@ class RemovedRows:
         self._requested = True
         # Ожидающие строки и когда круг впервые увидел каждую: от этого момента идёт час
         self._first_seen: dict[RowKey, float] = {}
+        # Строки, которым соединения закрывали в прошлых проходах
+        self._shut_down: set[RowKey] = set()
         # Отказ после закрытия соединений — в журнал раз на строку, а не каждый круг
         self._refusals_logged: set[RowKey] = set()
         self._failing = False
@@ -56,61 +67,81 @@ class RemovedRows:
         """Строки, удалённые за проход. Прохода нет, пока его не запросили и ничего не ждёт удаления."""
         if not (self._requested or self._first_seen):
             return []
+        # Снимается до чтения конфига: запрос, пришедший во время прохода, достаётся следующему.
+        # Незаконченный проход оставляет запрос, чтобы следующий начал с начала
+        self._requested = False
         deleted: list[RowKey] = []
         try:
-            self._sweep(deleted)
+            finished = self._sweep(deleted)
         except OSError as e:
             # Сокет молчит (reload, HAProxy остановлен) или конфиг не читается: строки ждут следующего круга
             if not self._failing:
                 logger.warning("Removed HAProxy rows sweep stopped, will retry: %s", e)
             self._failing = True
-            return deleted
-        self._failing = False
+            finished = False
+        else:
+            self._failing = False
+        if not finished:
+            self._requested = True
         return deleted
 
-    def _sweep(self, deleted: list[RowKey]) -> None:
+    def _sweep(self, deleted: list[RowKey]) -> bool:
+        """False — проход не закончен: конфиг, с которым работает HAProxy, неизвестен или сменился."""
         config = self._read_config()
         if config is None:
-            return
-        # Снимается до чтения среза: запрос, пришедший позже, достаётся следующему проходу
-        requested, self._requested = self._requested, False
-        try:
-            proxies = self._read_proxies()
-        except OSError:
-            if requested:
-                self._requested = True
-            raise
-        candidates = draining_rows(proxies, config)
+            return False
+        candidates = draining_rows(self._read_proxies(), config)
         now = self._clock()
         # Строка, вернувшаяся в конфиг, забывается: если её снова уберут, час начнётся заново
         self._first_seen = {row: self._first_seen.get(row, now) for row in sorted(candidates)}
+        self._shut_down &= candidates
         self._refusals_logged &= candidates
         for row in list(self._first_seen):
-            if self._remove(row, now):
+            removal = self._remove(row, now, config)
+            if removal is Removal.STOPPED:
+                return False
+            if removal is Removal.DELETED:
                 logger.info("HAProxy row %s/%s removed from the config is deleted", row[0], row[1])
                 deleted.append(row)
                 del self._first_seen[row]
+                self._shut_down.discard(row)
                 self._refusals_logged.discard(row)
+        return True
 
-    def _remove(self, row: RowKey, now: float) -> bool:
-        if self._delete(row) is None:
-            return True
-        if now - self._first_seen[row] < DRAIN_LIMIT_SEC:
-            return False
-        self._run_command(f"shutdown sessions server {row[0]}/{row[1]}")
-        refusal = self._delete(row)
-        if refusal is None:
-            return True
-        if row not in self._refusals_logged:
+    def _remove(self, row: RowKey, now: float, config: str) -> Removal:
+        target = f"{row[0]}/{row[1]}"
+        removal, reply = self._delete(target, config)
+        overdue = now - self._first_seen[row] >= DRAIN_LIMIT_SEC
+        # Закрывать соединения повод только у отказа из-за них: другой ответ (после reload применения
+        # у нового процесса строка снова в работе) значит, что срез устарел, — пересмотр следующим проходом
+        if removal is not Removal.WAITING or not overdue or HAS_CONNECTIONS_REPLY not in reply:
+            return removal
+        if self._command(f"shutdown sessions server {target}", config) is None:
+            return Removal.STOPPED
+        # shutdown sessions в HAProxy асинхронен: del server сразу за ним обычно ещё получает отказ,
+        # и строку удаляет следующий проход. Тревожен только отказ проходом позже
+        late = row in self._shut_down
+        self._shut_down.add(row)
+        removal, reply = self._delete(target, config)
+        if removal is Removal.WAITING and late and row not in self._refusals_logged:
             self._refusals_logged.add(row)
-            logger.warning("HAProxy row %s/%s outlived the drain limit: its sessions were shut down, "
-                           "but del server answered %r; retrying every %s s", row[0], row[1], refusal, SWEEP_SECONDS)
-        return False
+            logger.warning("HAProxy row %s/%s outlived the drain limit: its sessions were shut down a pass ago, "
+                           "but del server answered %r; retrying every %s s", row[0], row[1], reply, SWEEP_SECONDS)
+        return removal
 
-    def _delete(self, row: RowKey) -> Optional[str]:
-        """None — строка удалена; иначе ответ HAProxy, почему нет."""
-        reply = self._run_command(f"del server {row[0]}/{row[1]}")
-        return None if DELETED_REPLY in reply else reply.strip()
+    def _delete(self, target: str, config: str) -> tuple[Removal, str]:
+        reply = self._command(f"del server {target}", config)
+        if reply is None:
+            return Removal.STOPPED, ""
+        return (Removal.DELETED if DELETED_REPLY in reply else Removal.WAITING), reply.strip()
+
+    def _command(self, command: str, config: str) -> Optional[str]:
+        """Ответ HAProxy; None — команда не ушла: конфиг прохода уже не загружен. Запись нового файла
+        стирает знание о загруженном до проверки и reload, поэтому совпадение значит, что применение
+        не началось."""
+        if self._read_config() != config:
+            return None
+        return self._run_command(command)
 
     async def start(self) -> None:
         if self._task is None:

@@ -5,14 +5,14 @@
 """
 
 from dataclasses import dataclass, field
-from typing import Iterable, Mapping, Optional
+from typing import Mapping, Optional
 
 from .haproxy_down_counter import RowKey
 from .haproxy_traffic_watch import CONFIG_SECTIONS
 
 __all__ = [
-    "RowKey", "ServerLine", "Section", "parse_sections", "server_lines", "template_lines",
-    "template_member", "template_rows", "template_has_server",
+    "RowKey", "ServerLine", "Section", "Template", "parse_sections", "server_lines", "template_lines",
+    "template_member", "template_has_server",
 ]
 
 SERVER_SECTIONS = ("backend", "listen")
@@ -43,11 +43,27 @@ class ServerLine:
 
 
 @dataclass(frozen=True)
+class Template:
+    """Строка server-template: HAProxy создаёт по ней серверы `<префикс><номер>`."""
+    prefix: str
+    count: str
+    line: ServerLine
+
+    def creates(self, server: str) -> bool:
+        return template_has_server(self.prefix, self.count, server)
+
+
+@dataclass(frozen=True)
 class Section:
     kind: str
     name: str
     skeleton: tuple[str, ...]
     servers: Mapping[str, ServerLine]
+    templates: tuple[Template, ...] = ()
+
+    def template_of(self, server: str) -> Optional[Template]:
+        """Шаблон секции, по которому HAProxy создаёт сервер `server`; нет такого — None."""
+        return next((template for template in self.templates if template.creates(server)), None)
 
 
 @dataclass
@@ -56,9 +72,10 @@ class _SectionBuilder:
     name: str
     skeleton: list[str] = field(default_factory=list)
     servers: dict[str, ServerLine] = field(default_factory=dict)
+    templates: list[Template] = field(default_factory=list)
 
     def build(self) -> Section:
-        return Section(self.kind, self.name, tuple(self.skeleton), self.servers)
+        return Section(self.kind, self.name, tuple(self.skeleton), self.servers, tuple(self.templates))
 
 
 def _is_opaque(text: str) -> bool:
@@ -71,10 +88,9 @@ def template_has_server(prefix: str, count: str, server: str) -> bool:
             and 1 <= int(number) <= int(count))
 
 
-def _parse(config: str) -> tuple[list[Section], list[tuple[str, str, str, ServerLine]]]:
-    """Секции по порядку и server-template как (правило, префикс, число, строка)."""
+def parse_sections(config: str) -> list[Section]:
+    """Секции по порядку; строки server-template — в секции своего правила."""
     builders = [_SectionBuilder("", "")]
-    templates: list[tuple[str, str, str, ServerLine]] = []
     from_defaults: list[str] = []
     inherited: list[str] = []
     for raw in config.split("\n"):
@@ -105,14 +121,10 @@ def _parse(config: str) -> tuple[list[Section], list[tuple[str, str, str, Server
             current.servers.setdefault(words[1], ServerLine(words[2], tuple(words[3:]), tuple(inherited)))
             continue
         elif current.kind in SERVER_SECTIONS and keyword == TEMPLATE_KEYWORD and len(words) >= MIN_TEMPLATE_WORDS:
-            templates.append((current.name, words[1], words[2],
-                              ServerLine(words[3], tuple(words[4:]), tuple(inherited))))
+            current.templates.append(Template(words[1], words[2],
+                                              ServerLine(words[3], tuple(words[4:]), tuple(inherited))))
         current.skeleton.append(kept)
-    return [builder.build() for builder in builders], templates
-
-
-def parse_sections(config: str) -> list[Section]:
-    return _parse(config)[0]
+    return [builder.build() for builder in builders]
 
 
 def server_lines(config: str) -> dict[RowKey, ServerLine]:
@@ -125,24 +137,16 @@ def server_lines(config: str) -> dict[RowKey, ServerLine]:
 
 def template_lines(config: str) -> dict[RowKey, ServerLine]:
     lines: dict[RowKey, ServerLine] = {}
-    for rule, prefix, _count, line in _parse(config)[1]:
-        lines.setdefault((rule, prefix), line)
+    for section in parse_sections(config):
+        for template in section.templates:
+            lines.setdefault((section.name, template.prefix), template.line)
     return lines
 
 
 def template_member(config: str, rule: str, server: str) -> Optional[ServerLine]:
     """Строка server-template, по которой HAProxy создаёт сервер `<префикс><n>`; нет такой — None."""
-    for template_rule, prefix, count, line in _parse(config)[1]:
-        if template_rule == rule and template_has_server(prefix, count, server):
-            return line
+    for section in parse_sections(config):
+        template = section.template_of(server) if section.name == rule else None
+        if template is not None:
+            return template.line
     return None
-
-
-def template_rows(config: str, rows: Iterable[RowKey]) -> frozenset[RowKey]:
-    """Какие из строк HAProxy создаёт по server-template своего правила; конфиг разбирается один раз."""
-    templates = _parse(config)[1]
-    return frozenset(
-        (rule, server) for rule, server in rows
-        if any(template_rule == rule and template_has_server(prefix, count, server)
-               for template_rule, prefix, count, _line in templates)
-    )

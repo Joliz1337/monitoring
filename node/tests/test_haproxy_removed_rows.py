@@ -62,6 +62,8 @@ class FakeHAProxy:
         self.commands_fail = False
         # shutdown sessions принят, а соединения на строке остались
         self.sessions_stay = False
+        # Команда → ответ HAProxy, который её не выполнил
+        self.answers: dict[str, str] = {}
 
     def add(self, backend: str, name: str, status: str, addr: str = "10.0.0.2:443") -> None:
         self.rows[(backend, name)] = {"name": name, "status": status, "addr": addr, "scur": 0}
@@ -73,6 +75,8 @@ class FakeHAProxy:
         self.commands.append(command)
         if self.broken or self.commands_fail:
             raise OSError("Connection refused")
+        if command in self.answers:
+            return self.answers[command]
         key = tuple(command.split()[-1].split("/", 1))
         row = self.rows.get(key)
         if row is None:
@@ -126,6 +130,22 @@ class DrainingRowsTests(unittest.TestCase):
                                 "    server srv2_rsv_10.0.0.113 10.0.0.2:443\n    server-template")
         self.assertEqual(draining_rows(haproxy.read(), config), frozenset())
 
+    def test_rule_with_a_range_template_has_no_draining_rows(self):
+        # Номера шаблона с диапазоном не разбираются: его слот в обслуживании выглядел бы удалённым
+        haproxy = FakeHAProxy()
+        haproxy.add(LB, "srv2", "MAINT")
+        haproxy.add(LB, "tpl4", "MAINT")
+        ranged = CONFIG.replace("server-template tpl 3 ", "server-template tpl 3-5 ")
+        self.assertEqual(draining_rows(haproxy.read(), ranged), frozenset())
+        self.assertEqual(draining_rows(haproxy.read(), CONFIG), frozenset({(LB, "srv2"), (LB, "tpl4")}))
+
+    def test_range_template_leaves_other_rules_alone(self):
+        haproxy = FakeHAProxy()
+        haproxy.add(LB, "srv2", "MAINT")
+        haproxy.add("backend_other", "web3", "MAINT")
+        config = CONFIG + "backend backend_other\n    server-template web 2-4 10.0.0.60:443\n"
+        self.assertEqual(draining_rows(haproxy.read(), config), frozenset({(LB, "srv2")}))
+
 
 class RemovedRowsTestCase(unittest.TestCase):
     def setUp(self):
@@ -170,7 +190,8 @@ class SweepTests(RemovedRowsTestCase):
 
     def test_socket_failure_keeps_the_row_for_the_next_round(self):
         self.haproxy.broken = True
-        self.assertEqual(self.rows.tick(), [])
+        with self.assertLogs(removed_module.logger, "WARNING"):
+            self.assertEqual(self.rows.tick(), [])
         self.haproxy.broken = False
         self.assertEqual(self.rows.tick(), [(LB, "srv2")])
 
@@ -216,19 +237,80 @@ class SweepTests(RemovedRowsTestCase):
         self.rows.tick()
         self.assertNotIn(SHUTDOWN, self.haproxy.commands)
 
-    def test_refusal_after_the_hour_is_retried_and_logged_once(self):
+    def hour_passed_with_sessions(self) -> None:
         self.haproxy.row(LB, "srv2")["scur"] = 3
-        self.haproxy.sessions_stay = True
         self.rows.tick()
         self.clock.now += DRAIN_LIMIT_SEC
-        with self.assertLogs(removed_module.logger, "WARNING") as logs:
+
+    def test_refusal_is_logged_a_pass_after_the_shutdown_and_only_once(self):
+        self.hour_passed_with_sessions()
+        self.haproxy.sessions_stay = True
+        # shutdown sessions в HAProxy асинхронен: отказ del server сразу за ним — не тревога
+        with self.assertNoLogs(removed_module.logger, "WARNING"):
             self.assertEqual(self.rows.tick(), [])
+        with self.assertLogs(removed_module.logger, "WARNING") as logs:
             self.assertEqual(self.rows.tick(), [])
         self.assertEqual(len(logs.records), 1)
         self.assertIn("Server still has connections attached", logs.output[0])
-        self.assertEqual(self.haproxy.commands.count(SHUTDOWN), 2)
+        with self.assertNoLogs(removed_module.logger, "WARNING"):
+            self.assertEqual(self.rows.tick(), [])
+        self.assertEqual(self.haproxy.commands.count(SHUTDOWN), 3)
         self.haproxy.sessions_stay = False
         self.assertEqual(self.rows.tick(), [(LB, "srv2")])
+
+    def test_sessions_closed_by_the_next_pass_log_nothing(self):
+        self.hour_passed_with_sessions()
+        self.haproxy.sessions_stay = True
+        with self.assertNoLogs(removed_module.logger, "WARNING"):
+            self.rows.tick()
+            self.haproxy.sessions_stay = False
+            self.assertEqual(self.rows.tick(), [(LB, "srv2")])
+
+    def test_other_refusal_past_the_hour_does_not_shut_sessions(self):
+        # Reload применения успел вернуть имя в работу новому процессу: его соединения — не наши
+        self.hour_passed_with_sessions()
+        self.haproxy.answers[DELETE] = "Only servers in maintenance mode can be deleted.\n"
+        self.assertEqual(self.rows.tick(), [])
+        self.assertNotIn(SHUTDOWN, self.haproxy.commands)
+        del self.haproxy.answers[DELETE]
+        self.haproxy.row(LB, "srv2")["scur"] = 0
+        self.assertEqual(self.rows.tick(), [(LB, "srv2")])
+
+    def test_apply_started_mid_pass_stops_it_before_the_next_command(self):
+        # Запись нового файла стирает знание о загруженном конфиге до проверки и reload
+        for changed in (None, CONFIG + "# правка\n"):
+            with self.subTest(changed=changed):
+                haproxy = relay_rows()
+                haproxy.add(LB, "srv3", "MAINT", "10.0.0.3:443")
+                source = {"config": CONFIG}
+
+                def run(command: str) -> str:
+                    reply = haproxy.run(command)
+                    source["config"] = changed
+                    return reply
+
+                rows = RemovedRows(run, haproxy.read, lambda: source["config"], Clock())
+                self.assertEqual(rows.tick(), [(LB, "srv2")])
+                self.assertEqual(haproxy.commands, [DELETE])
+                source["config"] = changed or CONFIG
+                self.assertEqual(rows.tick(), [(LB, "srv3")])
+
+    def test_request_during_the_config_read_survives_the_pass(self):
+        del self.haproxy.rows[(LB, "srv2")]
+        asked = []
+
+        def read_config() -> str:
+            # Применение закончилось, пока проход читал конфиг: его запрос — следующему проходу
+            if not asked:
+                asked.append(True)
+                self.rows.request_sweep()
+            return CONFIG
+
+        self.rows = RemovedRows(self.haproxy.run, self.haproxy.read, read_config, self.clock)
+        self.rows.tick()
+        reads = self.haproxy.reads
+        self.rows.tick()
+        self.assertEqual(self.haproxy.reads, reads + 1)
 
     def test_socket_failure_while_deleting_is_retried_and_logged_once(self):
         self.haproxy.commands_fail = True
@@ -277,7 +359,8 @@ class SingletonTests(unittest.TestCase):
         with mock.patch.object(removed_module, "_removed_rows", None), \
                 mock.patch.object(removed_module, "get_haproxy_manager", return_value=manager):
             self.assertEqual(get_removed_rows().tick(), [(LB, "srv2")])
-        manager.loaded_config.assert_called_once_with()
+        # В начале прохода и перед его единственной командой
+        self.assertEqual(manager.loaded_config.call_args_list, [mock.call(), mock.call()])
 
 
 class ApplyRouteTests(unittest.TestCase):
