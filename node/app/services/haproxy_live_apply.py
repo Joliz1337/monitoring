@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import Callable, Mapping, Optional
 
-from .haproxy_config_lines import DEFAULTS_SECTION, RowKey, Section, ServerLine, parse_sections
+from .haproxy_config_lines import DEFAULTS_SECTION, TEMPLATE_KEYWORD, RowKey, Section, ServerLine, parse_sections
 from .haproxy_quarantine_reserve import in_maintenance
 from .haproxy_reserve_rows import REGISTERED_REPLY, has_check
 from .loss_probe import parse_addr
@@ -23,14 +23,14 @@ ADDABLE_OPTIONS: Mapping[str, int] = {
     "weight": 1, "maxconn": 1, "check": 0, "inter": 1, "fall": 1, "rise": 1,
     "send-proxy": 0, "send-proxy-v2": 0, "backup": 0, "slowstart": 1, "cookie": 1, "source": 1,
 }
-STATIC_BALANCE = frozenset({"static-rr", "source", "uri", "hdr", "url_param", "rdp-cookie", "hash"})
+STATIC_ROUND_ROBIN = "static-rr"
+STATIC_BALANCE = frozenset({STATIC_ROUND_ROBIN, "source", "uri", "hdr", "url_param", "rdp-cookie", "hash"})
 # `hash-type consistent` делает динамическими хеш-алгоритмы; static-rr от него не зависит
-HASH_BALANCE = STATIC_BALANCE - {"static-rr"}
+HASH_BALANCE = STATIC_BALANCE - {STATIC_ROUND_ROBIN}
 ORDERED_BALANCE = "first"
 BALANCE_KEYWORD = "balance"
 HASH_TYPE_KEYWORD = "hash-type"
 CONSISTENT_HASH = "consistent"
-TEMPLATE_KEYWORD = "server-template"
 PREPROCESSOR_PREFIX = "."
 NAMED_DEFAULTS_KEYWORD = "from"
 MAX_PORT = 65535
@@ -91,12 +91,10 @@ def _parse_numeric_address(address: str) -> Optional[tuple[str, int]]:
             # зона (%eth0) ipaddress принимает, а HAProxy в адресе сервера — нет
             if "%" in match["v6"]:
                 return None
-            ipaddress.IPv6Address(match["v6"])
-            return match["v6"], port
-        ipaddress.IPv4Address(match["v4"])
+            return ipaddress.IPv6Address(match["v6"]).compressed, port
+        return str(ipaddress.IPv4Address(match["v4"])), port
     except ValueError:
         return None
-    return match["v4"], port
 
 
 def _last_directive(skeleton: tuple[str, ...], keyword: str) -> Optional[tuple[str, ...]]:
@@ -116,15 +114,16 @@ def _inherited_directive(keyword: str, section: Section, defaults: Optional[Sect
 
 
 def _has_named_defaults_header(section: Section) -> bool:
-    # у ведущей секции (до первого заголовка) заголовка нет
+    # скелет ведущей секции — строки до первого заголовка, у неё самой заголовка нет (она может и не быть пустой)
     return bool(section.skeleton) and NAMED_DEFAULTS_KEYWORD in section.skeleton[0].split()[2:]
 
 
 def _is_order_sensitive(section: Section, defaults: Optional[Section]) -> bool:
     """HAProxy нумерует серверы по порядку строк: `first` и статические алгоритмы привязаны к нему,
     а строка, добавленная на лету, всегда получает последний номер. Цепочки именованных defaults
-    не разбираем: алгоритм правила с `from` неизвестен, считаем его таким же."""
-    if _has_named_defaults_header(section):
+    не разбираем: алгоритм правила с `from` (своим или в ближайшем defaults) неизвестен,
+    считаем его таким же."""
+    if _has_named_defaults_header(section) or (defaults is not None and _has_named_defaults_header(defaults)):
         return True
     balance = _inherited_directive(BALANCE_KEYWORD, section, defaults)
     if not balance:
@@ -134,7 +133,7 @@ def _is_order_sensitive(section: Section, defaults: Optional[Section]) -> bool:
         return True
     hash_type = _inherited_directive(HASH_TYPE_KEYWORD, section, defaults)
     consistent = bool(hash_type) and hash_type[0] == CONSISTENT_HASH
-    if algorithm == "static-rr":
+    if algorithm == STATIC_ROUND_ROBIN:
         return True
     return algorithm in HASH_BALANCE and not consistent
 

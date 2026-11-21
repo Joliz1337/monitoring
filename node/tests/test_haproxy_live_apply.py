@@ -269,6 +269,25 @@ class PlanLiveChangeTests(unittest.TestCase):
         old = HEAD + "backend b\n    server s1 10.0.0.1:443\n"
         self.assertTrue(plan_live_change(old, old.replace("10.0.0.1:443", "10.0.0.1:0443")).is_empty)
 
+    def test_same_ipv6_address_spelled_differently_changes_nothing(self):
+        old = HEAD + "backend b\n    server s1 [2001:db8::1]:443\n"
+        self.assertTrue(plan_live_change(old, old.replace("[2001:db8::1]", "[2001:DB8:0::1]")).is_empty)
+
+    def test_readdress_carries_the_canonical_ipv6_text(self):
+        old = HEAD + "backend b\n    server s1 10.0.0.1:443\n"
+        plan = plan_live_change(old, old.replace("10.0.0.1", "[2001:DB8:0::1]"))
+        self.assertEqual(plan.readdress, (Readdress("b", "s1", "2001:db8::1", 443),))
+
+    def test_named_defaults_of_the_nearest_defaults_make_the_algorithm_unknown(self):
+        old = ("defaults base\n    mode tcp\n    balance first\ndefaults d2 from base\n    mode tcp\n"
+               "backend b\n    server s1 10.0.0.1:443\n    server s2 10.0.0.2:443\n")
+        swapped = old.replace("    server s1 10.0.0.1:443\n    server s2 10.0.0.2:443\n",
+                              "    server s2 10.0.0.2:443\n    server s1 10.0.0.1:443\n")
+        self.assertIsNone(plan_live_change(old, swapped))
+        self.assertIsNone(plan_live_change(old, old + "    server s3 10.0.0.3:443\n"))
+        self.assertEqual(plan_live_change(old, old.replace("    server s2 10.0.0.2:443\n", "")).remove, (("b", "s2"),))
+        self.assertEqual(len(plan_live_change(old, old.replace("10.0.0.2:443", "10.0.0.9:443")).readdress), 1)
+
     def test_every_part_of_the_plan_follows_the_order_of_the_config(self):
         old = (HEAD + "backend first_rule\n    balance leastconn\n    server a 10.0.0.1:443\n    server b 10.0.0.2:443\n"
                "backend second\n    balance leastconn\n    server c 10.1.0.1:443\n    server d 10.1.0.2:443\n")
