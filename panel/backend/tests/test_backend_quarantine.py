@@ -51,7 +51,7 @@ RESERVE_POLICY = QuarantinePolicy(reserve_exit=True)
 
 def reading(loss: float = 0.0, downs: int | None = 0, ip: str = IP, port: int = 443, samples: int = 60,
             stalled: bool | None = None, answers: bool | None = None, silent_checks: int = 0,
-            reserve: tuple[ReserveWay, ...] = ()) -> LossReading:
+            reserve: tuple[ReserveWay, ...] | None = None) -> LossReading:
     return LossReading(ip, port, loss, 40.0, samples, downs, stalled, answers, silent_checks, reserve)
 
 
@@ -61,8 +61,8 @@ def way(ip: str = EXIT, answers: bool | None = True, checks: int = 3, loss: floa
 
 
 def silent(*ways: ReserveWay, checks: int = 3, ip: str = IP) -> LossReading:
-    """Сервер молчит с выходных адресов правила."""
-    return reading(ip=ip, answers=False, silent_checks=checks, reserve=tuple(ways))
+    """Сервер молчит с выходных адресов правила; без запасных — замер вовсе без их списка."""
+    return reading(ip=ip, answers=False, silent_checks=checks, reserve=tuple(ways) or None)
 
 
 def snap(*readings: LossReading, relay_id: int = RELAY) -> RelaySnapshot:
@@ -1198,6 +1198,58 @@ class ReserveExitTests(TrackerTestCase):
         events = self.step(snap(reading(answers=True, reserve=(way("10.0.0.114"),))))
         self.assertEqual([(e.kind, e.cause, e.exit) for e in events], [(EventKind.RESTORED, RestoreCause.CALM, EXIT)])
         self.assertEqual(self.state(), PairState.IDLE)
+
+    def test_empty_reserve_list_while_main_answers_returns_at_once(self):
+        # Список пришёл, а запасных в нём нет вовсе: адрес пропал так же, как из непустого
+        self.switch()
+        events = self.step(snap(reading(answers=True, reserve=())))
+        self.assertEqual([(e.kind, e.cause, e.exit) for e in events], [(EventKind.RESTORED, RestoreCause.CALM, EXIT)])
+
+    def test_answering_main_without_the_reserve_list_waits_for_the_calm_time(self):
+        self.switch()
+        self.assertEqual(self.step(snap(reading(answers=True))), [])
+        self.assertTrue(self.pair().on_reserve)
+
+    def take_the_reserve_row_away(self) -> list[Event]:
+        """Адрес убрали с релея: нода сама сняла запасную строку, а молчащего списка в замере уже нет —
+        учащённая проверка кончилась вместе со строкой. Панель узнаёт об этом из ответа ноды."""
+        self.switch()
+        return self.answer(node_answer(reserve_skipped=("no_address",)), advance=60)
+
+    def test_reserve_row_taken_away_by_the_node_while_main_answers_returns_at_once(self):
+        self.assertEqual(self.take_the_reserve_row_away(), [])       # не «запасной тоже не отвечает»
+        self.assertFalse(self.pair().on_reserve)
+        events = self.step(snap(reading(answers=True)), advance=10)
+        self.assertEqual([(e.kind, e.cause, e.exit) for e in events], [(EventKind.RESTORED, RestoreCause.CALM, EXIT)])
+        self.assertEqual((self.state(), self.pair().hold_until), (PairState.IDLE, self.now + STALE_AFTER_SEC))
+
+    def test_reserve_row_taken_away_by_the_node_while_main_is_silent_leaves_the_server_disabled(self):
+        self.take_the_reserve_row_away()
+        events = self.step(snap(silent()), advance=10)
+        self.assertEqual([(e.kind, e.prev_exit) for e in events], [(EventKind.EXIT_LOST, EXIT)])
+        self.assertEqual((self.state(), self.pair().exit, self.pair().exit_refused),
+                         (PairState.DISABLED, None, "no_address"))
+        self.assertEqual(self.step(snap(reading(answers=True)), advance=10), [])   # дальше — по затишью
+
+    def test_reserve_row_taken_away_by_the_node_moves_a_silent_server_to_the_next_reserve(self):
+        self.take_the_reserve_row_away()
+        self.step(snap(silent(way("10.0.0.114"))), advance=10)
+        self.assertEqual(self.pair().exit, "10.0.0.114")
+        events = self.answer(node_answer(reserve=("10.0.0.114",)))
+        self.assertEqual([(e.kind, e.exit, e.prev_exit) for e in events], [(EventKind.SWITCHED, "10.0.0.114", EXIT)])
+
+    def test_reserve_row_taken_away_by_the_node_waits_for_a_verdict_of_the_main_address(self):
+        self.take_the_reserve_row_away()
+        self.assertEqual(self.step(snap(reading()), advance=10), [])  # проверка «как клиент» вердикта не дала
+        self.answer(node_answer(reserve_skipped=("no_address",)), advance=50)
+        events = self.step(snap(reading(answers=True)), advance=10)
+        self.assertEqual([(e.kind, e.cause, e.exit) for e in events], [(EventKind.RESTORED, RestoreCause.CALM, EXIT)])
+
+    def test_reserve_row_that_came_back_puts_the_pair_on_the_reserve_again(self):
+        self.take_the_reserve_row_away()
+        self.assertEqual(self.answer(node_answer(reserve=(EXIT,)), advance=60), [])
+        self.assertTrue(self.pair().on_reserve)
+        self.assertEqual(self.step(snap(reading(answers=True)), advance=10), [])
 
     def test_dead_reserve_while_main_answers_returns_at_once(self):
         for dead in (way(answers=False, active=True), way(active=True, stalled=True)):

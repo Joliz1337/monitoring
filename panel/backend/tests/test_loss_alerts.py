@@ -117,7 +117,16 @@ class RegistryTests(unittest.TestCase):
 
     def test_entry_of_an_older_node_reads_as_before(self):
         reading = parse_readings({"loss_probe": [{"ip": "10.0.0.5", "port": 443, "loss_pct": 1.0, "samples": 60}]})[0]
-        self.assertEqual((reading.silent_checks, reading.reserve), (0, ()))
+        self.assertEqual((reading.silent_checks, reading.reserve), (0, None))
+
+    def test_empty_reserve_list_differs_from_no_list(self):
+        # Пустой список — учащённая проверка идёт, а запасных у сервера нет; без ключа — список не присылали
+        def reserve_of(**extra) -> object:
+            entry = {"ip": "10.0.0.5", "port": 443, "loss_pct": 1.0, "samples": 60, **extra}
+            return parse_readings({"loss_probe": [entry]})[0].reserve
+
+        self.assertEqual([reserve_of(reserve=[]), reserve_of(reserve=None), reserve_of(), reserve_of(reserve="да")],
+                         [(), None, None, None])
 
     def test_stale_nodes_drop_out(self):
         now = [1000.0]

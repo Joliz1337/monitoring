@@ -25,20 +25,20 @@ def _way_fits(way: ReserveWay, bound: float) -> bool:
 def fit_ways(reading: LossReading, dead: dict[str, Optional[float]], bound: float) -> list[str]:
     """Годные запасные адреса, лучший первым: меньше потерь, при равных — меньше задержка,
     дальше — порядок в замере. bound — порог потерь, dead — негодные для пары."""
-    fit = [way for way in reading.reserve if way.ip not in dead and _way_fits(way, bound)]
+    fit = [way for way in reading.reserve or () if way.ip not in dead and _way_fits(way, bound)]
     fit.sort(key=lambda way: (way.loss_pct, way.rtt_ms is None, way.rtt_ms or 0.0))
     return [way.ip for way in fit]
 
 
 def _find_way(reading: LossReading, exit_ip: str) -> Optional[ReserveWay]:
-    return next((way for way in reading.reserve if way.ip == exit_ip), None)
+    return next((way for way in reading.reserve or () if way.ip == exit_ip), None)
 
 
 def exit_failed(reading: LossReading, exit_ip: str) -> bool:
     """Запасной умер: молчит на проверку, клиенты через его строку ответов не получают
-    или его больше нет среди запасных. Замер без списка запасных вовсе — не смерть:
-    список просто не пришёл (перерыв в просьбах панели, сбой чтения)."""
-    if not reading.reserve:
+    или его больше нет среди запасных — в том числе когда пришёл пустой список. Замер
+    без списка вовсе — не смерть: список просто не пришёл (перерыв в просьбах панели)."""
+    if reading.reserve is None:
         return False
     way = _find_way(reading, exit_ip)
     if way is None:

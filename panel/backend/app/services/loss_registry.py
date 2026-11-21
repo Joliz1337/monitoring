@@ -58,7 +58,9 @@ class LossReading:
     answers: Optional[bool] = None
     # Сколько проверок «как клиент» подряд сервер молчит со своих выходных адресов правила
     silent_checks: int = 0
-    reserve: tuple[ReserveWay, ...] = ()
+    # None — ключа в записи нет: список не присылали (учащённой проверки нет, нода старая).
+    # () — проверка идёт, а запасных адресов у сервера нет: активный запасной из него пропал
+    reserve: Optional[tuple[ReserveWay, ...]] = None
 
     @property
     def key(self) -> str:
@@ -123,9 +125,9 @@ def _parse_reserve_way(item: object) -> Optional[ReserveWay]:
         return None
 
 
-def _parse_reserve(raw: object) -> tuple[ReserveWay, ...]:
+def _parse_reserve(raw: object) -> Optional[tuple[ReserveWay, ...]]:
     if not isinstance(raw, list):
-        return ()
+        return None
     ways = (_parse_reserve_way(item) for item in raw)
     return tuple(way for way in ways if way is not None)
 

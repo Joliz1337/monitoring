@@ -190,6 +190,9 @@ class Pair:
     exit_dead: dict[str, Optional[float]] = field(default_factory=dict)
     # Почему нода не поставила запасную строку
     exit_refused: Optional[str] = None
+    # Подтверждённую запасную строку нода сняла сама (адрес убрали с релея): что дальше, решит
+    # вердикт основного адреса в следующем замере — списка запасных в нём уже нет
+    exit_lost: bool = False
 
     @property
     def on_reserve(self) -> bool:
@@ -586,10 +589,11 @@ class QuarantineTracker:
     def _step_active(self, item: _Observed, pair: Pair, policy: QuarantinePolicy, now: float) -> list[Event]:
         self._note_dead(item, pair, policy, now)
         reading = item.reading
-        if pair.exit is not None and reading.answers is True and exit_failed(reading, pair.exit):
-            # Запасной умер или ушёл из замера (адрес убрали с релея, он стал выходным адресом
-            # правила), а с выходных адресов сервер отвечает: держать отвечающий сервер
-            # отключённым до затишья нельзя
+        gone = pair.exit is not None and (pair.exit_lost or exit_failed(reading, pair.exit))
+        if gone and reading.answers is True:
+            # Запасной умер, ушёл из замера (адрес убрали с релея, он стал выходным адресом
+            # правила) или его строку сняла нода, а с выходных адресов сервер отвечает: держать
+            # отвечающий сервер отключённым до затишья нельзя
             return self._restore(pair, RestoreCause.CALM, now)
         watch_dead_exits(pair.exit_dead, reading, policy.calm_sec, now)
         events = self._follow_exit(item, pair, policy, now)
@@ -625,10 +629,12 @@ class QuarantineTracker:
         отключение. Пока текущий работает, на другой пара не переходит, даже на лучший:
         переключение — это обрыв соединений. Пара без запасного переводится, когда
         условия перевода выполнились позже решения, по какой бы причине она ни была решена."""
-        if pair.exit is not None and exit_failed(item.reading, pair.exit):
+        # Строку сняла нода, а вердикта основного адреса нет: ждать его — вдруг сервер отвечает
+        lost = pair.exit_lost and item.reading.answers is not None
+        if pair.exit is not None and (lost or exit_failed(item.reading, pair.exit)):
             pair.exit_dead[pair.exit] = None
             fit = fit_exits(item.reading, pair, item.mode, policy) if policy.reserve_exit else []
-            pair.exit, pair.exit_active = (fit[0] if fit else None), False
+            pair.exit, pair.exit_active, pair.exit_lost = (fit[0] if fit else None), False, False
         elif pair.exit is None:
             fit = self._switch_exits(item, pair, policy, now)
             if fit:
@@ -697,18 +703,23 @@ class QuarantineTracker:
     def _confirm_exit(pair: Pair, answer: dict) -> None:
         """Нода поставила запасную строку хотя бы в одном правиле — пара на запасном. Ни в
         одном — адрес для пары негоден на тех же условиях, что умерший: повтор не раньше,
-        чем он ответит всё затишье; сервер тем временем просто отключён."""
+        чем он ответит всё затишье; сервер тем временем просто отключён. Строка стояла и
+        пропала — решает следующий замер: основной отвечает — пара сразу возвращается."""
         if pair.exit is None:
             return
         refused = answer.get("reserve_skipped") or []
         reason = str(refused[0].get("reason")) if refused else None
         if answer.get("reserve"):
-            pair.exit_active, pair.exit_refused = True, reason
+            pair.exit_active, pair.exit_lost, pair.exit_refused = True, False, reason
+            return
+        # Нода старой версии о запасной строке не знает и ничего о ней не отвечает
+        pair.exit_refused = reason or NodeFailure.UNSUPPORTED.value
+        if pair.exit_active or pair.exit_lost:
+            # Учащённая проверка кончилась вместе со строкой: замер о пропаже запасного не скажет
+            pair.exit_active, pair.exit_lost = False, True
             return
         pair.exit_dead[pair.exit] = None
         pair.exit, pair.exit_active = None, False
-        # Нода старой версии о запасной строке не знает и ничего о ней не отвечает
-        pair.exit_refused = reason or NodeFailure.UNSUPPORTED.value
 
     def _release(self, key: PairKey, cause: RestoreCause) -> list[Event]:
         pair = self.pairs.get(key)
@@ -725,7 +736,7 @@ class QuarantineTracker:
         pair.disabled_at = pair.until = pair.calm_since = None
         pair.node, pair.missing, pair.guard_reported = {}, 0, False
         pair.exit = pair.exit_reported = pair.exit_refused = None
-        pair.exit_active, pair.exit_dead = False, {}
+        pair.exit_active, pair.exit_lost, pair.exit_dead = False, False, {}
         # Таймеры обычного решения у закрытой записи сбрасываются: замеченное до закрытия молчание
         # новому отключению удержание не сокращает. Счёт молчания для перевода (_silent_since)
         # остаётся намеренно: закрытая паузой пара переводится, как только он наберётся
