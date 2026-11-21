@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Mapping, Optional, Sequence
 
 from app.services.haproxy_manager import get_haproxy_manager
+from app.services.haproxy_reserve_rows import parse_reserve_row
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,15 @@ def _would_be_empty(proxy: dict, new_weights: Mapping[str, int]) -> bool:
     return bool(serving) and not any(new_weights.get(s["name"], s.get("weight") or 0) > 0 for s in serving)
 
 
+def _reserve_rows(proxy: Optional[dict], server: str) -> list[str]:
+    """Запасные строки сервера в живом правиле: панель знает только строки конфига,
+    поэтому вес основной строки нода повторяет на них сама."""
+    if proxy is None:
+        return []
+    names = (row.get("name") or "" for row in proxy.get("servers") or [])
+    return [name for name in names if (parsed := parse_reserve_row(name)) and parsed[0] == server]
+
+
 @dataclass(frozen=True)
 class _Lease:
     weight: int
@@ -129,7 +139,10 @@ class RuntimeWeights:
         proxies = self._proxies_by_name()
         new_weights: dict[str, dict[str, int]] = {}
         for item, _ in entries:
-            new_weights.setdefault(item.backend, {})[item.server] = item.weight
+            weights = new_weights.setdefault(item.backend, {})
+            weights[item.server] = item.weight
+            for reserve in _reserve_rows(proxies.get(item.backend), item.server):
+                weights[reserve] = item.weight
         guarded = sorted(
             backend for backend, weights in new_weights.items()
             if backend in proxies and _would_be_empty(proxies[backend], weights)
@@ -144,6 +157,7 @@ class RuntimeWeights:
             result.results.append(ItemResult(item.backend, item.server, error is None, error))
             if error is None:
                 self._leases[(item.backend, item.server)] = _Lease(item.weight, deadline)
+                self._mirror_to_reserve_rows(proxies, item.backend, item.server, str(item.weight))
         self._restore(guarded, proxies)
         return result
 
@@ -163,9 +177,12 @@ class RuntimeWeights:
         with self._lock:
             now = self._clock()
             restored = []
-            for backend, server in sorted(key for key, lease in self._leases.items() if lease.deadline <= now):
+            due = sorted(key for key, lease in self._leases.items() if lease.deadline <= now)
+            proxies = self._proxies_by_name() if due else {}
+            for backend, server in due:
                 try:
                     self._command(_weight_command(backend, server, CONFIG_WEIGHT))
+                    self._mirror_to_reserve_rows(proxies, backend, server, CONFIG_WEIGHT)
                 except OSError:
                     # Сокет недоступен или завис: каждая следующая попытка ждала бы
                     # свой таймаут под блокировкой — остаток круга переносится
@@ -208,6 +225,11 @@ class RuntimeWeights:
         if PERMISSION_DENIED in reply:
             raise SocketPermissionError(reply)
         return reply or None
+
+    def _mirror_to_reserve_rows(self, proxies: Mapping[str, dict], backend: str, server: str, weight: str) -> None:
+        # Ответ с ошибкой запасной строки (её могли уже убрать) итог основной не меняет
+        for reserve in _reserve_rows(proxies.get(backend), server):
+            self._command(_weight_command(backend, reserve, weight))
 
     def _proxies_by_name(self) -> dict[str, dict]:
         return {proxy.get("name"): proxy for proxy in self._read_proxies()}

@@ -113,6 +113,54 @@ class ApplyTests(RuntimeWeightsTestCase):
         self.assertEqual(self.rw.apply([WeightItem(BACKEND, "srv1", 0)], 180).guarded_backends, [BACKEND])
 
 
+RESERVE_ROW = "srv1_rsv_10.0.0.113"
+
+
+class ReserveRowTests(RuntimeWeightsTestCase):
+    def test_weight_is_repeated_on_the_reserve_row(self):
+        self.proxies[:] = proxy(("srv1", "UP", 100), (RESERVE_ROW, "UP", 100), ("srv2", "UP", 100))
+        self.rw.apply([WeightItem(BACKEND, "srv1", 30)], 180)
+        self.assertEqual(self.commands, [f"set server {BACKEND}/srv1 weight 30",
+                                         f"set server {BACKEND}/{RESERVE_ROW} weight 30"])
+
+    def test_expiry_restores_the_reserve_row_too(self):
+        self.proxies[:] = proxy(("srv1", "UP", 30), (RESERVE_ROW, "UP", 30))
+        self.rw.apply([WeightItem(BACKEND, "srv1", 30)], 10)
+        self.clock.now += 11
+        self.assertEqual(self.rw.expire_due(), [(BACKEND, "srv1")])
+        self.assertIn(f"set server {BACKEND}/{RESERVE_ROW} weight 100%", self.commands)
+
+    def test_rule_without_reserve_rows_gets_the_same_commands_as_before(self):
+        self.proxies[:] = proxy(("srv1", "UP", 100), ("srv2", "UP", 100))
+        self.rw.apply([WeightItem(BACKEND, "srv1", 30)], 180)
+        self.assertEqual(self.commands, [f"set server {BACKEND}/srv1 weight 30"])
+
+    def test_reserve_row_of_another_server_is_left_alone(self):
+        self.proxies[:] = proxy(("srv1", "UP", 100), ("srv2_rsv_10.0.0.113", "UP", 100))
+        self.rw.apply([WeightItem(BACKEND, "srv1", 30)], 180)
+        self.assertEqual(self.commands, [f"set server {BACKEND}/srv1 weight 30"])
+
+    def test_failed_mirror_keeps_the_main_result_and_gets_no_lease(self):
+        self.proxies[:] = proxy(("srv1", "UP", 100), (RESERVE_ROW, "UP", 100))
+        self.responses[f"set server {BACKEND}/{RESERVE_ROW} weight 30"] = "No such server.\n"
+        result = self.rw.apply([WeightItem(BACKEND, "srv1", 30)], 10)
+        self.assertEqual([(r.server, r.ok) for r in result.results], [("srv1", True)])
+        self.clock.now += 11
+        self.assertEqual(self.rw.expire_due(), [(BACKEND, "srv1")])
+
+    def test_failed_mirror_restore_does_not_keep_the_main_lease(self):
+        self.proxies[:] = proxy(("srv1", "UP", 30), (RESERVE_ROW, "UP", 30))
+        self.rw.apply([WeightItem(BACKEND, "srv1", 30)], 10)
+        self.responses[f"set server {BACKEND}/{RESERVE_ROW} weight 100%"] = "No such server.\n"
+        self.clock.now += 11
+        self.assertEqual(self.rw.expire_due(), [(BACKEND, "srv1")])
+
+    def test_guard_counts_the_reserve_row_with_the_mirrored_weight(self):
+        self.proxies[:] = proxy(("srv1", "UP", 100), (RESERVE_ROW, "UP", 100))
+        result = self.rw.apply([WeightItem(BACKEND, "srv1", 0)], 180)
+        self.assertEqual(result.guarded_backends, [BACKEND])
+
+
 class LeaseTests(RuntimeWeightsTestCase):
     def test_expiry_restores_config_weight(self):
         self.rw.apply([WeightItem(BACKEND, "srv1", 6)], 180)
