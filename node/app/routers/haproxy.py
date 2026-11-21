@@ -46,7 +46,7 @@ from app.models.haproxy import (
 )
 from app.services.haproxy_manager import HAProxyRule, StatsSocketUnavailableError, get_haproxy_manager
 from app.services.haproxy_quarantine import get_quarantine
-from app.services.haproxy_reserve_rows import parse_reserve_row
+from app.services.haproxy_reserve_rows import parse_reserve_row, reserve_rows
 from app.services.haproxy_runtime_weights import SocketPermissionError, WeightItem, get_runtime_weights
 from app.models.haproxy import BackendServerModel, BalancerOptionsModel
 from app.services.firewall_manager import get_firewall_manager
@@ -115,11 +115,12 @@ async def get_haproxy_stats():
     # Менеджер отдаёт свой кэш словарём: модель — свежая копия, разметка его не трогает
     stats = HAProxyStatsResponse.model_validate(await asyncio.to_thread(manager.get_stats))
     quarantined = get_quarantine().quarantined_rows()
+    rows = [(proxy.name, server.name) for proxy in stats.proxies for server in proxy.servers]
+    reserve = await asyncio.to_thread(reserve_rows, rows, manager.get_config)
     for proxy in stats.proxies:
         for server in proxy.servers:
             server.quarantined = (proxy.name, server.name) in quarantined
-            reserve = parse_reserve_row(server.name)
-            server.reserve_exit = reserve[1] if reserve else None
+            server.reserve_exit = parse_reserve_row(server.name)[1] if (proxy.name, server.name) in reserve else None
     return get_loss_probe().annotate_haproxy(stats)
 
 

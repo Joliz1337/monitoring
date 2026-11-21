@@ -17,6 +17,7 @@ from app.services.haproxy_reserve_rows import (  # noqa: E402
     has_check,
     parse_reserve_row,
     reserve_row_name,
+    reserve_rows,
 )
 
 CONFIG = """
@@ -44,6 +45,36 @@ class NameTests(unittest.TestCase):
 
     def test_mark_inside_the_main_name_is_kept(self):
         self.assertEqual(parse_reserve_row("a_rsv_b_rsv_10.0.0.1"), ("a_rsv_b", "10.0.0.1"))
+
+
+class ReserveRowsTests(unittest.TestCase):
+    """Запасная строка — только своя: сервер из конфига с таким же по виду именем — обычный сервер."""
+
+    CONFIG = ("backend tcp_x\n    server srv9 1.2.3.4:443\n    server old_rsv_10.0.0.5 1.2.3.6:443\n"
+              "    server-template t_rsv_10.0.0. 3 example.org:443\n"
+              "backend other\n    server srv9 9.9.9.9:80\n")
+
+    def setUp(self):
+        self.reads = 0
+
+    def read_config(self) -> str:
+        self.reads += 1
+        return self.CONFIG
+
+    def test_row_named_by_the_mark_and_absent_from_the_config_is_a_reserve_row(self):
+        rows = [("tcp_x", "srv9"), ("tcp_x", "srv9_rsv_10.0.0.113"), ("other", "old_rsv_10.0.0.5")]
+        self.assertEqual(reserve_rows(rows, self.read_config),
+                         frozenset({("tcp_x", "srv9_rsv_10.0.0.113"), ("other", "old_rsv_10.0.0.5")}))
+
+    def test_server_of_the_config_with_such_a_name_is_a_main_row(self):
+        rows = [("tcp_x", "old_rsv_10.0.0.5"), ("tcp_x", "t_rsv_10.0.0.2")]
+        self.assertEqual(reserve_rows(rows, self.read_config), frozenset())
+
+    def test_config_is_read_only_when_such_a_name_is_there(self):
+        self.assertEqual(reserve_rows([("tcp_x", "srv9"), ("other", "srv9")], self.read_config), frozenset())
+        self.assertEqual(self.reads, 0)
+        reserve_rows([("tcp_x", "srv9_rsv_10.0.0.113"), ("tcp_x", "srv8_rsv_10.0.0.113")], self.read_config)
+        self.assertEqual(self.reads, 1)
 
 
 class EffectiveOptionsTests(unittest.TestCase):

@@ -191,7 +191,7 @@ class StatsMarkTests(unittest.TestCase):
         self.assertNotIn("quarantined", STATS_DICT["proxies"][0]["servers"][0])
 
 
-    def test_stats_mark_the_reserve_row(self):
+    def stats_of_a_rule_with_a_reserve_named_row(self, config: str):
         stats = {"available": True, "proxies": [{
             "name": "backend_tcp_lb",
             "servers": [
@@ -199,14 +199,20 @@ class StatsMarkTests(unittest.TestCase):
                 {"name": "srv1_rsv_10.0.0.113", "kind": "server", "status": "UP", "addr": "10.0.0.5:443"},
             ],
         }]}
-        manager = mock.Mock(get_stats=mock.Mock(return_value=stats))
+        manager = mock.Mock(get_stats=mock.Mock(return_value=stats), get_config=mock.Mock(return_value=config))
         probe = mock.Mock(annotate_haproxy=lambda value: value)
         quarantine = mock.Mock(quarantined_rows=mock.Mock(return_value=frozenset()))
         with mock.patch.object(haproxy_router, "get_haproxy_manager", return_value=manager),                 mock.patch.object(haproxy_router, "get_loss_probe", return_value=probe),                 mock.patch.object(haproxy_router, "get_quarantine", return_value=quarantine):
-            response = asyncio.run(haproxy_router.get_haproxy_stats())
+            return asyncio.run(haproxy_router.get_haproxy_stats())
 
-        main, reserve = response.proxies[0].servers
+    def test_stats_mark_the_reserve_row(self):
+        main, reserve = self.stats_of_a_rule_with_a_reserve_named_row("").proxies[0].servers
         self.assertEqual((main.reserve_exit, reserve.reserve_exit), (None, "10.0.0.113"))
+
+    def test_server_of_the_config_with_a_reserve_like_name_is_not_marked(self):
+        config = "backend backend_tcp_lb\n    server srv1 10.0.0.5:443\n    server srv1_rsv_10.0.0.113 10.0.0.5:443\n"
+        _, lookalike = self.stats_of_a_rule_with_a_reserve_named_row(config).proxies[0].servers
+        self.assertIsNone(lookalike.reserve_exit)
 
 
 if __name__ == "__main__":

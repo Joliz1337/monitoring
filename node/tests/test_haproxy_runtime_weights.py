@@ -50,7 +50,15 @@ class RuntimeWeightsTestCase(unittest.TestCase):
             self.commands.append(command)
             return self.responses.get(command, "\n")
 
-        self.rw = RuntimeWeights(run_command, lambda: self.proxies, lambda: self.worker, clock=self.clock)
+        self.config = ""
+        self.config_reads = 0
+
+        def read_config() -> str:
+            self.config_reads += 1
+            return self.config
+
+        self.rw = RuntimeWeights(run_command, lambda: self.proxies, lambda: self.worker, clock=self.clock,
+                                 read_config=read_config)
 
 
 class ApplyTests(RuntimeWeightsTestCase):
@@ -134,6 +142,15 @@ class ReserveRowTests(RuntimeWeightsTestCase):
         self.proxies[:] = proxy(("srv1", "UP", 100), ("srv2", "UP", 100))
         self.rw.apply([WeightItem(BACKEND, "srv1", 30)], 180)
         self.assertEqual(self.commands, [f"set server {BACKEND}/srv1 weight 30"])
+        self.assertEqual(self.config_reads, 0)
+
+    def test_server_of_the_config_named_like_a_reserve_row_gets_no_mirrored_weight(self):
+        self.config = f"backend {BACKEND}\n    server srv1 10.0.0.1:443\n    server {RESERVE_ROW} 10.0.0.9:443\n"
+        self.proxies[:] = proxy(("srv1", "UP", 30), (RESERVE_ROW, "UP", 100))
+        self.rw.apply([WeightItem(BACKEND, "srv1", 30)], 10)
+        self.clock.now += 11
+        self.rw.expire_due()
+        self.assertEqual(self.commands, [f"set server {BACKEND}/srv1 weight 30", f"set server {BACKEND}/srv1 weight 100%"])
 
     def test_reserve_row_of_another_server_is_left_alone(self):
         self.proxies[:] = proxy(("srv1", "UP", 100), ("srv2_rsv_10.0.0.113", "UP", 100))

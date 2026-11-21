@@ -476,14 +476,27 @@ class RealDataPathTests(unittest.TestCase):
             {"kind": "server", "status": "UP", "addr": "10.0.0.5:443", **row} for row in rows
         ]}]}
 
-    def discover_with_reserve(self, rounds: list[tuple[dict, ...]]) -> tuple[Discovery, DownCounter, TrafficWatch, TrafficWatch]:
+    def discover_with_reserve(self, rounds: list[tuple[dict, ...]], config: str = RESERVE_CONFIG,
+                              ) -> tuple[Discovery, DownCounter, TrafficWatch, TrafficWatch]:
         counter, watch, reserve_watch = DownCounter(), TrafficWatch(), TrafficWatch()
         found = None
         for rows in rounds:
             with mock.patch("app.services.loss_probe.get_traffic_watch", return_value=watch), \
                     mock.patch("app.services.loss_probe.get_reserve_traffic_watch", return_value=reserve_watch):
-                found = self.discover_with(counter, self.reserve_stats(*rows), self.RESERVE_CONFIG)
+                found = self.discover_with(counter, self.reserve_stats(*rows), config)
         return found, counter, watch, reserve_watch
+
+    def test_server_of_the_config_named_like_a_reserve_row_is_probed_and_counted(self):
+        target = ("10.0.0.5", 443)
+        config = self.RESERVE_CONFIG.replace("srv9 ", "srv9_rsv_10.0.0.113 ")
+        rounds = [
+            ({"name": "srv9_rsv_10.0.0.113", "chkdown": chkdown, "stot": stot, "bin": bytes_in, "bout": 90_000_000},)
+            for chkdown, stot, bytes_in in ((1, 100, 4_000_000), (4, 160, 4_300_000))
+        ]
+        found, counter, watch, reserve_watch = self.discover_with_reserve(rounds, config)
+        self.assertEqual((set(found.targets), found.exits), ({target}, {target: ("10.0.0.97",)}))
+        self.assertEqual(counter.downs(target), 3)
+        self.assertEqual((watch.stalled(target), reserve_watch.stalled(target)), (True, None))
 
     def test_reserve_row_is_not_an_exit_of_the_rule(self):
         main = {"name": "srv9"}

@@ -45,7 +45,6 @@ from app.services.haproxy_quarantine_reserve import (
     ReserveRows,
     ReserveSkipped,
     in_maintenance,
-    is_reserve,
 )
 from app.services.haproxy_reserve_rows import AddFailure
 from app.services.haproxy_runtime_weights import NO_CHECK_STATUS, PERMISSION_DENIED, SocketPermissionError
@@ -115,24 +114,26 @@ def _serves(row: dict) -> bool:
     return alive and not row.get("backup") and (row.get("weight") or 0) > 0
 
 
-def _serving_left(servers: Sequence[dict], removed: set[Target]) -> bool:
+def _serving_left(servers: Sequence[dict], reserve: Collection[str], removed: set[Target]) -> bool:
     # Запасная строка ведёт к выведенному адресу другой дорогой — клиентов правила она обслуживает
-    return any(_serves(row) and (is_reserve(row) or parse_addr(row.get("addr") or "") not in removed)
+    return any(_serves(row) and (row["name"] in reserve or parse_addr(row.get("addr") or "") not in removed)
                for row in servers)
 
 
-def _refusal(servers: Sequence[dict], accepted: set[Target], target: Target, limit: int) -> Optional[SkipReason]:
+def _refusal(servers: Sequence[dict], reserve: Collection[str], accepted: set[Target], target: Target,
+             limit: int) -> Optional[SkipReason]:
     """Почему нельзя вывести адрес, который может оказаться рабочим."""
     if len(accepted) >= limit:
         return SkipReason.SHARE_LIMIT
-    if not _serving_left(servers, accepted | {target}):
+    if not _serving_left(servers, reserve, accepted | {target}):
         return SkipReason.LAST_SERVER
     return None
 
 
 def plan_quarantine(proxies: Sequence[dict], targets: Sequence[Target], max_share_pct: int,
                     dead: Collection[Target] = frozenset(),
-                    withdrawn: Collection[RowKey] = frozenset()) -> _Plan:
+                    withdrawn: Collection[RowKey] = frozenset(),
+                    reserve: Collection[RowKey] = frozenset()) -> _Plan:
     """Какие адреса можно вывести в каждом backend. Адреса идут в порядке
     панели (худшие первыми): слотов меньше, чем желающих, — достаются первым.
 
@@ -144,18 +145,19 @@ def plan_quarantine(proxies: Sequence[dict], targets: Sequence[Target], max_shar
     занимают, причём первыми, где бы ни стояли в списке: чем их больше, тем
     меньше остаётся на адреса с потерями, которые могут оказаться рабочими.
 
-    Запасные строки адресу не принадлежат: с основными они не выводятся и в доле
-    не считаются, а живым сервером правила считаются — кроме тех, что этот проход
+    Запасные строки (`reserve`) адресу не принадлежат: с основными они не выводятся и
+    в доле не считаются, а живым сервером правила считаются — кроме тех, что этот проход
     уберёт (`withdrawn`): иначе правило осталось бы без серверов от наших же команд."""
     plan = _Plan()
     targets = sorted(targets, key=lambda target: target not in dead)
     for proxy in proxies:
         servers = proxy.get("servers") or []
+        own = {row["name"] for row in servers if (proxy["name"], row["name"]) in reserve}
         cover = [row for row in servers if (proxy["name"], row["name"]) not in withdrawn]
         rows_by_target: dict[Target, list[dict]] = {}
         for row in servers:
             target = parse_addr(row.get("addr") or "")
-            if target is not None and not is_reserve(row):
+            if target is not None and row["name"] not in own:
                 rows_by_target.setdefault(target, []).append(row)
         limit = len(rows_by_target) * max_share_pct // 100
         accepted: set[Target] = set()
@@ -163,7 +165,7 @@ def plan_quarantine(proxies: Sequence[dict], targets: Sequence[Target], max_shar
             if target not in rows_by_target:
                 continue
             plan.found.add(target)
-            reason = None if target in dead else _refusal(cover, accepted, target, limit)
+            reason = None if target in dead else _refusal(cover, own, accepted, target, limit)
             if reason is not None:
                 plan.skipped.setdefault(target, []).append(SkippedBackend(proxy["name"], reason))
                 continue
@@ -261,15 +263,16 @@ class Quarantine:
         live = {(proxy["name"], row["name"]): row for proxy in proxies for row in proxy.get("servers") or []}
         try:
             wanted = self._reserve_rows.wanted(live, exits, self._owned)
-            plan = plan_quarantine(proxies, list(self._leases), self._max_share_pct, dead, wanted.withdrawn)
+            plan = plan_quarantine(proxies, list(self._leases), self._max_share_pct, dead, wanted.withdrawn,
+                                   wanted.reserve)
             self._return_rows(live, plan.row_keys())
             placement = self._reserve_rows.place(live, wanted, self._refused, retry_refused)
             results = self._disable_rows(plan)
             # Выведенные основные — уже после предохранителей этого прохода: вернувшемуся
             # серверу соединения на запасной строке не рвут
-            retired = self._reserve_rows.retire(live, placement.in_work, placement.added, set(self._owned),
-                                                self._drop_sessions)
-            self._reserve_rows.place_blocked(placement, retired)
+            retired = self._reserve_rows.retire(live, wanted.reserve, placement.in_work, placement.added,
+                                                set(self._owned), self._drop_sessions)
+            self._reserve_rows.place_blocked(placement, retired, wanted.config)
             self._reserve, self._refused, self._retired = placement.in_work, placement.refused, retired
             return [_with_reserve(result, placement) for result in results]
         finally:

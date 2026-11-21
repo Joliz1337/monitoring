@@ -141,6 +141,7 @@ class QuarantineTestCase(unittest.TestCase):
         self.clock = FakeClock()
         self.maint_rows: list[tuple[str, str]] = []
         self.released: list[tuple[str, int]] = []
+        self.config_reads = 0
         self.haproxy = self.make_haproxy()
         self.quarantine = self.make_quarantine()
 
@@ -153,8 +154,12 @@ class QuarantineTestCase(unittest.TestCase):
         return Quarantine(
             self.haproxy.run, self.haproxy.read, self.state_path, clock=self.clock,
             on_maint=self.maint_rows.append, on_release=self.released.append,
-            read_config=lambda: self.config, local_ips=self.node_addresses,
+            read_config=self.read_config, local_ips=self.node_addresses,
         )
+
+    def read_config(self) -> str:
+        self.config_reads += 1
+        return self.config
 
     def node_addresses(self) -> tuple[str, ...]:
         if self.addresses_error is not None:
@@ -250,6 +255,11 @@ class ApplyTests(QuarantineTestCase):
         self.assertEqual([row.backend for row in result.applied], [LB, LB])
         self.assertEqual([(s.backend, s.reason) for s in result.skipped], [(OTHER, SkipReason.ERROR)])
         self.assertNotIn((OTHER, "srv1"), self.quarantine.quarantined_rows())
+
+    def test_pass_without_reserve_rows_does_not_read_the_config(self):
+        self.apply(A, dead=(A,))
+        self.quarantine.reconcile()
+        self.assertEqual(self.config_reads, 0)
 
     def test_dead_socket_changes_nothing(self):
         self.haproxy.broken = True
@@ -895,6 +905,42 @@ class ReserveExitTests(QuarantineTestCase):
         self.quarantine.reconcile()
         self.assertEqual(self.status("srv1"), "MAINT")
         self.assertFalse(any(c.startswith("add server") for c in self.haproxy.commands))
+
+
+class ServerNamedLikeAReserveRowTests(QuarantineTestCase):
+    """В конфиге сервер с именем по образцу запасной строки — это обычный сервер правила, а не наш."""
+    LOOKALIKE = "srv2_rsv_10.0.0.50"
+    config = (f"backend {LB}\n    server srv1 10.0.0.1:443 check\n    server {LOOKALIKE} 10.0.0.2:443 check\n"
+              f"    server srv3 10.0.0.3:443 check\n")
+    local_ips = (EXIT,)
+
+    def make_haproxy(self) -> FakeHAProxy:
+        return FakeHAProxy((LB, [server("srv1", A), server(self.LOOKALIKE, B), server("srv3", C)]))
+
+    def touched(self, name: str) -> list[str]:
+        return [command for command in self.haproxy.commands if f"/{name}" in command]
+
+    def test_it_is_never_removed_as_an_unknown_reserve_row(self):
+        self.apply(A, dead=(A,), exits={A: EXIT})
+        self.quarantine.reconcile()
+        self.assertEqual((self.status(self.LOOKALIKE), self.touched(self.LOOKALIKE)), ("UP", []))
+
+    def test_it_is_disabled_as_a_server_of_its_address(self):
+        [result] = self.apply(B, dead=(B,))
+        self.assertEqual([row.server for row in result.applied], [self.LOOKALIKE])
+        self.assertEqual(self.status(self.LOOKALIKE), "MAINT")
+
+    def test_its_name_is_not_taken_for_a_reserve_row(self):
+        # Запасная строка srv2 через 10.0.0.50 звалась бы так же, как сервер из конфига
+        self.haproxy = FakeHAProxy((LB, [server("srv1", A), server("srv2", B), server(self.LOOKALIKE, C)]))
+        self.quarantine = self.make_quarantine()
+        self.config = (f"backend {LB}\n    server srv1 10.0.0.1:443\n    server srv2 10.0.0.2:443\n"
+                       f"    server {self.LOOKALIKE} 10.0.0.3:443\n")
+        self.local_ips = ("10.0.0.50",)
+        [result] = self.apply(B, dead=(B,), exits={B: "10.0.0.50"})
+        self.assertEqual(result.reserve_skipped, [ReserveSkipped(LB, AddFailure.ERROR)])
+        self.assertEqual((self.status(self.LOOKALIKE), self.touched(self.LOOKALIKE)), ("UP", []))
+        self.assertEqual(self.status("srv2"), "MAINT")
 
 
 class ReserveExitTwoRulesTests(QuarantineTestCase):

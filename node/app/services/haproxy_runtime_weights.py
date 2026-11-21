@@ -14,10 +14,11 @@ import threading
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Callable, Mapping, Optional, Sequence
+from typing import Callable, Collection, Mapping, Optional, Sequence
 
+from app.services.haproxy_down_counter import RowKey
 from app.services.haproxy_manager import get_haproxy_manager
-from app.services.haproxy_reserve_rows import parse_reserve_row
+from app.services.haproxy_reserve_rows import parse_reserve_row, reserve_rows
 
 logger = logging.getLogger(__name__)
 
@@ -75,13 +76,14 @@ def _would_be_empty(proxy: dict, new_weights: Mapping[str, int]) -> bool:
     return bool(serving) and not any(new_weights.get(s["name"], s.get("weight") or 0) > 0 for s in serving)
 
 
-def _reserve_rows(proxy: Optional[dict], server: str) -> list[str]:
+def _reserve_rows(proxy: Optional[dict], server: str, reserve: Collection[RowKey]) -> list[str]:
     """Запасные строки сервера в живом правиле: панель знает только строки конфига,
-    поэтому вес основной строки нода повторяет на них сама."""
+    поэтому вес основной строки нода повторяет на них сама. `reserve` — запасные строки
+    среза: сервер конфига с похожим именем чужого веса не получает."""
     if proxy is None:
         return []
     names = (row.get("name") or "" for row in proxy.get("servers") or [])
-    return [name for name in names if (parsed := parse_reserve_row(name)) and parsed[0] == server]
+    return [name for name in names if (proxy.get("name"), name) in reserve and parse_reserve_row(name)[0] == server]
 
 
 @dataclass(frozen=True)
@@ -97,11 +99,13 @@ class RuntimeWeights:
         read_proxies: Callable[[], list[dict]],
         read_worker: Callable[[], Optional[str]],
         clock: Callable[[], float] = time.monotonic,
+        read_config: Callable[[], str] = lambda: "",
     ):
         self._run_command = run_command
         self._read_proxies = read_proxies
         self._read_worker = read_worker
         self._clock = clock
+        self._read_config = read_config
         self._leases: dict[tuple[str, str], _Lease] = {}
         # Воркер, который получил веса последним: другой — значит, был reload
         self._worker: Optional[str] = None
@@ -137,12 +141,13 @@ class RuntimeWeights:
         """Предохранитель смотрит до команд: иначе последний живой сервер на миг
         получал бы 0, и новые клиенты этого мига уходили бы в отказ."""
         proxies = self._proxies_by_name()
+        reserve = self._reserve_of(proxies)
         new_weights: dict[str, dict[str, int]] = {}
         for item, _ in entries:
             weights = new_weights.setdefault(item.backend, {})
             weights[item.server] = item.weight
-            for reserve in _reserve_rows(proxies.get(item.backend), item.server):
-                weights[reserve] = item.weight
+            for row in _reserve_rows(proxies.get(item.backend), item.server, reserve):
+                weights[row] = item.weight
         guarded = sorted(
             backend for backend, weights in new_weights.items()
             if backend in proxies and _would_be_empty(proxies[backend], weights)
@@ -157,7 +162,7 @@ class RuntimeWeights:
             result.results.append(ItemResult(item.backend, item.server, error is None, error))
             if error is None:
                 self._leases[(item.backend, item.server)] = _Lease(item.weight, deadline)
-                self._mirror_to_reserve_rows(proxies, item.backend, item.server, str(item.weight))
+                self._mirror_to_reserve_rows(proxies, reserve, item.backend, item.server, str(item.weight))
         self._restore(guarded, proxies)
         return result
 
@@ -179,10 +184,11 @@ class RuntimeWeights:
             restored = []
             due = sorted(key for key, lease in self._leases.items() if lease.deadline <= now)
             proxies = self._proxies_by_name() if due else {}
+            reserve = self._reserve_of(proxies)
             for backend, server in due:
                 try:
                     self._command(_weight_command(backend, server, CONFIG_WEIGHT))
-                    self._mirror_to_reserve_rows(proxies, backend, server, CONFIG_WEIGHT)
+                    self._mirror_to_reserve_rows(proxies, reserve, backend, server, CONFIG_WEIGHT)
                 except OSError:
                     # Сокет недоступен или завис: каждая следующая попытка ждала бы
                     # свой таймаут под блокировкой — остаток круга переносится
@@ -226,13 +232,18 @@ class RuntimeWeights:
             raise SocketPermissionError(reply)
         return reply or None
 
-    def _mirror_to_reserve_rows(self, proxies: Mapping[str, dict], backend: str, server: str, weight: str) -> None:
+    def _mirror_to_reserve_rows(self, proxies: Mapping[str, dict], reserve: Collection[RowKey], backend: str,
+                                server: str, weight: str) -> None:
         # Ответ с ошибкой запасной строки (её могли уже убрать) итог основной не меняет
-        for reserve in _reserve_rows(proxies.get(backend), server):
-            self._command(_weight_command(backend, reserve, weight))
+        for row in _reserve_rows(proxies.get(backend), server, reserve):
+            self._command(_weight_command(backend, row, weight))
 
     def _proxies_by_name(self) -> dict[str, dict]:
         return {proxy.get("name"): proxy for proxy in self._read_proxies()}
+
+    def _reserve_of(self, proxies: Mapping[str, dict]) -> frozenset[RowKey]:
+        rows = ((name, row.get("name") or "") for name, proxy in proxies.items() for row in proxy.get("servers") or [])
+        return reserve_rows(rows, self._read_config)
 
     def _restore(self, backends: Sequence[str], proxies: Mapping[str, dict]) -> None:
         """Бэкенд без живого сервера с весом отрезал бы всех новых клиентов: живым
@@ -251,5 +262,6 @@ def get_runtime_weights() -> RuntimeWeights:
     global _runtime_weights
     if _runtime_weights is None:
         manager = get_haproxy_manager()
-        _runtime_weights = RuntimeWeights(manager.runtime_command, manager.read_live_proxies, manager.worker_pid)
+        _runtime_weights = RuntimeWeights(manager.runtime_command, manager.read_live_proxies, manager.worker_pid,
+                                          read_config=manager.get_config)
     return _runtime_weights

@@ -1,14 +1,16 @@
-"""Имя запасной строки HAProxy и команда `add server` для неё.
+"""Имя запасной строки HAProxy, команда `add server` для неё и какие строки — запасные.
 
 Когда backend-сервер перестаёт отвечать с обычного адреса релея, нода добавляет
 через админ-сокет вторую строку с тем же адресом и другим `source`. Здесь только
-чистые функции: разбор конфига и сборка текста команды, без ввода-вывода.
+чистые функции: разбор конфига и сборка текста команды, без ввода-вывода; конфиг
+читает вызывающий. Что строка запасная, все части ноды узнают у `reserve_rows()`.
 """
 
 import ipaddress
 from enum import Enum
-from typing import Optional, Sequence
+from typing import Callable, Collection, Iterable, Optional, Sequence
 
+from .haproxy_down_counter import RowKey
 from .haproxy_traffic_watch import CONFIG_SECTIONS
 
 RESERVE_MARK = "_rsv_"
@@ -52,6 +54,40 @@ def _template_has_server(prefix: str, count: str, server: str) -> bool:
     number = server[len(prefix):]
     return (server.startswith(prefix) and count.isdigit() and number.isdigit()
             and 1 <= int(number) <= int(count))
+
+
+def _configured_rows(config: str, rows: Collection[RowKey]) -> set[RowKey]:
+    """Какие из строк заданы в конфиге на диске — строкой server или шаблоном server-template."""
+    names: dict[str, set[str]] = {}
+    for backend, server in rows:
+        names.setdefault(backend, set()).add(server)
+    found: set[RowKey] = set()
+    kind = section = ""
+    for line in config.splitlines():
+        words = line.split("#", 1)[0].split()
+        if not words:
+            continue
+        keyword = words[0]
+        if keyword in CONFIG_SECTIONS:
+            kind, section = keyword, (words[1] if len(words) > 1 else "")
+            continue
+        wanted = names.get(section, ()) if kind in SERVER_SECTIONS else ()
+        if keyword == "server" and len(words) >= 3 and words[1] in wanted:
+            found.add((section, words[1]))
+        elif keyword == "server-template" and len(words) >= 4:
+            found.update((section, server) for server in wanted if _template_has_server(words[1], words[2], server))
+    return found
+
+
+def reserve_rows(rows: Iterable[RowKey], read_config: Callable[[], str]) -> frozenset[RowKey]:
+    """Запасные строки среди строк HAProxy: имя по образцу запасной, а в конфиге на диске такой
+    строки нет. Сервер, которого человек так назвал в конфиге, — обычный сервер правила: его не
+    снимают как чужую запасную строку и не путают с нашей. Конфиг читается, только если такое имя
+    нашлось: у релея без запасных строк его нет ни у одной."""
+    named = [row for row in rows if parse_reserve_row(row[1]) is not None]
+    if not named:
+        return frozenset()
+    return frozenset(named) - _configured_rows(read_config(), named)
 
 
 def effective_options(config: str, backend: str, server: str) -> Optional[list[str]]:

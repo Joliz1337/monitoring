@@ -18,6 +18,7 @@ from app.services.haproxy_reserve_rows import (
     has_check,
     parse_reserve_row,
     reserve_row_name,
+    reserve_rows,
 )
 from app.services.loss_probe import parse_addr
 
@@ -62,6 +63,10 @@ class WantedRows:
     local_ips: Optional[frozenset[str]]
     # Запасные строки среза, которые этот проход уберёт: клиентов правила они уже не прикрывают
     withdrawn: frozenset[RowKey]
+    # Все запасные строки среза (reserve_rows): сервер конфига с похожим именем сюда не входит
+    reserve: frozenset[RowKey]
+    # Конфиг с диска на этот проход: читается не больше раза и только когда нужен
+    config: Callable[[], str]
 
 
 @dataclass(frozen=True)
@@ -100,10 +105,6 @@ def in_maintenance(row: dict) -> bool:
     return (row.get("status") or "").startswith(MAINT_STATUS)
 
 
-def is_reserve(row: dict) -> bool:
-    return parse_reserve_row(row.get("name") or "") is not None
-
-
 def _in_work(row: Optional[dict]) -> bool:
     return row is not None and not in_maintenance(row)
 
@@ -131,11 +132,13 @@ class ReserveRows:
                owned: Collection[RowKey]) -> WantedRows:
         """По запасной строке на правило каждого адреса из `exits`. Основная — первая
         строка адреса, которую не выключил человек (обслуживание из `owned` наше)."""
+        config = cache(self._read_config)
+        reserve = reserve_rows(live, config)
         rows: dict[RowKey, Wish] = {}
         covered: set[tuple[str, Target]] = set()
         for (backend, name), row in live.items():
             target = parse_addr(row.get("addr") or "")
-            if target not in exits or is_reserve(row) or (backend, target) in covered:
+            if target not in exits or (backend, name) in reserve or (backend, target) in covered:
                 continue
             if in_maintenance(row) and (backend, name) not in owned:
                 continue
@@ -145,8 +148,8 @@ class ReserveRows:
         # Адреса не прочитались — нужные строки остаются как есть, из какого бы адреса ни шли
         staying = {key for key, wish in rows.items()
                    if local_ips is None or (wish.exit_ip in local_ips and not _stale(live.get(key), wish))}
-        withdrawn = frozenset(key for key, row in live.items() if is_reserve(row) and key not in staying)
-        return WantedRows(rows, local_ips, withdrawn)
+        withdrawn = frozenset(key for key in reserve if key not in staying)
+        return WantedRows(rows, local_ips, withdrawn, reserve, config)
 
     def _read_local_ips(self) -> Optional[frozenset[str]]:
         """Пустой список — тоже сбой чтения: сборщик глотает ошибку /proc/net/dev и отдаёт [],
@@ -171,12 +174,13 @@ class ReserveRows:
         повторяет только новый запрос панели (`retry`), а не круг раз в 5 с: ответ
         не изменится, пока не изменится конфиг, а панель узнает причину и так."""
         placement = Placement()
-        # Конфиг с диска нужен только для add server — после reload, а не каждый круг
-        config = cache(self._read_config)
         for key, wish in wanted.rows.items():
             row = live.get(key)
             known = refused.get(wish.refusal_key(key[0]))
-            if wanted.local_ips is None:
+            if row is not None and key not in wanted.reserve:
+                # Имя занял сервер из конфига: своей строки под ним не поставить, а его не трогаем
+                placement.skip(key, wish, AddFailure.ERROR)
+            elif wanted.local_ips is None:
                 # Сбой чтения адресов — не повод снимать работающую строку; новая подождёт круга
                 if _in_work(row):
                     placement.keep(key, wish)
@@ -191,12 +195,12 @@ class ReserveRows:
             elif known is not None and not retry:
                 placement.refuse(key, wish, known)
             else:
-                self._attempt(key, wish, row, config, placement, known)
+                # Конфиг с диска нужен только для add server — после reload, а не каждый круг
+                self._attempt(key, wish, row, wanted.config, placement, known)
         return placement
 
-    def place_blocked(self, placement: Placement, retired: Collection[RowKey]) -> None:
+    def place_blocked(self, placement: Placement, retired: Collection[RowKey], config: Callable[[], str]) -> None:
         """Строки, чьё имя занимала строка на прежнем адресе основной, — после её уборки."""
-        config = cache(self._read_config)
         for key, wish in placement.blocked.items():
             if key in retired:
                 # Прежнюю ещё держат соединения: имя освободится в одном из следующих кругов
@@ -245,14 +249,15 @@ class ReserveRows:
         error = self._command(f"enable health {backend}/{server}") if has_check(options) else None
         return None if error is None else _Refusal(AddFailure.ERROR, error)
 
-    def retire(self, live: Mapping[RowKey, dict], keep: Collection[RowKey], added: Sequence[RowKey],
-               still_out: Collection[RowKey], drop_sessions: bool) -> set[RowKey]:
+    def retire(self, live: Mapping[RowKey, dict], reserve: Collection[RowKey], keep: Collection[RowKey],
+               added: Sequence[RowKey], still_out: Collection[RowKey], drop_sessions: bool) -> set[RowKey]:
         """Запасные строки не в работе — в том числе чужие состоянию (файл потерян) и те,
         чья основная пропала или ушла на другой адрес, — в обслуживание и del server.
-        `still_out` — основные строки, выведенные после этого прохода. Возвращает строки,
-        на которых ещё живут соединения: их удаляет следующий круг."""
+        `reserve` — запасные строки среза, `still_out` — основные строки, выведенные после
+        этого прохода. Возвращает строки, на которых ещё живут соединения: их удаляет
+        следующий круг."""
         retired: set[RowKey] = set()
-        for key in [key for key, row in live.items() if is_reserve(row)] + list(added):
+        for key in [key for key in live if key in reserve] + list(added):
             if key in keep:
                 continue
             row = live.get(key)
