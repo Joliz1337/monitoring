@@ -134,4 +134,14 @@ describe('настройки автоотключения: перевод на �
 
     expect(screen.getByText(/Нужна нода 10\.36\.2 или новее\.$/)).toBeTruthy()
   })
+
+  it('подсказка говорит, где перевода не будет', () => {
+    show({ client_probe: true })
+
+    expect(screen.getByText(new RegExp(
+      'В правилах, куда HAProxy не добавляет серверы на лету \\(balance source без hash-type consistent, ' +
+      'static-rr, HAProxy без add server\\), сервер не переводится, а отключается, как раньше, — ' +
+      'даже когда автоотключение на релее приостановлено\\.',
+    ))).toBeTruthy()
+  })
 })
