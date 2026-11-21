@@ -45,8 +45,6 @@ from enum import Enum
 from typing import Optional
 
 from app.services.backend_quarantine_reserve import CONFIRM_CHECKS, exit_failed, fit_ways, watch_dead_exits
-# Повторный экспорт: порог попыток запасного — часть интерфейса автоотключения, как и CONFIRM_CHECKS
-from app.services.backend_quarantine_reserve import RESERVE_MIN_SAMPLES as RESERVE_MIN_SAMPLES
 from app.services.loss_alerts import MIN_SAMPLES, RECOVERY_RATIO
 from app.services.loss_registry import (
     STALE_AFTER_SEC,
