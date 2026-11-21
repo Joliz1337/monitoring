@@ -149,15 +149,21 @@ class ReserveRows:
         return WantedRows(rows, local_ips, withdrawn)
 
     def _read_local_ips(self) -> Optional[frozenset[str]]:
+        """Пустой список — тоже сбой чтения: сборщик глотает ошибку /proc/net/dev и отдаёт [],
+        а у релея, которому панель назвала запасной адрес, свой адрес есть всегда."""
         try:
             local_ips = frozenset(self._local_ips())
         except OSError as e:
-            if not self._local_ips_failing:
-                logger.warning("Quarantine: local addresses are unreadable, reserve rows are kept as they are: %s", e)
-            self._local_ips_failing = True
-            return None
+            return self._unreadable(str(e))
+        if not local_ips:
+            return self._unreadable("no addresses were read")
         self._local_ips_failing = False
         return local_ips
+
+    def _unreadable(self, problem: str) -> None:
+        if not self._local_ips_failing:
+            logger.warning("Quarantine: local addresses are unreadable, reserve rows are kept as they are: %s", problem)
+        self._local_ips_failing = True
 
     def place(self, live: Mapping[RowKey, dict], wanted: WantedRows,
               refused: Mapping[RefusalKey, AddFailure], retry: bool) -> Placement:

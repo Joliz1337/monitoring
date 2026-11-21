@@ -53,7 +53,8 @@ class LossProbeEntry(ProbeStats):
     # по умолчанию в ответ не попадают (нет silent_checks — значит 0)
     # Сколько проверок «как клиент» подряд сервер молчит с каждого выходного адреса правила (минимум по ним)
     silent_checks: int = Field(0, exclude_if=lambda checks: checks == 0)
-    # None — учащённой проверки нет; [] — идёт, а запасных адресов с замером у сервера нет
+    # None — учащённой проверки нет; [] — идёт, а запасных адресов у сервера нет. Адрес без единой
+    # попытки в списке есть (samples = 0): пропавший из списка активный панель считает снятым с релея
     reserve: Optional[list[ReserveWay]] = Field(None, exclude_if=lambda rows: rows is None)
 
 

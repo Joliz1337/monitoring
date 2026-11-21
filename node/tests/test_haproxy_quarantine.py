@@ -790,6 +790,31 @@ class ReserveExitTests(QuarantineTestCase):
         self.quarantine.reconcile()
         self.assertEqual(self.status(RSV), "UP")
 
+    def test_empty_list_of_node_addresses_is_an_unread_list(self):
+        # Сборщик глотает сбой чтения /proc/net/dev и отдаёт пустой список: у релея с запасной
+        # строкой свой адрес есть всегда, так что пустой список — тот же сбой, а не «адреса нет»
+        self.switch()
+        self.haproxy.row(LB, RSV)["scur"] = 2
+        self.haproxy.commands.clear()
+        self.local_ips = ()
+        with self.assertLogs(reserve_module.logger, level="WARNING"):
+            [result] = self.switch()
+        with self.assertNoLogs(reserve_module.logger, level="WARNING"):
+            self.quarantine.reconcile()
+        self.assertEqual(self.haproxy.commands, [])
+        self.assertEqual((result.reserve, result.reserve_skipped), ([ReserveRow(LB, RSV, EXIT)], []))
+        self.assertEqual((self.status(RSV), self.haproxy.row(LB, RSV)["scur"]), ("UP", 2))
+
+    def test_empty_list_of_node_addresses_postpones_a_new_reserve_row(self):
+        self.local_ips = ()
+        with self.assertLogs(reserve_module.logger, level="WARNING"):
+            [result] = self.switch()
+        self.assertEqual(result.reserve_skipped, [ReserveSkipped(LB, AddFailure.ERROR)])
+        self.assertFalse(any(c.startswith("add server") for c in self.haproxy.commands))
+        self.local_ips = ("10.0.0.97", EXIT)
+        self.quarantine.reconcile()
+        self.assertEqual(self.status(RSV), "UP")
+
     def test_reload_brings_the_reserve_row_back(self):
         self.switch()
         self.haproxy.reload()

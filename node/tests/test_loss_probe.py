@@ -1458,6 +1458,27 @@ class FrequentProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((row["answers"], row["checks"], row["active"], row["stalled"]), (True, 3, True, False))
         self.assertEqual(set(row), {"ip", "answers", "checks", "loss_pct", "rtt_ms", "samples", "active", "stalled"})
 
+    async def test_reserve_list_names_every_spare_address_and_the_active_one_without_samples(self):
+        # Окно пути без попыток (только что появилось или стёрто) — не повод прятать адрес:
+        # активный, пропавший из списка, панель сочла бы снятым с релея
+        probe = self.make({BACKEND: False}, reserve=True, active_exit="10.0.0.113")
+        await self.round(probe)
+        probe._spare_windows.clear()
+        rows = {way["ip"]: way for way in self.entry(probe)["reserve"]}
+        self.assertEqual(list(rows), list(SPARE_IPS))
+        self.assertEqual((rows["10.0.0.113"]["active"], rows["10.0.0.113"]["samples"]), (True, 0))
+        self.assertEqual((rows["10.0.0.114"]["active"], rows["10.0.0.114"]["samples"]), (False, 0))
+
+    def test_active_reserve_stays_a_spare_address_beyond_the_cap(self):
+        # Адрес, добавленный на релей, сдвигает очередь: запасной в работе из первых восьми не выпадает
+        local_ips = RULE_EXITS + tuple(f"10.0.1.{n}" for n in range(1, 13))
+        targets, exits = {BACKEND: {Source.HAPROXY}}, {BACKEND: RULE_EXITS}
+        probe = LossProbe(discover=lambda: Discovery(targets), active_exit_fn={BACKEND: local_ips[-1]}.get)
+        probe.refresh_targets(targets, exits=exits, local_ips=local_ips)
+        spare = probe.spare_for(BACKEND)
+        self.assertEqual((len(spare), spare[-1]), (MAX_SPARE_WAYS, local_ips[-1]))
+        self.assertEqual(spare[:-1], local_ips[2:2 + MAX_SPARE_WAYS - 1])
+
     async def test_silence_of_the_active_reserve_is_not_shown_when_its_clients_are_answered(self):
         # То же вето, что у основного: клиенты запасной строки ответы получают — молчание незнакомцу ничего не значит
         probe = self.make({BACKEND: False}, reserve=True, active_exit="10.0.0.113", reserve_stalled=False)
@@ -1618,6 +1639,11 @@ class LocalAddressDiscoveryTests(unittest.TestCase):
     def test_unreadable_addresses_keep_the_previous_ones(self):
         # None — «не прочитаны»: адреса назначения всё равно обновляются, запасные остаются прежними
         self.assertIsNone(self.discover(OSError("no /proc")).local_ips)
+
+    def test_empty_address_list_keeps_the_previous_ones(self):
+        # Сбой чтения /proc/net/dev сборщик глотает и отдаёт пустой список: окна запасных путей
+        # стёрлись бы, и до их наполнения панель не видела бы запасного, через который идёт сервер
+        self.assertIsNone(self.discover([[]]).local_ips)
 
     def test_the_running_probe_discovers_local_addresses(self):
         self.addCleanup(setattr, loss_probe_module, "_probe", loss_probe_module._probe)

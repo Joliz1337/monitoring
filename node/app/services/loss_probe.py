@@ -98,6 +98,8 @@ MAX_CONCURRENT_REFERENCE_ATTEMPTS = 32
 MAX_CONCURRENT_REFERENCE_CLIENT_PROBES = 96
 # Каждый лишний адрес в очереди — реже проверка каждого: больше стольких не берётся
 MAX_SPARE_WAYS = 8
+# Запасной путь без единой попытки: в списке для панели он есть, годным она его не сочтёт
+NO_ATTEMPTS = ProbeStats(loss_pct=0.0, samples=0)
 
 
 class Source(str, Enum):
@@ -324,13 +326,19 @@ def default_source_ip(ip: str, port: int) -> Optional[str]:
         return None
 
 
-def spare_ips(local_ips: Sequence[str], used: Iterable[str], target_ip: str) -> tuple[str, ...]:
+def spare_ips(local_ips: Sequence[str], used: Iterable[str], target_ip: str,
+              active: Optional[str] = None) -> tuple[str, ...]:
     """Адреса релея, которыми правило к адресу назначения не ходит. Свои адреса — IPv4:
-    к адресу назначения IPv6 с них не дойти."""
+    к адресу назначения IPv6 с них не дойти. `active` — адрес запасной строки в работе: новый
+    адрес релея не вытесняет его из первых MAX_SPARE_WAYS, иначе панель сочла бы его пропавшим."""
     if ":" in target_ip:
         return ()
     taken = set(used)
-    return tuple(ip for ip in local_ips if ip not in taken)[:MAX_SPARE_WAYS]
+    spare = [ip for ip in local_ips if ip not in taken]
+    kept = spare[:MAX_SPARE_WAYS]
+    if active in spare and active not in kept:
+        kept[-1] = active
+    return tuple(kept)
 
 
 def any_exit_answers(verdicts: Iterable[Optional[bool]]) -> Optional[bool]:
@@ -553,7 +561,7 @@ class LossProbe:
             exits = self.exits_for(target)
             default_ips[target] = self._source_ip(*target) if None in exits else None
             used = [ip for ip in (*exits, default_ips[target]) if ip is not None]
-            spare[target] = spare_ips(self._local_ips, used, target[0])
+            spare[target] = spare_ips(self._local_ips, used, target[0], self._active_exit(target))
         self._default_ips, self._spare = default_ips, spare
         current = {(target, local_ip) for target, local_ips in spare.items() for local_ip in local_ips}
         self._spare_windows = {way: window for way, window in self._spare_windows.items() if way in current}
@@ -838,17 +846,16 @@ class LossProbe:
         }
 
     def _reserve_rows(self, target: Target) -> list[dict]:
-        """Запасные адреса сервера под учащённой проверкой — по ним панель решает перевод.
-        Адрес без справочного окна не показывается: о его дороге ничего не известно."""
+        """Все запасные адреса сервера под учащённой проверкой — по ним панель решает перевод.
+        Адрес без единой попытки тоже в списке (`samples = 0`, годным панель его не сочтёт):
+        активный, пропавший из списка, она приняла бы за снятый с релея."""
         active_exit = self._active_exit(target)
         spare = self.spare_for(target)
         now = self._clock()
         rows = []
         for local_ip in spare:
             window = self._spare_windows.get((target, local_ip))
-            stats = window.stats() if window else None
-            if stats is None:
-                continue
+            stats = (window.stats() if window else None) or NO_ATTEMPTS
             active = local_ip == active_exit
             stalled = self._reserve_stalled(target) if active else None
             seen = self._spare_answers.get((target, local_ip))
@@ -971,7 +978,9 @@ def discover_all() -> Discovery:
     from app.services.metrics_collector import get_collector
 
     try:
-        local_ips = tuple(get_collector().accounted_ipv4_addresses())
+        # Пустой список — тоже «не прочитаны»: сбой /proc/net/dev сборщик глотает и отдаёт [],
+        # а у релея без своих IPv4 (только IPv6) запасных нет при любом списке
+        local_ips = tuple(get_collector().accounted_ipv4_addresses()) or None
     except OSError as exc:
         # Адреса назначения от этого не зависят: запасные остаются прежними
         logger.warning("Loss probe: local addresses are unreadable: %s", exc)

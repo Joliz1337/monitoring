@@ -411,7 +411,8 @@ class Quarantine:
 
 
 def _local_addresses() -> Collection[str]:
-    """OSError не глушится: сбой чтения — не «адреса нет», работающие запасные строки остаются."""
+    """OSError не глушится: сбой чтения — не «адреса нет», работающие запасные строки остаются.
+    Пустой список ReserveRows считает тем же сбоем."""
     from app.services.metrics_collector import get_collector
 
     return get_collector().accounted_ipv4_addresses()
