@@ -35,6 +35,7 @@
   отвечает. Мёртвая наверняка пара переводится на него, а не просто отключается:
   тот же эпизод, те же сроки и возврат на основной по ответу сервера. Перевод
   решается и на паузе релея — с основного у него может быть заблокировано всё.
+  Что говорит о запасных сам замер (годен, умер, ожил) — backend_quarantine_reserve.
 
 Модуль чистый: без базы и сети, время приходит снаружи.
 """
@@ -43,13 +44,15 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Optional
 
+from app.services.backend_quarantine_reserve import CONFIRM_CHECKS, exit_failed, fit_ways, watch_dead_exits
+# Повторный экспорт: порог попыток запасного — часть интерфейса автоотключения, как и CONFIRM_CHECKS
+from app.services.backend_quarantine_reserve import RESERVE_MIN_SAMPLES as RESERVE_MIN_SAMPLES
 from app.services.loss_alerts import MIN_SAMPLES, RECOVERY_RATIO
 from app.services.loss_registry import (
     STALE_AFTER_SEC,
     TOTAL_LOSS_PCT,
     LossReading,
     RelaySnapshot,
-    ReserveWay,
     TargetMode,
     TargetRules,
 )
@@ -65,10 +68,6 @@ DOWNS_WINDOW_SEC = 1800
 RELAY_TROUBLE_MIN_PAIRS = 3
 RELAY_TROUBLE_ENTER_SHARE = 0.5
 RELAY_TROUBLE_EXIT_SHARE = 0.25
-# Столько проверок подряд подтверждают и молчание сервера с выходных адресов правила, и ответ с запасного
-CONFIRM_CHECKS = 3
-# Справочное окно пути — 30 попыток и набирается медленно: MIN_SAMPLES ждал бы его целиком
-RESERVE_MIN_SAMPLES = 10
 
 PairKey = tuple[int, str]
 
@@ -273,37 +272,10 @@ def _is_bad(reading: LossReading, mode: TargetMode, policy: QuarantinePolicy) ->
     return _counts_downs(mode) and (reading.downs or 0) >= policy.downs_threshold
 
 
-def _way_fits(way: ReserveWay, bound: float) -> bool:
-    return (
-        way.answers is True and way.checks >= CONFIRM_CHECKS and way.samples >= RESERVE_MIN_SAMPLES
-        and way.loss_pct < bound and way.stalled is not True
-    )
-
-
 def fit_exits(reading: LossReading, pair: Optional[Pair], mode: TargetMode, policy: QuarantinePolicy) -> list[str]:
-    """Годные запасные адреса, лучший первым: меньше потерь, при равных — меньше задержка,
-    дальше — порядок в замере. Признанный для пары мёртвым не годен, пока не ответит всё затишье."""
-    bound = _recovery_bound(mode, policy)
-    dead = pair.exit_dead if pair is not None else {}
-    fit = [way for way in reading.reserve if way.ip not in dead and _way_fits(way, bound)]
-    fit.sort(key=lambda way: (way.loss_pct, way.rtt_ms is None, way.rtt_ms or 0.0))
-    return [way.ip for way in fit]
-
-
-def _find_way(reading: LossReading, exit_ip: str) -> Optional[ReserveWay]:
-    return next((way for way in reading.reserve if way.ip == exit_ip), None)
-
-
-def _exit_failed(reading: LossReading, exit_ip: str) -> bool:
-    """Запасной умер: молчит на проверку, клиенты через его строку ответов не получают
-    или его больше нет среди запасных. Замер без списка запасных вовсе — не смерть:
-    список просто не пришёл (перерыв в просьбах панели, сбой чтения)."""
-    if not reading.reserve:
-        return False
-    way = _find_way(reading, exit_ip)
-    if way is None:
-        return True
-    return (way.answers is False and way.checks >= CONFIRM_CHECKS) or way.stalled is True
+    """Годные запасные адреса, лучший первым. Порог потерь — порог возврата пары;
+    признанный для пары мёртвым не годен, пока не ответит всё затишье."""
+    return fit_ways(reading, pair.exit_dead if pair is not None else {}, _recovery_bound(mode, policy))
 
 
 @dataclass
@@ -616,12 +588,12 @@ class QuarantineTracker:
     def _step_active(self, item: _Observed, pair: Pair, policy: QuarantinePolicy, now: float) -> list[Event]:
         self._note_dead(item, pair, policy, now)
         reading = item.reading
-        if pair.exit is not None and reading.answers is True and _exit_failed(reading, pair.exit):
+        if pair.exit is not None and reading.answers is True and exit_failed(reading, pair.exit):
             # Запасной умер или ушёл из замера (адрес убрали с релея, он стал выходным адресом
             # правила), а с выходных адресов сервер отвечает: держать отвечающий сервер
             # отключённым до затишья нельзя
             return self._restore(pair, RestoreCause.CALM, now)
-        self._watch_dead_exits(reading, pair, policy, now)
+        watch_dead_exits(pair.exit_dead, reading, policy.calm_sec, now)
         events = self._follow_exit(item, pair, policy, now)
         # Молчащий сервер затишья не начинает: по счётчикам — пока он в работе (нода
         # отказала, режим наблюдения), по проверке «как клиент» — и отключённый
@@ -650,25 +622,12 @@ class QuarantineTracker:
         pair.hold_until = now + STALE_AFTER_SEC
         return events
 
-    @staticmethod
-    def _watch_dead_exits(reading: LossReading, pair: Pair, policy: QuarantinePolicy, now: float) -> None:
-        """Негодный запасной снова годен, когда отвечал всё затишье подряд: мигающий
-        запасной не переключает пару чаще раза за затишье."""
-        for exit_ip, since in list(pair.exit_dead.items()):
-            way = _find_way(reading, exit_ip)
-            if way is None or way.answers is not True or way.stalled is True:
-                pair.exit_dead[exit_ip] = None
-            elif since is None:
-                pair.exit_dead[exit_ip] = now
-            elif now - since >= policy.calm_sec:
-                del pair.exit_dead[exit_ip]
-
     def _follow_exit(self, item: _Observed, pair: Pair, policy: QuarantinePolicy, now: float) -> list[Event]:
         """Запасной умер — следующий годный (выключатель выключен — никакой) или обычное
         отключение. Пока текущий работает, на другой пара не переходит, даже на лучший:
         переключение — это обрыв соединений. Пара без запасного переводится, когда
         условия перевода выполнились позже решения, по какой бы причине она ни была решена."""
-        if pair.exit is not None and _exit_failed(item.reading, pair.exit):
+        if pair.exit is not None and exit_failed(item.reading, pair.exit):
             pair.exit_dead[pair.exit] = None
             fit = fit_exits(item.reading, pair, item.mode, policy) if policy.reserve_exit else []
             pair.exit, pair.exit_active = (fit[0] if fit else None), False
