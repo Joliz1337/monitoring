@@ -46,10 +46,12 @@ from app.models.loss_probe import ProbeStats
 from app.services import client_probe
 from app.services.client_probe import ProxyHeader
 from app.services.haproxy_down_counter import RowKey, Target, get_down_counter
+from app.services.haproxy_reserve_rows import parse_reserve_row
 from app.services.haproxy_traffic_watch import (
     CONFIG_SECTIONS,
     Counters,
     counts_bytes_continuously,
+    get_reserve_traffic_watch,
     get_traffic_watch,
 )
 
@@ -140,6 +142,10 @@ def parse_addr(addr: str) -> Optional[Target]:
     if ip.is_unspecified:
         return None
     return str(ip), port
+
+
+def is_reserve_row(row: RowKey) -> bool:
+    return parse_reserve_row(row[1]) is not None
 
 
 def haproxy_rows(stats: HAProxyStatsResponse) -> list[tuple[RowKey, Target, Optional[int]]]:
@@ -818,12 +824,16 @@ def discover_targets() -> Discovery:
     haproxy = get_haproxy_manager()
     stats = HAProxyStatsResponse.model_validate(haproxy.get_stats())
     if stats.available:
-        rows = haproxy_rows(stats)
+        # Запасная строка в конфиге не значится: за выход правила её не считать, её
+        # падения — не падения сервера, а её ответы не отменяют молчание основного адреса
+        rows = [row for row in haproxy_rows(stats) if not is_reserve_row(row[0])]
         get_down_counter().observe(rows)
         # Без наблюдений вердикт слежения устаревает сам: признака нет, а не «не молчит»
         config = haproxy.get_config()
         if counts_bytes_continuously(config):
-            get_traffic_watch().observe(haproxy_traffic(stats))
+            traffic = haproxy_traffic(stats)
+            get_traffic_watch().observe([row for row in traffic if not is_reserve_row(row[0])])
+            get_reserve_traffic_watch().observe([row for row in traffic if is_reserve_row(row[0])])
         proxy_rules = haproxy_proxy_headers(config)
         proxy_headers, exits = target_proxy_headers(rows, proxy_rules), target_exits(rows, proxy_rules)
         for _, target, _ in rows:

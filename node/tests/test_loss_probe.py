@@ -462,6 +462,56 @@ class RealDataPathTests(unittest.TestCase):
         watch = self.silent_server_seen_with("defaults\n    mode tcp\n")
         self.assertIsNone(watch.stalled(("10.0.0.5", 443)))
 
+    RESERVE_CONFIG = (
+        "defaults\n    mode tcp\n    option contstats\n"
+        "backend backend_tcp_relay\n    server srv9 10.0.0.5:443 source 10.0.0.97\n"
+    )
+
+    @staticmethod
+    def reserve_stats(*rows: dict) -> dict:
+        base = STATS_DICT["proxies"][0]
+        return {"available": True, "proxies": [{**base, "servers": [
+            {"kind": "server", "status": "UP", "addr": "10.0.0.5:443", **row} for row in rows
+        ]}]}
+
+    def discover_with_reserve(self, rounds: list[tuple[dict, ...]]) -> tuple[Discovery, DownCounter, TrafficWatch, TrafficWatch]:
+        counter, watch, reserve_watch = DownCounter(), TrafficWatch(), TrafficWatch()
+        found = None
+        for rows in rounds:
+            with mock.patch("app.services.loss_probe.get_traffic_watch", return_value=watch), \
+                    mock.patch("app.services.loss_probe.get_reserve_traffic_watch", return_value=reserve_watch):
+                found = self.discover_with(counter, self.reserve_stats(*rows), self.RESERVE_CONFIG)
+        return found, counter, watch, reserve_watch
+
+    def test_reserve_row_is_not_an_exit_of_the_rule(self):
+        main = {"name": "srv9"}
+        reserve = {"name": "srv9_rsv_10.0.0.113"}
+        found, *_ = self.discover_with_reserve([(main, reserve)])
+        self.assertEqual(found.exits, {("10.0.0.5", 443): ("10.0.0.97",)})
+
+    def test_traffic_of_the_reserve_row_does_not_speak_for_the_main_one(self):
+        target = ("10.0.0.5", 443)
+        rounds = [
+            ({"name": "srv9", "stot": 0, "bin": 0, "bout": 0},
+             {"name": "srv9_rsv_10.0.0.113", "stot": stot, "bin": bytes_in, "bout": bytes_in})
+            for stot, bytes_in in ((100, 4_000_000), (160, 4_300_000))
+        ]
+        _, _, watch, reserve_watch = self.discover_with_reserve(rounds)
+        self.assertIsNone(watch.stalled(target))
+        self.assertIs(reserve_watch.stalled(target), False)
+
+    def test_downs_of_the_reserve_row_are_not_downs_of_the_server(self):
+        rounds = [
+            ({"name": "srv9", "chkdown": 1}, {"name": "srv9_rsv_10.0.0.113", "chkdown": chkdown})
+            for chkdown in (1, 6)
+        ]
+        _, counter, *_ = self.discover_with_reserve(rounds)
+        self.assertEqual(counter.downs(("10.0.0.5", 443)), 0)
+
+    def test_address_served_only_by_a_reserve_row_is_not_probed(self):
+        found, *_ = self.discover_with_reserve([({"name": "srv9_rsv_10.0.0.113"},)])
+        self.assertNotIn(("10.0.0.5", 443), found.targets)
+
     def test_probe_singleton_reports_the_traffic_watch_verdict(self):
         from app.services import loss_probe as loss_probe_module
 

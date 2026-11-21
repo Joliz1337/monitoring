@@ -131,3 +131,14 @@ def get_traffic_watch() -> TrafficWatch:
     if _watch is None:
         _watch = TrafficWatch()
     return _watch
+
+
+_reserve_watch: Optional[TrafficWatch] = None
+
+
+def get_reserve_traffic_watch() -> TrafficWatch:
+    """Отдельное слежение за строками запасного выхода: их ответы не говорят за основной адрес."""
+    global _reserve_watch
+    if _reserve_watch is None:
+        _reserve_watch = TrafficWatch()
+    return _reserve_watch
