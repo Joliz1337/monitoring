@@ -28,6 +28,7 @@ class ApplyConfigTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.config_path = Path(tmp.name) / "haproxy.cfg"
+        self.mark_path = Path(tmp.name) / "haproxy_loaded.json"
         self.running = True
         self.reloads = 0
         self.reload_result = RELOADED
@@ -37,6 +38,7 @@ class ApplyConfigTests(unittest.TestCase):
         manager = HAProxyManager.__new__(HAProxyManager)
         manager.config_path = self.config_path
         manager._loaded_config = None
+        manager._loaded_mark_path = self.mark_path
         manager._prepare_config = lambda content: content
         manager._sync_silent_drop_guard = lambda content: None
         manager.check_config = lambda: (True, "")
@@ -48,6 +50,10 @@ class ApplyConfigTests(unittest.TestCase):
 
         manager.reload = reload
         return manager
+
+    def restart_agent(self):
+        self.manager = self.make_manager()
+        self.manager._recall_loaded()
 
     def test_same_config_is_not_reloaded_twice(self):
         self.assertEqual(self.manager.apply_config(CONFIG_A), (True, "Config applied and reloaded", True))
@@ -104,6 +110,38 @@ class ApplyConfigTests(unittest.TestCase):
         self.manager._write_config(CONFIG_A)
         self.manager.apply_config(CONFIG_A)
         self.assertEqual(self.reloads, 2)
+
+    def test_agent_restart_does_not_reload_the_loaded_config(self):
+        self.manager.apply_config(CONFIG_A)
+        self.restart_agent()
+        success, message, reloaded = self.manager.apply_config(CONFIG_A)
+        self.assertEqual((success, reloaded, self.reloads), (True, False, 1))
+
+    def test_config_changed_while_the_agent_was_down_reloads(self):
+        self.manager.apply_config(CONFIG_A)
+        self.config_path.write_text(CONFIG_B)
+        self.restart_agent()
+        self.manager.apply_config(CONFIG_B)
+        self.assertEqual(self.reloads, 2)
+
+    def test_config_written_by_another_operation_drops_the_mark(self):
+        self.manager.apply_config(CONFIG_A)
+        self.manager._write_config(CONFIG_B)
+        self.restart_agent()
+        self.manager.apply_config(CONFIG_B)
+        self.assertEqual(self.reloads, 2)
+
+    def test_failed_reload_leaves_no_mark(self):
+        self.reload_result = (False, "boom")
+        self.manager.apply_config(CONFIG_A)
+        self.assertFalse(self.mark_path.exists())
+
+    def test_unreadable_mark_means_unknown(self):
+        self.config_path.write_text(CONFIG_A)
+        self.mark_path.write_text("{не json")
+        self.restart_agent()
+        self.manager.apply_config(CONFIG_A)
+        self.assertEqual(self.reloads, 1)
 
 
 if __name__ == "__main__":

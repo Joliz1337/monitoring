@@ -2,7 +2,9 @@
 
 import asyncio
 import csv
+import hashlib
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -62,7 +64,8 @@ CERTBOT_ISSUE_TIMEOUT_SEC = 120
 CERTBOT_RENEW_TIMEOUT_SEC = 300
 
 STATS_SOCKET_TIMEOUT_SEC = 3.0
-CONFIG_UNCHANGED_MESSAGE = "Config unchanged, reload skipped"
+LOADED_MARK_NAME = "haproxy_loaded.json"
+CONFIG_UNCHANGED_MESSAGE ="Config unchanged, reload skipped"
 STATS_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
@@ -168,6 +171,49 @@ class HAProxyManager:
         self._cert_info_cache: dict[str, tuple[float, dict]] = {}
         # Конфиг, который агент сам загрузил в HAProxy последним reload
         self._loaded_config: Optional[str] = None
+        self._loaded_mark_path = Path(self.settings.traffic_db_path).parent / LOADED_MARK_NAME
+        self._recall_loaded()
+
+    def _remember_loaded(self, content: str) -> None:
+        self._loaded_config = content
+        try:
+            self._replace_mark(json.dumps({"sha256": self._sha256(content)}).encode('utf-8'))
+        except OSError as e:
+            logger.warning("Не удалось записать отметку загруженного конфига: %s", e)
+
+    def _forget_loaded(self) -> None:
+        self._loaded_config = None
+        try:
+            self._loaded_mark_path.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning("Не удалось удалить отметку загруженного конфига: %s", e)
+
+    def _recall_loaded(self) -> None:
+        """После рестарта агента HAProxy продолжает работать с конфигом, который
+        агент загрузил раньше: отметка с хешем это подтверждает, пока файл не менялся."""
+        try:
+            mark = json.loads(self._loaded_mark_path.read_text(encoding='utf-8'))
+            content = self._read_config()
+            if mark["sha256"] == self._sha256(content):
+                self._loaded_config = content
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+
+    @staticmethod
+    def _sha256(content: str) -> str:
+        return hashlib.sha256(content.encode('utf-8')).hexdigest()
+
+    def _replace_mark(self, data: bytes) -> None:
+        self._loaded_mark_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._loaded_mark_path.with_name(f"{self._loaded_mark_path.name}.{uuid4().hex}.tmp")
+        try:
+            with open(tmp_path, 'wb') as tmp:
+                tmp.write(data)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, self._loaded_mark_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     @staticmethod
     def _is_domain(target: str) -> bool:
@@ -212,7 +258,7 @@ class HAProxyManager:
     def _write_config(self, content: str):
         """Write HAProxy config file"""
         # Кто бы ни переписал файл, загружен ли он в HAProxy — агенту уже неизвестно
-        self._loaded_config = None
+        self._forget_loaded()
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         self._replace_config(self._normalize_config(content).encode('utf-8'))
 
@@ -1483,7 +1529,7 @@ backend {backend_name}
         # Check if HAProxy was actually reloaded or just config saved
         if "not running" in reload_msg or "stopped" in reload_msg:
             return True, f"Config applied ({reload_msg})", False
-        self._loaded_config = config_content
+        self._remember_loaded(config_content)
         return True, "Config applied and reloaded", True
 
     def _prepare_config(self, content: str) -> str:

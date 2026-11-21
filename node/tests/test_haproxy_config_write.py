@@ -34,6 +34,7 @@ class ConfigWriteTests(unittest.TestCase):
         self.manager = HAProxyManager.__new__(HAProxyManager)
         self.manager.config_path = self.config_path
         self.manager._loaded_config = None
+        self.manager._loaded_mark_path = self.directory / "haproxy_loaded.json"
 
     def files(self) -> list[str]:
         return sorted(path.name for path in self.directory.iterdir())
@@ -108,6 +109,7 @@ class ConfigRollbackTests(unittest.TestCase):
         self.manager = HAProxyManager.__new__(HAProxyManager)
         self.manager.config_path = self.config_path
         self.manager._loaded_config = None
+        self.manager._loaded_mark_path = self.directory / "haproxy_loaded.json"
 
     def test_rollback_restores_the_snapshot_byte_for_byte(self):
         # Конфиг, написанный руками, бывает без завершающего перевода строки
