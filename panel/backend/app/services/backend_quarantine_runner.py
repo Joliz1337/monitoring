@@ -139,14 +139,18 @@ class DbStorage:
             await set_setting(DEAD_STATE_KEY, json.dumps(rows), db)
 
 
-# Адрес и пометка «мёртв наверняка» — в таком виде он уходит релею
-Marked = tuple[str, bool]
+# Адрес, пометка «мёртв наверняка» и запасной адрес — в таком виде он уходит релею
+Marked = tuple[str, bool, Optional[str]]
 
 
-def _wire_target(target: str, dead: bool) -> dict:
+def _wire_target(target: str, dead: bool, exit_ip: Optional[str] = None) -> dict:
     ip, _, port = target.rpartition(":")
-    # Пометка уходит только у мёртвых: без неё нода держит адрес в пределах доли
-    return {"ip": ip, "port": int(port), **({"dead": True} if dead else {})}
+    # Пометка уходит только у мёртвых: без неё нода держит адрес в пределах доли.
+    # Запасной адрес — тоже только у них: живой сервер на запасной не переводят
+    wire = {"ip": ip, "port": int(port), **({"dead": True} if dead else {})}
+    if dead and exit_ip is not None:
+        wire["exit"] = exit_ip
+    return wire
 
 
 @dataclass(frozen=True)
@@ -189,6 +193,8 @@ class QuarantineRunner:
         self._failing: set[int] = set()
         # Релей, до которого не дошёл запрос, спрашивается заново не раньше этого момента
         self._retry_at: dict[int, float] = {}
+        # Хоть одна пара ещё несёт запасной адрес; обновляется циклом, а не при каждом опросе ноды
+        self._carries_exit = False
         self._restored = False
         self._restore_failing = False
         self._startup_events: list[Event] = []
@@ -217,9 +223,16 @@ class QuarantineRunner:
 
     def reserve_wanted(self) -> bool:
         """Запасные адреса релея нода присылает только тем, кто их использует: выключатель
-        включён, режим не OFF и идёт проверка «как клиент»."""
+        включён, режим не OFF и идёт проверка «как клиент». Выключатель, снятый при уже
+        переведённых серверах, данные не отнимает: они остаются на запасном, пока не вернутся
+        или запасной не умрёт, а умереть он может только на глазах у панели."""
         settings = self._settings
-        return settings.mode is not Mode.OFF and settings.client_probe and settings.policy.reserve_exit
+        if settings.mode is Mode.OFF or not settings.client_probe:
+            return False
+        return settings.policy.reserve_exit or self._carries_exit
+
+    def _refresh_carries_exit(self) -> None:
+        self._carries_exit = any(pair.exit is not None for pair in list(self.tracker.pairs.values()))
 
     async def restore(self) -> None:
         self._settings = await self._storage.load_settings()
@@ -228,10 +241,15 @@ class QuarantineRunner:
         pairs: dict[PairKey, Pair] = {}
         for key, row in (await self._storage.load_pairs()).items():
             try:
-                pairs[key] = Pair.from_dict({**row, "last_data_at": now, "calm_since": None})
+                # Моменты «запасной снова отвечает» после простоя панели ничего не значат
+                pairs[key] = Pair.from_dict({
+                    **row, "last_data_at": now, "calm_since": None,
+                    "exit_dead": dict.fromkeys(row.get("exit_dead") or {}),
+                })
             except (KeyError, TypeError, ValueError):
                 logger.warning("quarantine: stored pair %s is unreadable, skipped", key)
         self.tracker.pairs = pairs
+        self._refresh_carries_exit()
         self._saved = self._storable()
         self.dead.restore(await self._storage.load_dead(), now)
         self._dead_saved = self.dead.stored()
@@ -253,7 +271,10 @@ class QuarantineRunner:
         return self.tracker.clear(now, RestoreCause.MODE)
 
     def _marked(self, relay_id: int, targets: list[str]) -> tuple[Marked, ...]:
-        return tuple((target, self.tracker.is_dead(relay_id, target)) for target in targets)
+        return tuple(
+            (target, self.tracker.is_dead(relay_id, target), self.tracker.exit_for(relay_id, target))
+            for target in targets
+        )
 
     async def ensure_restored(self) -> bool:
         """Настройки и пары из базы; пока не поднялись, цикл ничего не решает —
@@ -308,6 +329,7 @@ class QuarantineRunner:
             except Exception:
                 # Решённое уже случилось: сбой базы или рассылки не оставляет его без сообщения
                 logger.exception("quarantine cycle failed")
+            self._refresh_carries_exit()
             self._queue(events, now)
         await self._flush(settings)
 
@@ -319,6 +341,7 @@ class QuarantineRunner:
                 return False
             now = self._clock()
             self._queue(self.tracker.release(server_id, target, now), now)
+            self._refresh_carries_exit()
             await self._save()
         self._wake.set()
         return True
@@ -366,6 +389,8 @@ class QuarantineRunner:
                 "sessions": pair.sessions,
                 "blocked_reason": pair.node.get("error") if pair.state is PairState.BLOCKED else None,
                 "partial_reason": pair.node.get("partial") if pair.state is PairState.DISABLED else None,
+                "exit": pair.exit if pair.on_reserve else None,
+                "exit_refused": pair.exit_refused,
             })
         chronic = self.tracker.chronic_targets(self._clock(), settings.policy)
         return {
@@ -392,6 +417,14 @@ class QuarantineRunner:
             if pair.state is PairState.DISABLED:
                 relays.setdefault(pair.target, []).append(pair.relay_id)
         return {target: sorted(relay_ids) for target, relay_ids in relays.items()}
+
+    def reserve_relays(self) -> dict[str, dict[int, str]]:
+        """Адрес → релей → запасной адрес, через который релей сейчас ведёт этот сервер."""
+        relays: dict[str, dict[int, str]] = {}
+        for pair in list(self.tracker.pairs.values()):
+            if pair.on_reserve:
+                relays.setdefault(pair.target, {})[pair.relay_id] = pair.exit
+        return relays
 
     async def _decide(self, settings: QuarantineSettings, now: float) -> list[Event]:
         events: list[Event] = []
@@ -455,7 +488,7 @@ class QuarantineRunner:
         sent = self._sent.get(relay_id)
         if sent is None:
             return bool(targets)
-        # Пометка «мёртв» — часть набора: её появление уходит релею сразу, как и новый адрес
+        # Пометка «мёртв» и запасной адрес — часть набора: их смена уходит релею сразу, как и новый адрес
         current = (targets, settings.policy.max_share_pct, settings.policy.drop_sessions)
         if current != (sent.targets, sent.max_share_pct, sent.drop_sessions):
             return True
@@ -499,8 +532,12 @@ class QuarantineRunner:
         failure = self._ineligible(server, now)
         if failure is not None:
             return failure
+        # Нода старше порога запасных адресов не знает поля `exit`
+        knows_exit = _version_tuple(server.node_version) >= _version_tuple(MIN_NODE_VERSION_RESERVE_EXIT)
         body = {
-            "targets": [_wire_target(target, dead) for target, dead in targets],
+            "targets": [
+                _wire_target(target, dead, exit_ip if knows_exit else None) for target, dead, exit_ip in targets
+            ],
             "ttl_seconds": TTL_SECONDS,
             "max_share_pct": settings.policy.max_share_pct,
             "drop_sessions": settings.policy.drop_sessions,

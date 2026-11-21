@@ -34,6 +34,7 @@ from app.services.backend_quarantine import (  # noqa: E402
     RestoreCause,
 )
 from app.services.backend_quarantine_runner import (  # noqa: E402
+    MIN_NODE_VERSION_RESERVE_EXIT,
     NOTIFY_DELAY_SEC,
     WARMUP_SEC,
     QuarantineRunner,
@@ -112,6 +113,7 @@ class RunnerTestCase(unittest.IsolatedAsyncioTestCase):
         self.address_events: list[Event] = []
         self.status = 200
         self.skip_reason: str | None = None
+        self.reserve_skip: str | None = None
         self.network_down: set[str] = set()
         self.client = httpx.AsyncClient(transport=httpx.MockTransport(self.node))
         self.runner = self.make_runner()
@@ -130,7 +132,13 @@ class RunnerTestCase(unittest.IsolatedAsyncioTestCase):
         for target in json.loads(request.content)["targets"]:
             applied = [] if self.skip_reason else [{"backend": "backend_tcp_lb", "server": "srv1", "sessions": 7}]
             skipped = [{"backend": "backend_tcp_lb", "reason": self.skip_reason}] if self.skip_reason else []
-            results.append({**target, "found": True, "applied": applied, "skipped": skipped})
+            answer = {**target, "found": True, "applied": applied, "skipped": skipped}
+            if "exit" in target and self.reserve_skip:
+                answer.update(reserve=[], reserve_skipped=[{"backend": "backend_tcp_lb", "reason": self.reserve_skip}])
+            elif "exit" in target:
+                answer["reserve"] = [{"backend": "backend_tcp_lb", "server": f"srv1_rsv_{target['exit']}",
+                                      "exit": target["exit"]}]
+            results.append(answer)
         return httpx.Response(200, json={"results": results})
 
     def make_runner(self) -> QuarantineRunner:
@@ -699,6 +707,7 @@ class ViewTests(RunnerTestCase):
             "reason": {"kind": "downs", "loss_pct": 0.0, "downs": 3},
             "disabled_at": self.clock.now, "until": self.clock.now + 600,
             "strikes": 1, "sessions": 7, "blocked_reason": None, "partial_reason": None,
+            "exit": None, "exit_refused": None,
         }])
         self.assertEqual((view["chronic"], view["paused_relays"]), ([], []))
 
@@ -946,6 +955,92 @@ class DigestClockTests(RunnerTestCase):
         self.assertEqual(len(self.batches), 1)
         await self.push(advance=NOTIFY_DELAY_SEC)
         self.assertEqual(self.batches[1], [EventKind.DEAD])
+
+
+class ReserveExitTests(RunnerTestCase):
+    """Запасной адрес: уходит ноде с мёртвым адресом, ответ ноды возвращается трекеру."""
+
+    EXIT = "10.0.0.113"
+    OTHER_EXIT = "10.0.0.114"
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.storage.servers[RELAY_ID] = relay(node_version=MIN_NODE_VERSION_RESERVE_EXIT)
+        self.storage.stored_settings = settings(client_probe=True, reserve_exit=True)
+        self.runner.set_settings(self.storage.stored_settings)
+
+    def silent(self, *ways: tuple[str, bool]) -> None:
+        """Сервер молчит релею; запасные пути — (адрес, отвечает ли)."""
+        ways = ways or ((self.EXIT, True),)
+        self.registry.update(RELAY_ID, f"relay{RELAY_ID}", {"loss_probe": [{
+            "ip": "10.0.0.5", "port": 443, "loss_pct": 0.0, "rtt_ms": 40.0, "samples": 60, "downs": 0,
+            "answers": False, "silent_checks": 3,
+            "reserve": [
+                {"ip": ip, "answers": answers, "checks": 3, "loss_pct": 0.0, "rtt_ms": 40.0,
+                 "samples": 10, "active": False, "stalled": None}
+                for ip, answers in ways
+            ],
+        }]})
+
+    async def switched(self) -> None:
+        self.silent()
+        await self.cycle()
+        await self.cycle(advance=180)
+
+    async def test_exit_travels_with_the_dead_address(self):
+        await self.switched()
+        self.assertEqual(self.bodies()[-1]["targets"],
+                         [{"ip": "10.0.0.5", "port": 443, "dead": True, "exit": self.EXIT}])
+        item = self.runner.view({})["items"][0]
+        self.assertEqual((item["state"], item["exit"]), ("disabled", self.EXIT))
+        self.assertEqual(self.runner.reserve_relays(), {TARGET: {RELAY_ID: self.EXIT}})
+
+    async def test_older_node_gets_no_exit(self):
+        self.storage.servers[RELAY_ID] = relay(node_version="10.36.1")
+        await self.switched()
+        self.assertNotIn("exit", self.bodies()[-1]["targets"][0])
+
+    async def test_new_exit_is_sent_without_waiting_for_the_resend(self):
+        await self.switched()
+        sent = len(self.requests)
+        self.silent((self.EXIT, False), (self.OTHER_EXIT, True))
+        await self.cycle(advance=10)
+        self.assertEqual(len(self.requests), sent + 1)
+        self.assertEqual(self.bodies()[-1]["targets"][0]["exit"], self.OTHER_EXIT)
+
+    async def test_restart_keeps_servers_on_the_reserve(self):
+        await self.switched()
+        self.notified.clear()
+        self.runner = self.make_runner()
+        await self.runner.restore()
+        await self.cycle(advance=10)
+        self.assertEqual(self.bodies()[-1]["targets"][0]["exit"], self.EXIT)
+        self.assertEqual(self.notified, [])
+
+    async def test_restart_forgets_the_moments_reserves_answered_again(self):
+        await self.switched()
+        self.runner.tracker.pairs[(RELAY_ID, TARGET)].exit_dead = {self.OTHER_EXIT: self.clock.now}
+        await self.runner._save()
+        self.runner = self.make_runner()
+        await self.runner.restore()
+        self.assertEqual(self.runner.tracker.pairs[(RELAY_ID, TARGET)].exit_dead, {self.OTHER_EXIT: None})
+
+    async def test_refusal_reason_is_shown(self):
+        self.reserve_skip = "static_balance"
+        await self.switched()
+        item = self.runner.view({})["items"][0]
+        self.assertEqual((item["state"], item["exit"], item["exit_refused"]), ("disabled", None, "static_balance"))
+
+    async def test_reserve_data_is_wanted_while_a_server_is_still_on_the_reserve(self):
+        self.assertTrue(self.runner.reserve_wanted())
+        self.runner.set_settings(settings(client_probe=True, reserve_exit=False))
+        self.assertFalse(self.runner.reserve_wanted())
+        self.runner.set_settings(self.storage.stored_settings)
+        await self.switched()
+        self.runner.set_settings(settings(client_probe=True, reserve_exit=False))
+        self.assertTrue(self.runner.reserve_wanted())
+        await self.runner.release(RELAY_ID, TARGET)
+        self.assertFalse(self.runner.reserve_wanted())
 
 
 class StatementTests(unittest.TestCase):
