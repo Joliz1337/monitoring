@@ -1371,7 +1371,7 @@ class FrequentProbeTests(unittest.IsolatedAsyncioTestCase):
     сервер проверяется сразу со всех адресов релея, чтобы подтверждения набирались за минуты."""
 
     def make(self, verdicts: dict, reserve: bool, unreachable=(), active_exit=None, reserve_stalled=None,
-             sources: frozenset = frozenset({Source.HAPROXY})) -> LossProbe:
+             sources: frozenset = frozenset({Source.HAPROXY}), stalled=None) -> LossProbe:
         self.clock = FakeClock()
         self.client = OwnAddressClientProbe(verdicts)
         self.reserve = reserve
@@ -1380,7 +1380,7 @@ class FrequentProbeTests(unittest.IsolatedAsyncioTestCase):
             discover=lambda: Discovery(targets, exits=exits, local_ips=local_ips),
             attempt_fn=RoutedAttempts({ip: None for ip in unreachable}), client_probe_fn=self.client,
             clock=self.clock, active_exit_fn={BACKEND: active_exit}.get,
-            reserve_stalled_fn=lambda _target: reserve_stalled,
+            stalled_fn=lambda _target: stalled, reserve_stalled_fn=lambda _target: reserve_stalled,
         )
         probe.refresh_targets(targets, exits=exits, local_ips=local_ips)
         for local_ip in SPARE_IPS:
@@ -1481,6 +1481,24 @@ class FrequentProbeTests(unittest.IsolatedAsyncioTestCase):
         await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
         self.assertEqual(len(self.client.routes), 2)
         self.assertNotIn("reserve", self.entry(probe))
+
+    async def test_silence_of_a_server_that_answers_its_clients_does_not_speed_up_the_probe(self):
+        # Счётчики HAProxy видят ответы клиентам: молчание незнакомцу ничего не значит, перевода не будет,
+        # а рукопожатия со всех адресов каждые полминуты легли бы на сервер лишней нагрузкой
+        probe = self.make({BACKEND: False}, reserve=True, stalled=False)
+        await self.round(probe)
+        self.client.routes.clear()
+        await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
+        self.assertEqual(len(self.client.routes), 2)
+        self.assertNotIn("reserve", self.entry(probe))
+
+    async def test_server_on_the_reserve_is_probed_from_every_address_despite_answered_clients(self):
+        probe = self.make({BACKEND: False}, reserve=True, active_exit="10.0.0.113", stalled=False)
+        await self.round(probe)
+        self.client.routes.clear()
+        await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
+        self.assertEqual(sorted(self.client.routes), ["10.0.0.113", "10.0.0.114", "10.0.0.97", "10.0.0.98"])
+        self.assertIn("reserve", self.entry(probe))
 
     async def test_healthy_server_has_no_reserve_block(self):
         probe = self.make({BACKEND: True}, reserve=True)

@@ -664,6 +664,10 @@ class LossProbe:
             return False
         if self._active_exit(target) is not None:
             return True
+        if self._stalled(target) is False:
+            # Счётчики HAProxy видят ответы клиентам: молчание на проверку ничего не значит, перевода
+            # не будет, а рукопожатия со всех адресов каждые полминуты — лишняя нагрузка на сервер
+            return False
         return {seen.answered for seen in self._exit_verdicts(target) if seen is not None} == {False}
 
     def _exit_verdicts(self, target: Target) -> list[Optional[Seen]]:
