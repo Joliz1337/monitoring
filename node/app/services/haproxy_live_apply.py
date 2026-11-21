@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from typing import Callable, Mapping, Optional
 
 from .haproxy_config_lines import DEFAULTS_SECTION, TEMPLATE_KEYWORD, RowKey, Section, ServerLine, parse_sections
-from .haproxy_quarantine_reserve import in_maintenance
 from .haproxy_reserve_rows import REGISTERED_REPLY, has_check
+from .haproxy_server_rows import in_maintenance
 from .loss_probe import parse_addr
 
 # Команды сокета проверены на стенде с HAProxy 2.8 и 3.0; более старые идут через reload

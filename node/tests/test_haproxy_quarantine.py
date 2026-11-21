@@ -134,6 +134,8 @@ class QuarantineTestCase(unittest.TestCase):
     # Сбой чтения адресов ноды — то, что бросает настоящий сборщик
     addresses_error: Optional[OSError] = None
     config_error: Optional[OSError] = None
+    # Агент знает, что HAProxy работает с файлом на диске; False — идёт применение или файл правили
+    loaded_known = True
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -143,6 +145,7 @@ class QuarantineTestCase(unittest.TestCase):
         self.maint_rows: list[tuple[str, str]] = []
         self.released: list[tuple[str, int]] = []
         self.config_reads = 0
+        self.loaded_reads = 0
         self.haproxy = self.make_haproxy()
         self.quarantine = self.make_quarantine()
 
@@ -155,7 +158,7 @@ class QuarantineTestCase(unittest.TestCase):
         return Quarantine(
             self.haproxy.run, self.haproxy.read, self.state_path, clock=self.clock,
             on_maint=self.maint_rows.append, on_release=self.released.append,
-            read_config=self.read_config, local_ips=self.node_addresses,
+            read_config=self.read_config, loaded_config=self.loaded_config, local_ips=self.node_addresses,
         )
 
     def read_config(self) -> str:
@@ -163,6 +166,10 @@ class QuarantineTestCase(unittest.TestCase):
         if self.config_error is not None:
             raise self.config_error
         return self.config
+
+    def loaded_config(self) -> Optional[str]:
+        self.loaded_reads += 1
+        return self.config if self.loaded_known else None
 
     def node_addresses(self) -> tuple[str, ...]:
         if self.addresses_error is not None:
@@ -509,36 +516,66 @@ class LeaseTests(QuarantineTestCase):
 
 
 class RemovedFromConfigTests(QuarantineTestCase):
-    """Сервер, которого автоотключение держит в обслуживании, убрали из конфига правкой через сокет:
-    строка доживает соединения в обслуживании и в работу не возвращается — в файле её больше нет."""
+    """Сервера, которого автоотключение держит в обслуживании, нет в конфиге на диске: правка через
+    сокет его убрала или идёт применение, которое ещё может откатиться. В работу строка не
+    возвращается, но остаётся за автоотключением: из HAProxy её уберёт круг удалённых строк или
+    reload, а если сервер вернётся в файл, его вернёт следующий круг."""
     config = f"backend {LB}\n    server srv1 10.0.0.1:443\n    server srv2 10.0.0.2:443\n    server srv3 10.0.0.3:443\n"
 
     def remove_from_the_config(self, name: str):
         self.config = "".join(line for line in self.config.splitlines(keepends=True) if f" {name} " not in line)
 
-    def stored_owned(self) -> list[dict]:
-        return json.loads(self.state_path.read_text(encoding="utf-8"))["owned"]
+    def stored_owned(self) -> list[tuple[str, str]]:
+        return [(item["backend"], item["server"])
+                for item in json.loads(self.state_path.read_text(encoding="utf-8"))["owned"]]
 
-    def assert_forgotten_in_maintenance(self):
+    def assert_held_in_maintenance(self):
         self.assertEqual(self.haproxy.commands, [])
         self.assertEqual(self.status("srv1"), "MAINT")
-        self.assertEqual(self.quarantine.quarantined_rows(), frozenset())
-        self.assertEqual(self.stored_owned(), [])
+        self.assertEqual(self.quarantine.quarantined_rows(), frozenset({(LB, "srv1")}))
+        self.assertEqual(self.stored_owned(), [(LB, "srv1")])
 
-    def test_row_dropped_from_the_list_is_forgotten_not_returned(self):
+    def test_row_dropped_from_the_list_is_held_not_returned(self):
         self.apply(A)
         self.remove_from_the_config("srv1")
         self.haproxy.commands.clear()
         self.apply()
-        self.assert_forgotten_in_maintenance()
+        self.assert_held_in_maintenance()
 
-    def test_row_whose_lease_ran_out_is_forgotten_not_returned(self):
+    def test_row_whose_lease_ran_out_is_held_not_returned(self):
         self.apply(A)
         self.remove_from_the_config("srv1")
         self.haproxy.commands.clear()
         self.clock.now += TTL
         self.quarantine.reconcile()
-        self.assert_forgotten_in_maintenance()
+        self.assert_held_in_maintenance()
+
+    def test_held_row_is_dropped_once_haproxy_deletes_it(self):
+        self.apply(A)
+        self.remove_from_the_config("srv1")
+        self.apply()
+        self.haproxy.run(f"del server {LB}/srv1")
+        self.quarantine.reconcile()
+        self.assertEqual((self.quarantine.quarantined_rows(), self.stored_owned()), (frozenset(), []))
+
+    def test_held_row_returns_once_it_is_back_in_the_config(self):
+        # Применение откатилось: сервер снова в файле
+        self.apply(A)
+        written = self.config
+        self.remove_from_the_config("srv1")
+        self.apply()
+        self.config = written
+        self.quarantine.reconcile()
+        self.assertEqual(self.haproxy.commands[-1], f"set server {LB}/srv1 state ready")
+        self.assertEqual((self.status("srv1"), self.quarantine.quarantined_rows()), ("UP", frozenset()))
+
+    def test_held_row_is_not_returned_whatever_the_loaded_config(self):
+        self.apply(A)
+        self.remove_from_the_config("srv1")
+        self.loaded_known = False
+        self.haproxy.commands.clear()
+        self.apply()
+        self.assert_held_in_maintenance()
 
     def test_row_still_in_the_config_returns(self):
         self.apply(A)
@@ -546,14 +583,6 @@ class RemovedFromConfigTests(QuarantineTestCase):
         self.apply()
         self.assertEqual(self.haproxy.commands, [f"set server {LB}/srv1 state ready"])
         self.assertEqual(self.status("srv1"), "UP")
-
-    def test_forgotten_row_is_not_taken_again(self):
-        self.apply(A)
-        self.remove_from_the_config("srv1")
-        self.apply()
-        self.haproxy.commands.clear()
-        self.apply(A)
-        self.assertEqual((self.haproxy.commands, self.quarantine.quarantined_rows()), ([], frozenset()))
 
     def test_unreadable_config_returns_nothing_this_round(self):
         self.apply(A)
@@ -579,7 +608,7 @@ class RemovedFromConfigTests(QuarantineTestCase):
         self.apply(A)
         self.quarantine.reconcile()
         self.apply(A)
-        self.assertEqual(self.config_reads, 0)
+        self.assertEqual((self.config_reads, self.loaded_reads), (0, 0))
 
 
 class ReloadTests(QuarantineTestCase):
@@ -954,19 +983,41 @@ class ReserveExitTests(QuarantineTestCase):
         self.assertEqual((result.reserve, result.reserve_skipped), ([], []))
         self.assertEqual(self.status("srv1"), "MAINT")
 
+    def test_reserve_row_stays_while_the_loaded_config_is_unknown(self):
+        # Файл без сервера может быть ещё не проверенным применением: снятая строка — это оборванные сессии
+        self.switch()
+        self.config = f"backend {LB}\n    server srv2 10.0.0.2:443 check\n"
+        self.loaded_known = False
+        self.haproxy.commands.clear()
+        self.quarantine.reconcile()
+        self.assertEqual((self.status(RSV), self.haproxy.commands), ("UP", []))
+        self.assertEqual(self.quarantine.reserve_exits(), {A: EXIT})
+        self.loaded_known = True
+        self.quarantine.reconcile()
+        self.assertIsNone(self.haproxy.row(LB, RSV))
+
+    def test_unreadable_config_withdraws_nothing(self):
+        self.switch()
+        self.haproxy.commands.clear()
+        self.config_error = OSError("haproxy.cfg is unreadable")
+        with self.assertRaises(OSError):
+            self.quarantine.reconcile()
+        self.assertEqual((self.status(RSV), self.status("srv1"), self.haproxy.commands), ("UP", "MAINT", []))
+        self.assertEqual(self.quarantine.reserve_exits(), {A: EXIT})
+
     def test_round_with_a_refused_reserve_row_does_not_read_the_config(self):
         self.haproxy.add_reply = STATIC_REFUSAL
         with self.assertLogs(reserve_module.logger, level="WARNING"):
             self.switch()
         self.config_reads = 0
         self.quarantine.reconcile()
-        self.assertEqual(self.config_reads, 0)
+        self.assertEqual((self.config_reads, self.loaded_reads), (0, 0))
 
     def test_round_with_a_working_reserve_row_reads_the_config_once(self):
         self.switch()
         self.config_reads = 0
         self.quarantine.reconcile()
-        self.assertEqual(self.config_reads, 1)
+        self.assertEqual((self.config_reads, self.loaded_reads), (1, 0))
 
     def test_reserve_row_goes_when_the_main_row_moved_to_another_address(self):
         self.switch()

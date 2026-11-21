@@ -52,6 +52,7 @@ from app.services import client_probe
 from app.services.client_probe import ProxyHeader
 from app.services.haproxy_down_counter import RowKey, Target, get_down_counter
 from app.services.haproxy_reserve_rows import reserve_rows
+from app.services.haproxy_server_rows import draining_rows
 from app.services.haproxy_traffic_watch import (
     CONFIG_SECTIONS,
     Counters,
@@ -966,8 +967,6 @@ class LossProbe:
 def discover_targets() -> Discovery:
     from app.services.dnat_manager import get_dnat_manager
     from app.services.haproxy_manager import get_haproxy_manager
-    # Модуль круга удаления через запасные строки сам импортирует этот — сверху импорт был бы круговым
-    from app.services.haproxy_removed_rows import draining_rows
 
     found: dict[Target, set[Source]] = {}
     unknown: set[Source] = set()

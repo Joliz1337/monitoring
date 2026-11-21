@@ -19,12 +19,10 @@ from app.services.haproxy_reserve_rows import (
     reserve_row_name,
     reserve_rows,
 )
+from app.services.haproxy_server_rows import DELETED_REPLY, in_maintenance
 from app.services.loss_probe import parse_addr
 
 logger = logging.getLogger(__name__)
-
-MAINT_STATUS = "MAINT"
-DELETED_REPLY = "Server deleted."
 
 # Правило, адрес назначения и выходной адрес релея
 RefusalKey = tuple[str, Target, str]
@@ -66,8 +64,8 @@ class WantedRows:
     reserve: frozenset[RowKey]
     # Конфиг с диска на этот проход: читается не больше раза и только когда нужен
     config: Callable[[], str]
-    # Строки, убранные из этого конфига и доживающие соединения в обслуживании (draining_rows)
-    draining: Callable[[], frozenset[RowKey]]
+    # Строки, убранные из конфига наверняка: их нет в этом файле, и HAProxy работает ровно с ним
+    removed: Callable[[], frozenset[RowKey]]
 
 
 @dataclass(frozen=True)
@@ -102,10 +100,6 @@ class Placement:
         self.refused[wish.refusal_key(key[0])] = reason
 
 
-def in_maintenance(row: dict) -> bool:
-    return (row.get("status") or "").startswith(MAINT_STATUS)
-
-
 def _in_work(row: Optional[dict]) -> bool:
     return row is not None and not in_maintenance(row)
 
@@ -128,10 +122,12 @@ class ReserveRows:
         self._local_ips_failing = False
 
     def wanted(self, live: Mapping[RowKey, dict], exits: Mapping[Target, str], owned: Collection[RowKey],
-               config: Callable[[], str], draining: Callable[[], frozenset[RowKey]]) -> WantedRows:
+               config: Callable[[], str], removed: Callable[[], frozenset[RowKey]]) -> WantedRows:
         """По запасной строке на правило каждого адреса из `exits`. Основная — первая
         строка адреса, которую не выключил человек (обслуживание из `owned` наше) и которая
-        не убрана из конфига: такой сервер доживает соединения, и его запасная строка снимается."""
+        наверняка не убрана из конфига (`removed`): такой сервер доживает соединения, и его
+        запасная строка снимается. Файл без сервера, пока загруженный конфиг неизвестен, может
+        оказаться откатываемым применением — снятая строка оборвала бы сессии зря."""
         reserve = reserve_rows(live, config)
         rows: dict[RowKey, Wish] = {}
         covered: set[tuple[str, Target]] = set()
@@ -144,7 +140,7 @@ class ReserveRows:
             key = (backend, reserve_row_name(name, exits[target]))
             # Есть запасная строка — конфиг уже прочитан (reserve_rows). Нет — новую не поставит _attempt:
             # так круг без запасных строк конфиг по-прежнему не читает
-            if key in reserve and in_maintenance(row) and (backend, name) in draining():
+            if key in reserve and in_maintenance(row) and (backend, name) in removed():
                 continue
             covered.add((backend, target))
             rows[key] = Wish(target, exits[target], row)
@@ -153,7 +149,7 @@ class ReserveRows:
         staying = {key for key, wish in rows.items()
                    if local_ips is None or (wish.exit_ip in local_ips and not _stale(live.get(key), wish))}
         withdrawn = frozenset(key for key in reserve if key not in staying)
-        return WantedRows(rows, local_ips, withdrawn, reserve, config, draining)
+        return WantedRows(rows, local_ips, withdrawn, reserve, config, removed)
 
     def _read_local_ips(self) -> Optional[frozenset[str]]:
         """Пустой список — тоже сбой чтения: сборщик глотает ошибку /proc/net/dev и отдаёт [],
@@ -216,7 +212,7 @@ class ReserveRows:
                  placement: Placement, known: Optional[AddFailure]) -> None:
         # Сервер убран из конфига и доживает в обслуживании: запасная строка ему не ставится. Конфиг
         # здесь читается и так: строка есть — его прочитал reserve_rows, нет — add server берёт из него опции
-        if (key[0], wish.main["name"]) in wanted.draining():
+        if (key[0], wish.main["name"]) in wanted.removed():
             return
         refusal = self._set_up(key, wish, row, wanted.config, placement.added)
         if refusal is None:

@@ -15,35 +15,16 @@ import asyncio
 import logging
 import time
 from contextlib import suppress
-from typing import Callable, Iterable, Optional
+from typing import Callable, Optional
 
-from app.services.haproxy_config_lines import SERVER_SECTIONS, RowKey, parse_sections, server_lines, template_rows
+from app.services.haproxy_config_lines import RowKey
 from app.services.haproxy_manager import get_haproxy_manager
-from app.services.haproxy_quarantine_reserve import DELETED_REPLY, in_maintenance
-from app.services.haproxy_reserve_rows import reserve_rows
+from app.services.haproxy_server_rows import DELETED_REPLY, draining_rows
 
 logger = logging.getLogger(__name__)
 
 SWEEP_SECONDS = 30
 DRAIN_LIMIT_SEC = 3600
-
-
-def draining_rows(proxies: Iterable[dict], config: str) -> frozenset[RowKey]:
-    """Строки, которые доживают после удаления из конфига: в обслуживании, их правило в `config`
-    есть, а их самих нет — ни строкой server, ни шаблоном server-template, — и это не запасная
-    строка автоотключения. Правила, которого в конфиге нет, это не касается: целиком правило
-    убирает только reload, и его строки он уносит сам."""
-    stopped = [(proxy["name"], row["name"]) for proxy in proxies for row in proxy.get("servers") or []
-               if in_maintenance(row)]
-    if not stopped:
-        return frozenset()
-    rules = {section.name for section in parse_sections(config) if section.kind in SERVER_SECTIONS}
-    configured = server_lines(config)
-    unlisted = [row for row in stopped if row[0] in rules and row not in configured]
-    if not unlisted:
-        return frozenset()
-    removed = set(unlisted) - template_rows(config, unlisted)
-    return frozenset(removed - reserve_rows(removed, lambda: config))
 
 
 class RemovedRows:

@@ -44,11 +44,10 @@ from app.services.haproxy_quarantine_reserve import (
     ReserveRow,
     ReserveRows,
     ReserveSkipped,
-    in_maintenance,
 )
-from app.services.haproxy_removed_rows import draining_rows
 from app.services.haproxy_reserve_rows import AddFailure
 from app.services.haproxy_runtime_weights import NO_CHECK_STATUS, PERMISSION_DENIED, SocketPermissionError
+from app.services.haproxy_server_rows import draining_rows, in_maintenance
 from app.services.loss_probe import parse_addr
 
 logger = logging.getLogger(__name__)
@@ -184,12 +183,15 @@ class _RoundConfig:
     """Конфиг с диска на один проход: читается не больше раза и только когда нужен. Сбой
     чтения тоже на весь проход — повторно в этом проходе файл не читается."""
 
-    def __init__(self, read_config: Callable[[], str], proxies: Sequence[dict]):
+    def __init__(self, read_config: Callable[[], str], loaded_config: Callable[[], Optional[str]],
+                 proxies: Sequence[dict]):
         self._read_config = read_config
+        self._loaded_config = loaded_config
         self._proxies = proxies
         self._text: Optional[str] = None
         self._error: Optional[OSError] = None
         self._draining: Optional[frozenset[RowKey]] = None
+        self._removed: Optional[frozenset[RowKey]] = None
 
     def __call__(self) -> str:
         if self._text is None and self._error is None:
@@ -202,9 +204,18 @@ class _RoundConfig:
         return self._text
 
     def draining(self) -> frozenset[RowKey]:
+        """Строки, которых нет в файле на диске, — в том числе пока он ещё проверяется."""
         if self._draining is None:
             self._draining = draining_rows(self._proxies, self())
         return self._draining
+
+    def removed(self) -> frozenset[RowKey]:
+        """Строки, убранные из конфига наверняка: HAProxy работает ровно с этим файлом. Загруженный
+        конфиг спрашивается, только когда строки без файла есть."""
+        if self._removed is None:
+            draining = self.draining()
+            self._removed = draining if draining and self._loaded_config() == self() else frozenset()
+        return self._removed
 
 
 def _stored_lease(item: dict) -> _Lease:
@@ -224,10 +235,13 @@ class Quarantine:
         on_release: Callable[[Target], None] = lambda _target: None,
         read_config: Callable[[], str] = lambda: "",
         local_ips: Callable[[], Collection[str]] = tuple,
+        loaded_config: Optional[Callable[[], Optional[str]]] = None,
     ):
         self._run_command = run_command
         self._read_proxies = read_proxies
         self._read_config = read_config
+        # Конфиг, с которым работает HAProxy (None — неизвестно); не задан — HAProxy работает с файлом на диске
+        self._loaded_config = loaded_config or read_config
         self._config_failing = False
         self._reserve_rows = ReserveRows(self._reply, self._command, local_ips)
         self._state_path = state_path
@@ -291,9 +305,9 @@ class Quarantine:
         dead = {target for target, lease in self._leases.items() if lease.dead}
         exits = {target: lease.exit_ip for target, lease in self._leases.items() if lease.dead and lease.exit_ip}
         live = {(proxy["name"], row["name"]): row for proxy in proxies for row in proxy.get("servers") or []}
-        config = _RoundConfig(self._read_config, proxies)
+        config = _RoundConfig(self._read_config, self._loaded_config, proxies)
         try:
-            wanted = self._reserve_rows.wanted(live, exits, self._owned, config, config.draining)
+            wanted = self._reserve_rows.wanted(live, exits, self._owned, config, config.removed)
             plan = plan_quarantine(proxies, list(self._leases), self._max_share_pct, dead, wanted.withdrawn,
                                    wanted.reserve)
             self._return_rows(live, plan.row_keys(), config.draining)
@@ -323,11 +337,13 @@ class Quarantine:
                 self._on_release(target)
 
     def _release(self, key: RowKey, row: dict, draining: Callable[[], frozenset[RowKey]]) -> bool:
-        """Вернуть строку в работу; False — строка остаётся за нами до следующего круга.
+        """Вернуть строку в работу; False — строка остаётся за нами, нетронутой, до следующего круга.
 
-        Строку, убранную из конфига правкой через сокет, не возвращают: сервера в файле больше
-        нет, она доживает соединения в обслуживании, и её удалит круг удалённых строк. Убрана ли,
-        видно только по конфигу, поэтому он читается, лишь когда возвращать строку из обслуживания."""
+        Строку, которой нет в конфиге на диске, не возвращают, что бы ни знал агент о загруженном:
+        её убрала правка через сокет, и в работу она не должна вернуться, или идёт применение, которое
+        ещё может откатиться. Поэтому её и не забывают: из HAProxy её уберёт круг удалённых строк или
+        reload, а вернувшуюся в файл вернёт следующий круг. Конфиг читается, только когда возвращать
+        строку из обслуживания."""
         if in_maintenance(row):
             try:
                 removed = key in draining()
@@ -338,8 +354,7 @@ class Quarantine:
                 return False
             self._config_failing = False
             if removed:
-                logger.info("Quarantine: %s/%s left the HAProxy config, it stays in maintenance", key[0], key[1])
-                return True
+                return False
         # Ответ с ошибкой — сервера больше нет, держать его за собой незачем
         self._command(f"set server {key[0]}/{key[1]} state ready")
         return True
@@ -490,5 +505,6 @@ def get_quarantine() -> Quarantine:
             on_release=counter.reset,
             read_config=manager.get_config,
             local_ips=_local_addresses,
+            loaded_config=manager.loaded_config,
         )
     return _quarantine

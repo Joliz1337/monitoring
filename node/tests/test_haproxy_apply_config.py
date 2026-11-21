@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.services.haproxy_manager import HAProxyManager  # noqa: E402
 from app.services.haproxy_quarantine import Quarantine  # noqa: E402
+from app.services.haproxy_removed_rows import RemovedRows  # noqa: E402
 from tests.test_haproxy_live_apply import BASE, LB, REFUSED_ADD, SRV2, FakeHAProxy  # noqa: E402
 from tests.test_haproxy_quarantine import FakeHAProxy as QuarantineSocket, server  # noqa: E402
 
@@ -357,7 +358,7 @@ class LiveRemovalUnderQuarantineTests(ManagerFixture, unittest.TestCase):
         self.socket = QuarantineSocket((LB, [server("srv1", ("10.0.0.1", 443)), server("srv2", ("10.0.0.2", 443))]))
         super().setUp()
         self.quarantine = Quarantine(self.socket.run, self.socket.read, self.config_path.with_name("quarantine.json"),
-                                     read_config=self.manager.get_config)
+                                     read_config=self.manager.get_config, loaded_config=self.manager.loaded_config)
 
     def make_manager(self) -> HAProxyManager:
         manager = super().make_manager()
@@ -373,7 +374,25 @@ class LiveRemovalUnderQuarantineTests(ManagerFixture, unittest.TestCase):
         self.quarantine.apply([], 180, 50, True)
         self.assertNotIn(f"set server {LB}/srv2 state ready", self.socket.commands)
         self.assertEqual(self.socket.row(LB, "srv2")["status"], "MAINT")
+        sweep = RemovedRows(self.socket.run, self.socket.read, self.manager.loaded_config)
+        self.assertEqual(sweep.tick(), [(LB, "srv2")])
+        self.quarantine.reconcile()
         self.assertEqual(self.quarantine.quarantined_rows(), frozenset())
+
+    def test_lease_running_out_while_a_removal_is_validated(self):
+        self.manager.apply_config(BASE)
+        self.quarantine.apply([("10.0.0.2", 443)], 180, 50, True)
+
+        def check_config() -> tuple[bool, str]:
+            # Круг автоотключения посреди применения: на диске уже файл без srv2
+            self.quarantine.apply([], 180, 50, True)
+            return False, "bad"
+
+        self.manager.check_config = check_config
+        self.manager.apply_config(WITHOUT_SRV2)
+        self.assertNotIn(f"set server {LB}/srv2 state ready", self.socket.commands)
+        self.quarantine.reconcile()
+        self.assertEqual(self.socket.row(LB, "srv2")["status"], "UP")
 
 
 if __name__ == "__main__":

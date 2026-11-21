@@ -20,12 +20,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from app.models.haproxy import ConfigApplyRequest  # noqa: E402
 from app.routers import haproxy as haproxy_router  # noqa: E402
 from app.services import haproxy_removed_rows as removed_module  # noqa: E402
-from app.services.haproxy_removed_rows import (  # noqa: E402
-    DRAIN_LIMIT_SEC,
-    RemovedRows,
-    draining_rows,
-    get_removed_rows,
-)
+from app.services.haproxy_removed_rows import DRAIN_LIMIT_SEC, RemovedRows, get_removed_rows  # noqa: E402
+from app.services.haproxy_server_rows import draining_rows  # noqa: E402
 
 LB = "backend_tcp_lb"
 GONE = "backend_gone"
