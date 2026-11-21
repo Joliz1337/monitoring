@@ -114,6 +114,8 @@ class RunnerTestCase(unittest.IsolatedAsyncioTestCase):
         self.status = 200
         self.skip_reason: str | None = None
         self.reserve_skip: str | None = None
+        # Отказ только во втором правиле: в первом запасная строка встала
+        self.reserve_partial = False
         self.network_down: set[str] = set()
         self.client = httpx.AsyncClient(transport=httpx.MockTransport(self.node))
         self.runner = self.make_runner()
@@ -133,11 +135,15 @@ class RunnerTestCase(unittest.IsolatedAsyncioTestCase):
             applied = [] if self.skip_reason else [{"backend": "backend_tcp_lb", "server": "srv1", "sessions": 7}]
             skipped = [{"backend": "backend_tcp_lb", "reason": self.skip_reason}] if self.skip_reason else []
             answer = {**target, "found": True, "applied": applied, "skipped": skipped}
+            exit_ip = target.get("exit")
+            placed = [{"backend": "backend_tcp_lb", "server": f"srv1_rsv_{exit_ip}", "exit": exit_ip}]
             if "exit" in target and self.reserve_skip:
-                answer.update(reserve=[], reserve_skipped=[{"backend": "backend_tcp_lb", "reason": self.reserve_skip}])
+                answer.update(reserve=placed if self.reserve_partial else [], reserve_skipped=[
+                    {"backend": "backend_tcp_other" if self.reserve_partial else "backend_tcp_lb",
+                     "reason": self.reserve_skip},
+                ])
             elif "exit" in target:
-                answer["reserve"] = [{"backend": "backend_tcp_lb", "server": f"srv1_rsv_{target['exit']}",
-                                      "exit": target["exit"]}]
+                answer["reserve"] = placed
             results.append(answer)
         return httpx.Response(200, json={"results": results})
 
@@ -1030,6 +1036,13 @@ class ReserveExitTests(RunnerTestCase):
         await self.switched()
         item = self.runner.view({})["items"][0]
         self.assertEqual((item["state"], item["exit"], item["exit_refused"]), ("disabled", None, "static_balance"))
+
+    async def test_refusal_in_some_rules_is_shown_for_a_server_on_the_reserve(self):
+        # Строка встала в одном правиле, другое её не приняло: сервер на запасном, а в том правиле отключён
+        self.reserve_skip, self.reserve_partial = "static_balance", True
+        await self.switched()
+        item = self.runner.view({})["items"][0]
+        self.assertEqual((item["state"], item["exit"], item["exit_refused"]), ("disabled", self.EXIT, "static_balance"))
 
     async def test_reserve_data_is_wanted_while_a_server_is_still_on_the_reserve(self):
         self.assertTrue(self.runner.reserve_wanted())

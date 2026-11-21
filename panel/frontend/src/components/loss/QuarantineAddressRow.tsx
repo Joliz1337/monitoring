@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { AlertTriangle, ChevronDown, Repeat, Replace, RotateCcw, Shield } from 'lucide-react'
-import type { QuarantineBlockedReason, QuarantineExitRefusal, QuarantineItem } from '../../api/client'
+import type { QuarantineBlockedReason, QuarantineItem } from '../../api/client'
 import RowMenu, { type MenuAction } from './RowMenu'
 import { RelayWaysCard } from './RelayWays'
 import { releaseItems } from './quarantineRelease'
@@ -15,6 +15,7 @@ import {
   type AddressGroup,
   type BackendAddress,
   type ExemptAddress,
+  type ExitRefusal,
 } from './quarantineGroups'
 import {
   exitRefusalText,
@@ -99,9 +100,13 @@ function partialReasons(items: QuarantineItem[]): QuarantineBlockedReason[] {
   return [...new Set(reasons)]
 }
 
-function exitRefusals(items: QuarantineItem[]): QuarantineExitRefusal[] {
-  const reasons = items.map(exitRefusal).filter((reason): reason is QuarantineExitRefusal => reason !== null)
-  return [...new Set(reasons)]
+// Каждый отказ один раз: тот же отказ у пары на запасном (в части правил) и у отключённой — разные строки
+function exitRefusals(items: QuarantineItem[]): ExitRefusal[] {
+  const refusals = new Map<string, ExitRefusal>()
+  for (const refusal of items.map(exitRefusal)) {
+    if (refusal) refusals.set(`${refusal.reason}|${refusal.partial}`, refusal)
+  }
+  return [...refusals.values()]
 }
 
 // Запасные адреса, через которые идут пары строки
@@ -264,8 +269,10 @@ export default function QuarantineAddressRow({
                 {t('loss.quarantine_partial', { reason: refusalText(reason, t) })}
               </span>
             ))}
-            {exitRefusals(group.items).map(reason => (
-              <span key={reason} className="block text-xs text-warning">{exitRefusalText(reason, t)}</span>
+            {exitRefusals(group.items).map(refusal => (
+              <span key={`${refusal.reason}|${refusal.partial}`} className="block text-xs text-warning">
+                {exitRefusalText(refusal, t)}
+              </span>
             ))}
           </span>
         </button>

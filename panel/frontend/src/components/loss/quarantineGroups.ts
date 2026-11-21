@@ -114,16 +114,21 @@ export function situationState(item: QuarantineItem): SituationState {
   return item.exit !== null ? 'on_reserve' : item.state
 }
 
-// У пары на запасном отказ касается только части правил: перевод состоялся
-export function exitRefusal(item: QuarantineItem): QuarantineExitRefusal | null {
-  return item.exit === null ? item.exit_refused : null
+export interface ExitRefusal {
+  reason: QuarantineExitRefusal
+  // Пара всё же на запасном: строка встала в части правил, а в остальных сервер отключён
+  partial: boolean
+}
+
+export function exitRefusal(item: QuarantineItem): ExitRefusal | null {
+  return item.exit_refused === null ? null : { reason: item.exit_refused, partial: item.exit !== null }
 }
 
 // Релеи адреса с одним состоянием и одной причиной идут одной строкой
 export function groupBySituation(items: QuarantineItem[]): QuarantineItem[][] {
   const situations = new Map<string, QuarantineItem[]>()
   for (const item of items) {
-    const key = `${situationState(item)}|${item.reason.kind}|${item.blocked_reason}|${item.partial_reason}|${exitRefusal(item)}`
+    const key = `${situationState(item)}|${item.reason.kind}|${item.blocked_reason}|${item.partial_reason}|${item.exit_refused}`
     const situation = situations.get(key)
     if (situation) situation.push(item)
     else situations.set(key, [item])

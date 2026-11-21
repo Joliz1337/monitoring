@@ -977,6 +977,7 @@
     "quarantine_blocked_error": "ошибка HAProxy",
     "quarantine_partial": "отключён не во всех правилах: {{reason}}",
     "quarantine_exit_refused": "перевести на запасной не удалось: {{reason}}",
+    "quarantine_exit_refused_partial": "в части правил перевести не удалось: {{reason}}",
     "quarantine_exit_refused_static_balance": "правило с балансировкой, в которую HAProxy не добавляет серверы на лету",
     "quarantine_exit_refused_unsupported": "HAProxy или нода слишком старые",
     "quarantine_exit_refused_no_address": "адреса больше нет на релее",

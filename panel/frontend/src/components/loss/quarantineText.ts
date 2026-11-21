@@ -1,6 +1,6 @@
-import type { QuarantineBlockedReason, QuarantineExitRefusal, QuarantineItem } from '../../api/client'
+import type { QuarantineBlockedReason, QuarantineItem } from '../../api/client'
 import i18n from '../../i18n'
-import { exitRefusal } from './quarantineGroups'
+import { exitRefusal, type ExitRefusal } from './quarantineGroups'
 
 type Translate = (key: string, options?: Record<string, unknown>) => string
 
@@ -45,8 +45,9 @@ export function refusalText(reason: QuarantineBlockedReason | null, t: Translate
   return t(`loss.quarantine_blocked_${reason ?? 'error'}`)
 }
 
-export function exitRefusalText(reason: QuarantineExitRefusal, t: Translate): string {
-  return t('loss.quarantine_exit_refused', { reason: t(`loss.quarantine_exit_refused_${reason}`) })
+export function exitRefusalText({ reason, partial }: ExitRefusal, t: Translate): string {
+  const key = partial ? 'loss.quarantine_exit_refused_partial' : 'loss.quarantine_exit_refused'
+  return t(key, { reason: t(`loss.quarantine_exit_refused_${reason}`) })
 }
 
 // Релей, который ведёт сервер через запасной адрес, назван вместе с этим адресом. Без различия

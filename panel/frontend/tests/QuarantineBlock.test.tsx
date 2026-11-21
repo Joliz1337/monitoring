@@ -398,6 +398,32 @@ describe('Потери: блок «Отключённые адреса»', () =>
     expect(within(row).getAllByText(new RegExp(refusal))).toHaveLength(2)
   })
 
+  it('на запасном, а в части правил перевести не удалось — причина названа с оговоркой', () => {
+    show(overview([item('193.141.60.129:8443', BRIDGE_3, { exit: '10.0.0.113', exit_refused: 'static_balance' })]))
+    const row = rowOf('193.141.60.129:8443')
+    const refusal = 'в части правил перевести не удалось: правило с балансировкой, в которую HAProxy не добавляет серверы на лету'
+    expect(row.textContent).toContain(refusal)
+    expect(row.textContent).not.toContain('перевести на запасной не удалось')
+
+    expand('193.141.60.129:8443')
+
+    expect(row.textContent).toContain('На запасном адресе на 1 релее · Вк мост 3 через 10.0.0.113')
+    expect(within(row).getAllByText(new RegExp(refusal))).toHaveLength(2)
+  })
+
+  it('релеи на запасном с отказом в части правил и без него — разными строками подробностей', () => {
+    show(overview([
+      item('193.141.60.129:8443', BRIDGE_3, { exit: '10.0.0.113', exit_refused: 'static_balance' }),
+      item('193.141.60.129:8443', BRIDGE_5, { exit: '10.0.0.113' }),
+    ]))
+    const row = rowOf('193.141.60.129:8443')
+
+    expand('193.141.60.129:8443')
+
+    expect(row.textContent).toContain('На запасном адресе на 1 релее · Вк мост 3 через 10.0.0.113')
+    expect(row.textContent).toContain('На запасном адресе на 1 релее · Вк мост 5 через 10.0.0.113')
+  })
+
   it('отказ без названной причины и «ошибка HAProxy» идут одной строкой', () => {
     show(overview([
       item('193.141.60.242:8449', BRIDGE_3, { ...refused, blocked_reason: null }),
