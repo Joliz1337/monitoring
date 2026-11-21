@@ -133,6 +133,7 @@ class QuarantineTestCase(unittest.TestCase):
     local_ips: tuple[str, ...] = ()
     # Сбой чтения адресов ноды — то, что бросает настоящий сборщик
     addresses_error: Optional[OSError] = None
+    config_error: Optional[OSError] = None
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -159,6 +160,8 @@ class QuarantineTestCase(unittest.TestCase):
 
     def read_config(self) -> str:
         self.config_reads += 1
+        if self.config_error is not None:
+            raise self.config_error
         return self.config
 
     def node_addresses(self) -> tuple[str, ...]:
@@ -503,6 +506,80 @@ class LeaseTests(QuarantineTestCase):
         self.apply()
         self.assertEqual(self.haproxy.commands, [])
         self.assertEqual(self.quarantine.quarantined_rows(), frozenset())
+
+
+class RemovedFromConfigTests(QuarantineTestCase):
+    """Сервер, которого автоотключение держит в обслуживании, убрали из конфига правкой через сокет:
+    строка доживает соединения в обслуживании и в работу не возвращается — в файле её больше нет."""
+    config = f"backend {LB}\n    server srv1 10.0.0.1:443\n    server srv2 10.0.0.2:443\n    server srv3 10.0.0.3:443\n"
+
+    def remove_from_the_config(self, name: str):
+        self.config = "".join(line for line in self.config.splitlines(keepends=True) if f" {name} " not in line)
+
+    def stored_owned(self) -> list[dict]:
+        return json.loads(self.state_path.read_text(encoding="utf-8"))["owned"]
+
+    def assert_forgotten_in_maintenance(self):
+        self.assertEqual(self.haproxy.commands, [])
+        self.assertEqual(self.status("srv1"), "MAINT")
+        self.assertEqual(self.quarantine.quarantined_rows(), frozenset())
+        self.assertEqual(self.stored_owned(), [])
+
+    def test_row_dropped_from_the_list_is_forgotten_not_returned(self):
+        self.apply(A)
+        self.remove_from_the_config("srv1")
+        self.haproxy.commands.clear()
+        self.apply()
+        self.assert_forgotten_in_maintenance()
+
+    def test_row_whose_lease_ran_out_is_forgotten_not_returned(self):
+        self.apply(A)
+        self.remove_from_the_config("srv1")
+        self.haproxy.commands.clear()
+        self.clock.now += TTL
+        self.quarantine.reconcile()
+        self.assert_forgotten_in_maintenance()
+
+    def test_row_still_in_the_config_returns(self):
+        self.apply(A)
+        self.haproxy.commands.clear()
+        self.apply()
+        self.assertEqual(self.haproxy.commands, [f"set server {LB}/srv1 state ready"])
+        self.assertEqual(self.status("srv1"), "UP")
+
+    def test_forgotten_row_is_not_taken_again(self):
+        self.apply(A)
+        self.remove_from_the_config("srv1")
+        self.apply()
+        self.haproxy.commands.clear()
+        self.apply(A)
+        self.assertEqual((self.haproxy.commands, self.quarantine.quarantined_rows()), ([], frozenset()))
+
+    def test_unreadable_config_returns_nothing_this_round(self):
+        self.apply(A)
+        self.haproxy.commands.clear()
+        self.config_error = OSError("haproxy.cfg is unreadable")
+        with self.assertLogs(quarantine_module.logger, level="WARNING"):
+            self.apply()
+        self.assertEqual((self.haproxy.commands, self.status("srv1")), ([], "MAINT"))
+        self.assertEqual(self.quarantine.quarantined_rows(), frozenset({(LB, "srv1")}))
+        self.config_error = None
+        self.quarantine.reconcile()
+        self.assertEqual(self.status("srv1"), "UP")
+        self.assertEqual(self.quarantine.quarantined_rows(), frozenset())
+
+    def test_config_is_read_once_per_round(self):
+        self.apply(A, B, share=100)
+        self.config_reads = 0
+        self.apply()
+        self.assertEqual(self.config_reads, 1)
+        self.assertEqual((self.status("srv1"), self.status("srv2")), ("UP", "UP"))
+
+    def test_round_that_returns_nothing_does_not_read_the_config(self):
+        self.apply(A)
+        self.quarantine.reconcile()
+        self.apply(A)
+        self.assertEqual(self.config_reads, 0)
 
 
 class ReloadTests(QuarantineTestCase):
@@ -861,6 +938,35 @@ class ReserveExitTests(QuarantineTestCase):
         result = self.switch()[0]
         self.assertEqual((result.reserve, result.reserve_skipped), ([], []))
         self.assertFalse(any(c.startswith("add server") for c in self.haproxy.commands))
+
+    def test_reserve_row_of_a_server_removed_from_the_config_is_withdrawn(self):
+        self.switch()
+        self.haproxy.row(LB, RSV)["scur"] = 2
+        self.config = f"backend {LB}\n    server srv2 10.0.0.2:443 check\n"
+        self.quarantine.reconcile()
+        self.assertIsNone(self.haproxy.row(LB, RSV))
+        self.assertEqual(self.quarantine.reserve_exits(), {})
+        self.haproxy.commands.clear()
+        with self.assertNoLogs(reserve_module.logger, level="WARNING"):
+            self.quarantine.reconcile()
+            [result] = self.switch()
+        self.assertFalse(any(c.startswith("add server") for c in self.haproxy.commands))
+        self.assertEqual((result.reserve, result.reserve_skipped), ([], []))
+        self.assertEqual(self.status("srv1"), "MAINT")
+
+    def test_round_with_a_refused_reserve_row_does_not_read_the_config(self):
+        self.haproxy.add_reply = STATIC_REFUSAL
+        with self.assertLogs(reserve_module.logger, level="WARNING"):
+            self.switch()
+        self.config_reads = 0
+        self.quarantine.reconcile()
+        self.assertEqual(self.config_reads, 0)
+
+    def test_round_with_a_working_reserve_row_reads_the_config_once(self):
+        self.switch()
+        self.config_reads = 0
+        self.quarantine.reconcile()
+        self.assertEqual(self.config_reads, 1)
 
     def test_reserve_row_goes_when_the_main_row_moved_to_another_address(self):
         self.switch()

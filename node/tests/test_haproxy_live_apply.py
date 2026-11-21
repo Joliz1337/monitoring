@@ -369,6 +369,18 @@ class ApplyLiveTests(unittest.TestCase):
         self.assertIn(f"{LB}/srv3", reason)
         self.assertIn("MAINT", reason)
 
+    def test_added_row_without_status_is_an_error(self):
+        # Строку CSV, обрезанную лимитом ответа сокета, _parse_show_stat отдаёт с пустым статусом
+        def truncated() -> list[dict]:
+            proxies = self.haproxy.read()
+            for row in proxies[0]["servers"]:
+                if row["name"] == "srv3":
+                    row["status"] = ""
+            return proxies
+
+        reason = apply_live(LivePlan(add=(NEW_SRV3,)), self.haproxy.run, truncated)
+        self.assertIn(f"added {LB}/srv3", reason)
+
     def test_added_row_missing_from_show_stat_is_an_error(self):
         row = NewRow(LB, "srv3", ServerLine("10.0.0.3:443", (), ()))
         self.haproxy.answers[f"add server {LB}/srv3 10.0.0.3:443"] = REGISTERED_REPLY

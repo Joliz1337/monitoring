@@ -17,7 +17,9 @@ from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.services.haproxy_manager import HAProxyManager  # noqa: E402
+from app.services.haproxy_quarantine import Quarantine  # noqa: E402
 from tests.test_haproxy_live_apply import BASE, LB, REFUSED_ADD, SRV2, FakeHAProxy  # noqa: E402
+from tests.test_haproxy_quarantine import FakeHAProxy as QuarantineSocket, server  # noqa: E402
 
 CONFIG_A = "global\n    no log\n\nfrontend a\n    bind *:443\n"
 CONFIG_B = "global\n    no log\n\nfrontend b\n    bind *:8443\n"
@@ -249,6 +251,42 @@ class LiveApplyConfigTests(ManagerFixture, unittest.TestCase):
         self.assertEqual(self.haproxy.rows[(LB, "srv2")]["status"], "MAINT")
         self.haproxy.add_reply = "Already exists a server with the same name in backend."
         self.assertEqual(self.manager.apply_config(BASE)[2], True)
+        self.assertIn(f"add server {LB}/srv2 10.0.0.2:443 check inter 5s fall 3 rise 2", self.haproxy.commands)
+        self.assertEqual(self.reloads, 1)
+
+    def test_rejected_config_keeps_the_loaded_config_known(self):
+        self.loaded()
+        self.manager.check_config = lambda: (False, "bad")
+        self.assertEqual(self.manager.apply_config(WITH_SRV3), (False, "Config validation failed: bad", False))
+        self.manager.check_config = lambda: (True, "")
+        self.restart_agent()
+        self.assertEqual(self.manager.apply_config(BASE), (True, "Config unchanged, reload skipped", False))
+        self.assertEqual(self.manager.apply_config(WITH_SRV3), (True, "Config applied without reload: +1 server", False))
+        self.assertEqual(self.reloads, 0)
+
+    def test_failed_write_keeps_the_loaded_config_known(self):
+        self.loaded()
+        replace_config = self.manager._replace_config
+
+        def disk_full(data: bytes) -> None:
+            self.manager._replace_config = replace_config
+            raise OSError("No space left on device")
+
+        self.manager._replace_config = disk_full
+        success, message, reloaded = self.manager.apply_config(WITH_SRV3)
+        self.assertEqual((success, reloaded, self.config_path.read_text()), (False, False, BASE))
+        self.assertIn("No space left on device", message)
+        self.assertEqual(self.manager.loaded_config(), BASE)
+        self.assertTrue(self.mark_path.exists())
+
+    def test_rejected_config_with_unknown_loaded_config_stays_unknown(self):
+        self.loaded()
+        self.manager._write_config(BASE)
+        self.manager.check_config = lambda: (False, "bad")
+        self.manager.apply_config(WITH_SRV3)
+        self.assertEqual((self.manager.loaded_config(), self.mark_path.exists()), (None, False))
+        self.manager.check_config = lambda: (True, "")
+        self.assert_reloaded_without_commands(self.manager.apply_config(BASE))
 
     def test_failed_reload_after_a_refused_live_apply_leaves_the_loaded_config_unknown(self):
         self.loaded()
@@ -310,6 +348,32 @@ class LiveApplyConfigTests(ManagerFixture, unittest.TestCase):
         self.manager.check_config = lambda: (False, "bad")
         self.assertEqual(self.manager.apply_config(WITH_SRV3), (False, "Config validation failed: bad", False))
         self.assertEqual((self.config_path.read_text(), self.haproxy.commands), (BASE, []))
+
+
+class LiveRemovalUnderQuarantineTests(ManagerFixture, unittest.TestCase):
+    """Сквозной путь: сервер, выключенный автоотключением, убран из конфига на лету — в работу он не вернётся."""
+
+    def setUp(self):
+        self.socket = QuarantineSocket((LB, [server("srv1", ("10.0.0.1", 443)), server("srv2", ("10.0.0.2", 443))]))
+        super().setUp()
+        self.quarantine = Quarantine(self.socket.run, self.socket.read, self.config_path.with_name("quarantine.json"),
+                                     read_config=self.manager.get_config)
+
+    def make_manager(self) -> HAProxyManager:
+        manager = super().make_manager()
+        manager.runtime_command = self.socket.run
+        manager.read_live_proxies = self.socket.read
+        manager._haproxy_version = lambda: (2, 8)
+        return manager
+
+    def test_server_removed_on_the_fly_is_not_returned_by_the_quarantine(self):
+        self.manager.apply_config(BASE)
+        self.quarantine.apply([("10.0.0.2", 443)], 180, 50, True)
+        self.assertEqual(self.manager.apply_config(WITHOUT_SRV2), (True, "Config applied without reload: -1 server", False))
+        self.quarantine.apply([], 180, 50, True)
+        self.assertNotIn(f"set server {LB}/srv2 state ready", self.socket.commands)
+        self.assertEqual(self.socket.row(LB, "srv2")["status"], "MAINT")
+        self.assertEqual(self.quarantine.quarantined_rows(), frozenset())
 
 
 if __name__ == "__main__":

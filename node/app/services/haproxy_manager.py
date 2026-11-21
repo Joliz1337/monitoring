@@ -1501,20 +1501,21 @@ backend {backend_name}
             self._sync_silent_drop_guard(config_content)
             return True, CONFIG_UNCHANGED_MESSAGE, False
 
-        # До записи: запись стирает знание о загруженном конфиге, а план считается от него
-        live_plan = self._live_plan(config_content) if reload_after and not ensure_started else None
+        # До записи: запись стирает знание о загруженном конфиге, а план и откат считаются от него
+        loaded = self.loaded_config()
+        live_plan = self._live_plan(loaded, config_content) if reload_after and not ensure_started else None
 
         with self._config_rollback() as rollback:
             try:
                 self._write_config(config_content)
             except Exception as e:
-                rollback()
+                self._roll_back_untouched(rollback, loaded)
                 return False, f"Failed to write config: {e}", False
 
             # Validate config
             is_valid, error = self.check_config()
             if not is_valid:
-                rollback()
+                self._roll_back_untouched(rollback, loaded)
                 return False, f"Config validation failed: {error}", False
 
             # До reload: иначе новые воркеры успели бы выпустить RST наружу
@@ -1561,10 +1562,16 @@ backend {backend_name}
         """С этим конфигом HAProxy уже работает и сервис запущен; иначе первое применение идёт через reload."""
         return content == self.loaded_config() and self.is_running()
 
-    def _live_plan(self, content: str) -> Optional[LivePlan]:
+    def _roll_back_untouched(self, rollback: Callable[[], None], loaded: Optional[str]) -> None:
+        """Откат до reload и команд сокета: HAProxy не трогали, и вернувшийся файл — тот, с которым
+        он работает. Без этого один отклонённый конфиг стоил бы reload при следующем сохранении."""
+        rollback()
+        if loaded is not None and self._read_config() == loaded:
+            self._remember_loaded(loaded)
+
+    def _live_plan(self, loaded: Optional[str], content: str) -> Optional[LivePlan]:
         """План правки через сокет; None — нужен reload. План есть, только когда HAProxy
-        работает ровно с файлом на диске: от другого конфига разница считалась бы неверно."""
-        loaded = self.loaded_config()
+        работает ровно с файлом на диске (`loaded`): от другого конфига разница считалась бы неверно."""
         if loaded is None:
             return None
         plan = plan_live_change(loaded, content)
