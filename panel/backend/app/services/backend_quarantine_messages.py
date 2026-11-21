@@ -25,6 +25,8 @@ SECONDS_IN_HOUR = 3600
 
 ALERT_TYPES = {
     EventKind.DISABLED: ("backend_disabled", "warning"),
+    EventKind.SWITCHED: ("backend_switched", "warning"),
+    EventKind.EXIT_LOST: ("backend_exit_lost", "warning"),
     EventKind.RESTORED: ("backend_restored", "info"),
     EventKind.CHRONIC: ("backend_chronic", "warning"),
     EventKind.RELAY_PAUSED: ("backend_quarantine_paused", "warning"),
@@ -34,7 +36,10 @@ ALERT_TYPES = {
 
 # Что из событий уходит в Telegram в каждом режиме уведомлений
 TELEGRAM_KINDS = {
-    NotifyScope.ALL: (EventKind.DISABLED, EventKind.RESTORED, EventKind.CHRONIC, EventKind.RELAY_PAUSED),
+    NotifyScope.ALL: (
+        EventKind.DISABLED, EventKind.SWITCHED, EventKind.EXIT_LOST, EventKind.RESTORED, EventKind.CHRONIC,
+        EventKind.RELAY_PAUSED,
+    ),
     NotifyScope.DEAD: (EventKind.DEAD, EventKind.ALIVE, EventKind.RELAY_PAUSED),
 }
 # События об адресе целиком, а не о паре «релей — адрес»
@@ -70,6 +75,9 @@ TEXTS = {
         "title": "Автоотключение адресов",
         "disabled": "Отключены",
         "would_disable": "Отключил бы (режим наблюдения)",
+        "switched": "Переведены на запасной адрес",
+        "would_switch": "Перевёл бы на запасной адрес",
+        "exit_lost": "Запасной адрес тоже не отвечает",
         "restored": "Возвращены",
         "would_restore": "Вернул бы (режим наблюдения)",
         "chronic": "Постоянные проблемы",
@@ -86,6 +94,11 @@ TEXTS = {
         "term_min": lambda minutes: f"на {minutes} мин",
         "term_hours": lambda hours: f"на {hours} ч",
         "sessions": lambda count: f"соединений переведено: {count}",
+        "exit_to": lambda ip: f"переведён на запасной {ip}",
+        "exit_from": lambda prev, ip: f"запасной {prev} не отвечает, переведён на {ip}",
+        "exit_until": "на основной вернётся, когда тот начнёт отвечать",
+        "exit_lost_line": lambda ip: f"запасной {ip} тоже не отвечает — сервер отключён",
+        "exit_back": "снова отвечает с основного адреса — возвращён",
         "strikes": lambda count: f"отключений за сутки: {count}",
         "causes": {
             RestoreCause.CALM: "потери ушли",
@@ -122,6 +135,9 @@ TEXTS = {
         "title": "Backend auto-disable",
         "disabled": "Disabled",
         "would_disable": "Would disable (observe mode)",
+        "switched": "Moved to a reserve address",
+        "would_switch": "Would move to a reserve address",
+        "exit_lost": "Reserve address does not answer either",
         "restored": "Restored",
         "would_restore": "Would restore (observe mode)",
         "chronic": "Constant problems",
@@ -138,6 +154,11 @@ TEXTS = {
         "term_min": lambda minutes: f"for {minutes} min",
         "term_hours": lambda hours: f"for {hours} h",
         "sessions": lambda count: f"connections moved: {count}",
+        "exit_to": lambda ip: f"moved to reserve {ip}",
+        "exit_from": lambda prev, ip: f"reserve {prev} does not answer, moved to {ip}",
+        "exit_until": "returns to the main address when it starts answering",
+        "exit_lost_line": lambda ip: f"reserve {ip} does not answer either — the server is disabled",
+        "exit_back": "answers from the main address again — returned",
         "strikes": lambda count: f"disables in 24 h: {count}",
         "causes": {
             RestoreCause.CALM: "loss is gone",
@@ -192,6 +213,8 @@ def _reason(event: Event, texts: dict) -> str:
 
 
 def _cause(event: Event, texts: dict) -> str:
+    if event.cause is RestoreCause.CALM and event.exit:
+        return texts["exit_back"]
     if event.cause is RestoreCause.CALM and event.reason_kind is ReasonKind.NO_REPLY:
         return texts["no_reply_gone"]
     if event.cause is RestoreCause.CALM and event.reason_kind is ReasonKind.STALLED:
@@ -220,6 +243,16 @@ def _facts(event: Event, texts: dict) -> list[str]:
         if event.strikes > 1:
             facts.append(texts["strikes"](event.strikes))
         return [fact for fact in facts if fact]
+    if event.kind is EventKind.SWITCHED:
+        moved = texts["exit_from"](event.prev_exit, event.exit) if event.prev_exit else texts["exit_to"](event.exit)
+        facts = [_reason(event, texts), moved, texts["exit_until"]]
+        if event.sessions > 0:
+            facts.append(texts["sessions"](event.sessions))
+        if event.strikes > 1:
+            facts.append(texts["strikes"](event.strikes))
+        return facts
+    if event.kind is EventKind.EXIT_LOST:
+        return [texts["exit_lost_line"](event.prev_exit)]
     if event.kind is EventKind.RESTORED:
         return [_cause(event, texts)] if event.cause else []
     if event.kind is EventKind.CHRONIC:
@@ -259,6 +292,10 @@ def _line(event: Event, owners: dict[str, str], texts: dict, escape: Callable[[s
 def _section(event: Event) -> str:
     if event.kind is EventKind.DISABLED:
         return "would_disable" if event.observe else "disabled"
+    if event.kind is EventKind.SWITCHED:
+        return "would_switch" if event.observe else "switched"
+    if event.kind is EventKind.EXIT_LOST:
+        return "exit_lost"
     if event.kind is EventKind.RESTORED:
         return "would_restore" if event.observe else "restored"
     if event.kind is EventKind.DEAD:
@@ -269,7 +306,7 @@ def _section(event: Event) -> str:
 
 
 SECTION_ORDER = (
-    "disabled", "would_disable", "restored", "would_restore", "chronic",
+    "disabled", "would_disable", "switched", "would_switch", "exit_lost", "restored", "would_restore", "chronic",
     "dead", "would_die", "alive", "would_revive", "paused",
 )
 
@@ -382,6 +419,8 @@ def history_records(events: list[Event], owners: dict[str, str], lang: str) -> l
                 "cause": event.cause.value if event.cause else None,
                 "observe": event.observe,
                 "relays": list(event.relays),
+                "exit": event.exit,
+                "prev_exit": event.prev_exit,
             },
         ))
     return records

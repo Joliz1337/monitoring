@@ -15,7 +15,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.services.backend_quarantine import Event, EventKind, ReasonKind, RestoreCause  # noqa: E402
 from app.services.backend_quarantine_messages import (  # noqa: E402
+    ALERT_TYPES,
     MESSAGE_LIMIT,
+    SECTION_ORDER,
+    TEXTS,
+    _facts,
+    _section,
     format_digest,
     history_records,
     telegram_events,
@@ -170,6 +175,103 @@ class RestoredLineTests(unittest.TestCase):
 
     def test_other_causes_do_not_depend_on_the_reason(self):
         self.assertIn("вручную", text([restored(RestoreCause.MANUAL, reason_kind=ReasonKind.STALLED)]))
+
+
+RESERVE = "10.0.0.113"
+SECOND_RESERVE = "10.0.0.114"
+
+
+def switched(**fields) -> Event:
+    return disabled(**{"kind": EventKind.SWITCHED, "reason_kind": ReasonKind.NO_REPLY, "loss_pct": 100.0,
+                       "exit": RESERVE, "term_sec": 600, "sessions": 37, **fields})
+
+
+class ReserveExitTests(unittest.TestCase):
+    def test_switch_line(self):
+        message = text([switched()])
+        self.assertIn("Переведены на запасной адрес", message)
+        self.assertIn("не отвечает на проверку как клиент · переведён на запасной 10.0.0.113 · "
+                      "на основной вернётся, когда тот начнёт отвечать · соединений переведено: 37", message)
+
+    def test_switch_between_reserves_names_both(self):
+        message = text([switched(exit=SECOND_RESERVE, prev_exit=RESERVE, sessions=0)])
+        self.assertIn("запасной 10.0.0.113 не отвечает, переведён на 10.0.0.114", message)
+        self.assertNotIn("переведён на запасной 10.0.0.114", message)
+        self.assertNotIn("соединений", message)
+
+    def test_lost_reserve_line(self):
+        message = text([Event(EventKind.EXIT_LOST, 1, "msk-1", TARGET, prev_exit=RESERVE)])
+        self.assertIn("Запасной адрес тоже не отвечает", message)
+        self.assertIn("запасной 10.0.0.113 тоже не отвечает — сервер отключён", message)
+
+    def test_return_from_the_reserve(self):
+        message = text([restored(RestoreCause.CALM, reason_kind=ReasonKind.NO_REPLY, exit=RESERVE)])
+        self.assertIn("снова отвечает с основного адреса — возвращён", message)
+        self.assertNotIn("снова отвечает на проверку", message)
+
+    def test_return_from_the_reserve_by_hand_keeps_its_cause(self):
+        self.assertIn("вручную", text([restored(RestoreCause.MANUAL, exit=RESERVE)]))
+
+    def test_would_switch_goes_to_its_own_section(self):
+        message = text([switched(observe=True)])
+        self.assertIn("Перевёл бы на запасной адрес", message)
+        self.assertNotIn("<b>Переведены на запасной адрес</b>", message)
+
+    def test_sections_keep_a_fixed_order(self):
+        events = [restored(RestoreCause.CALM), Event(EventKind.EXIT_LOST, 1, "msk-1", TARGET, prev_exit=RESERVE),
+                  switched(), disabled()]
+        message = text(events)
+        order = [message.index(title) for title in
+                 ("Отключены", "Переведены на запасной адрес", "Запасной адрес тоже не отвечает", "Возвращены")]
+        self.assertEqual(order, sorted(order))
+
+    def test_dead_only_scope_keeps_switches_out_of_telegram(self):
+        events = [switched(), Event(EventKind.EXIT_LOST, 1, "msk-1", TARGET, prev_exit=RESERVE)]
+        self.assertEqual(telegram_events(events, NotifyScope.DEAD), [])
+        self.assertEqual(len(telegram_events(events, NotifyScope.ALL)), 2)
+
+    def test_english_texts_have_no_russian(self):
+        events = [switched(), switched(exit=SECOND_RESERVE, prev_exit=RESERVE), switched(observe=True),
+                  Event(EventKind.EXIT_LOST, 1, "msk-1", TARGET, prev_exit=RESERVE),
+                  restored(RestoreCause.CALM, exit=RESERVE)]
+        message = text(events, lang="en")
+        self.assertNotRegex(message, "[а-яА-ЯёЁ]")
+        for part in ("Moved to a reserve address", "Would move to a reserve address",
+                     "Reserve address does not answer either", "moved to reserve 10.0.0.113",
+                     "reserve 10.0.0.113 does not answer, moved to 10.0.0.114",
+                     "reserve 10.0.0.113 does not answer either — the server is disabled",
+                     "answers from the main address again — returned"):
+            self.assertIn(part, message)
+
+    def test_both_languages_have_the_same_keys(self):
+        self.assertEqual(TEXTS["ru"].keys(), TEXTS["en"].keys())
+
+    def test_history_record_of_a_switch(self):
+        [record] = history_records([switched(prev_exit=RESERVE)], OWNERS, "ru")
+        self.assertEqual((record.alert_type, record.severity), ("backend_switched", "warning"))
+        self.assertEqual((record.details["exit"], record.details["prev_exit"]), (RESERVE, RESERVE))
+
+    def test_history_record_of_a_lost_reserve(self):
+        [record] = history_records([Event(EventKind.EXIT_LOST, 1, "msk-1", TARGET, prev_exit=RESERVE)], OWNERS, "ru")
+        self.assertEqual((record.alert_type, record.severity), ("backend_exit_lost", "warning"))
+        self.assertEqual((record.details["exit"], record.details["prev_exit"]), (None, RESERVE))
+
+
+class EveryKindTests(unittest.TestCase):
+    """Новый вид события нельзя забыть молча: у него есть тип алерта, раздел и текст."""
+
+    def test_every_kind_is_covered(self):
+        for kind in EventKind:
+            with self.subTest(kind=kind):
+                event = Event(kind, 1, "msk-1", TARGET, cause=RestoreCause.CALM if kind is EventKind.RESTORED else None)
+                self.assertIn(kind, ALERT_TYPES)
+                self.assertIn(_section(event), SECTION_ORDER)
+                self.assertIn(_section(event), TEXTS["ru"])
+                facts = _facts(event, TEXTS["ru"])
+                self.assertTrue(facts)
+                if kind is not EventKind.RELAY_PAUSED:
+                    self.assertNotEqual(_section(event), "paused")
+                    self.assertNotIn(TEXTS["ru"]["paused_line"], facts)
 
 
 class OtherSectionTests(unittest.TestCase):
@@ -369,6 +471,7 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(record.details, {
             "target": TARGET, "owner": "nl-3", "reason": "loss", "loss_pct": 25.0, "downs": 0,
             "term_sec": 600, "sessions": 221, "strikes": 2, "cause": None, "observe": False, "relays": [],
+            "exit": None, "prev_exit": None,
         })
 
     def test_silent_server_in_history(self):
