@@ -17,12 +17,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Optional
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.services import haproxy_quarantine as quarantine_module  # noqa: E402
-from app.services.haproxy_quarantine import Quarantine, SkipReason  # noqa: E402
+from app.services.haproxy_quarantine import Quarantine, ReserveRow, ReserveSkipped, SkipReason  # noqa: E402
+from app.services.haproxy_reserve_rows import AddFailure  # noqa: E402
 from app.services.haproxy_runtime_weights import SocketPermissionError  # noqa: E402
 
 LB = "backend_tcp_lb"
@@ -31,6 +33,9 @@ A = ("10.0.0.1", 443)
 B = ("10.0.0.2", 443)
 C = ("10.0.0.3", 443)
 TTL = 180
+EXIT = "10.0.0.113"
+RSV = f"srv1_rsv_{EXIT}"
+REGISTERED = "New server registered."
 
 
 def server(name: str, target: tuple[str, int], status: str = "UP", weight: int = 1,
@@ -54,6 +59,9 @@ class FakeHAProxy:
         self.proxies = [{"name": name, "servers": servers} for name, servers in proxies]
         self.commands: list[str] = []
         self.replies: dict[str, str] = {}
+        # Ответ на add server; по имени правила — для правила, которое строку не принимает
+        self.add_reply = REGISTERED
+        self.add_replies: dict[str, str] = {}
         self.broken: bool = False
         self.reads = 0
 
@@ -69,27 +77,59 @@ class FakeHAProxy:
         self.commands.append(command)
         if command in self.replies:
             return self.replies[command]
-        state = re.fullmatch(r"set server (\S+)/(\S+) state (maint|ready)", command)
+        added = re.fullmatch(r"add server (\S+)/(\S+) (\S+)(.*)", command)
+        if added:
+            return self.add_server(added[1], added[2], added[3], added[4].split())
+        backend, name = re.search(r" (\S+)/(\S+)", command).groups()
+        row = self.row(backend, name)
+        if row is None:
+            return "No such server.\n"
+        state = re.fullmatch(r"set server \S+ state (maint|ready)", command)
         if state:
-            self.row(state[1], state[2])["status"] = "MAINT" if state[3] == "maint" else "UP"
-        dropped = re.fullmatch(r"shutdown sessions server (\S+)/(\S+)", command)
-        if dropped:
-            self.row(dropped[1], dropped[2])["scur"] = 0
+            row["status"] = "MAINT" if state[1] == "maint" else "UP"
+        weight = re.fullmatch(r"set server \S+ weight (\d+)", command)
+        if weight:
+            row["weight"] = int(weight[1])
+        if command.startswith("shutdown sessions server "):
+            row["scur"] = 0
+        if command.startswith("del server "):
+            return self.del_server(backend, row)
         return "\n"
 
-    def row(self, backend: str, name: str) -> dict:
-        proxy = next(p for p in self.proxies if p["name"] == backend)
-        return next(s for s in proxy["servers"] if s["name"] == name)
+    def add_server(self, backend: str, name: str, addr: str, options: list[str]) -> str:
+        reply = self.add_replies.get(backend, self.add_reply)
+        if reply == REGISTERED:
+            ip, port = addr.rsplit(":", 1)
+            weight = int(options[options.index("weight") + 1]) if "weight" in options else 1
+            row = server(name, (ip, int(port)), status="MAINT", weight=weight)
+            self.proxy(backend)["servers"].append({**row, "dynamic": True})
+        return reply
+
+    def del_server(self, backend: str, row: dict) -> str:
+        if row["scur"] > 0:
+            return "Server still has connections attached to it, cannot remove it."
+        self.proxy(backend)["servers"].remove(row)
+        return "Server deleted."
+
+    def proxy(self, backend: str) -> dict:
+        return next(p for p in self.proxies if p["name"] == backend)
+
+    def row(self, backend: str, name: str) -> Optional[dict]:
+        return next((s for s in self.proxy(backend)["servers"] if s["name"] == name), None)
 
     def reload(self) -> None:
-        """Новый воркер: всё, что переводили командами, снова в работе."""
+        """Новый воркер: строк из add server нет, всё, что переводили командами, снова в работе."""
         for proxy in self.proxies:
+            proxy["servers"] = [row for row in proxy["servers"] if not row.get("dynamic")]
             for row in proxy["servers"]:
                 if row["status"] == "MAINT" and not row.get("disabled_in_config"):
                     row["status"] = "UP"
 
 
 class QuarantineTestCase(unittest.TestCase):
+    config = ""
+    local_ips: tuple[str, ...] = ()
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -109,10 +149,13 @@ class QuarantineTestCase(unittest.TestCase):
         return Quarantine(
             self.haproxy.run, self.haproxy.read, self.state_path, clock=self.clock,
             on_maint=self.maint_rows.append, on_release=self.released.append,
+            read_config=lambda: self.config, local_ips=lambda: self.local_ips,
         )
 
-    def apply(self, *targets, share: int = 50, drop: bool = True, dead=()):
-        return self.quarantine.apply(list(targets), TTL, share, drop, frozenset(dead))
+    def apply(self, *targets, share: int = 50, drop: bool = True, dead=(), exits=None):
+        # Без exits — вызов, как до запасных строк: он должен работать по-прежнему
+        reserve = {} if exits is None else {"exits": exits}
+        return self.quarantine.apply(list(targets), TTL, share, drop, frozenset(dead), **reserve)
 
     def status(self, name: str, backend: str = LB) -> str:
         return self.haproxy.row(backend, name)["status"]
@@ -565,6 +608,179 @@ class RestartTests(QuarantineTestCase):
         with self.assertLogs("app.services.haproxy_quarantine", level="ERROR"):
             quarantine = self.make_quarantine()
         self.assertEqual(quarantine.quarantined_rows(), frozenset())
+
+
+class ReserveExitTests(QuarantineTestCase):
+    """LB: srv1 → A, srv2 → B."""
+    config = (f"backend {LB}\n    server srv1 10.0.0.1:443 check inter 5s fall 3 rise 2 source 10.0.0.97\n"
+              f"    server srv2 10.0.0.2:443 check\n")
+    local_ips = ("10.0.0.97", EXIT, "10.0.0.114")
+
+    def make_haproxy(self) -> FakeHAProxy:
+        return FakeHAProxy((LB, [server("srv1", A, scur=7), server("srv2", B, scur=5)]))
+
+    def switch(self, **kwargs):
+        return self.apply(A, dead=(A,), exits={A: EXIT}, **kwargs)
+
+    def test_reserve_row_is_ready_before_the_main_row_leaves(self):
+        result = self.switch()[0]
+        self.assertEqual(self.haproxy.commands, [
+            f"add server {LB}/{RSV} 10.0.0.1:443 check inter 5s fall 3 rise 2 source {EXIT}",
+            f"enable health {LB}/{RSV}",
+            f"set server {LB}/{RSV} weight 1",
+            f"set server {LB}/{RSV} state ready",
+            f"set server {LB}/srv1 state maint",
+            f"shutdown sessions server {LB}/srv1",
+        ])
+        self.assertEqual(result.reserve, [ReserveRow(LB, RSV, EXIT)])
+        self.assertEqual(self.quarantine.reserve_exits(), {A: EXIT})
+
+    def test_address_missing_on_the_node_is_not_tried(self):
+        self.local_ips = ("10.0.0.97",)
+        result = self.switch()[0]
+        self.assertEqual(result.reserve_skipped, [ReserveSkipped(LB, AddFailure.NO_ADDRESS)])
+        self.assertFalse(any(c.startswith("add server") for c in self.haproxy.commands))
+        self.assertEqual(self.status("srv1"), "MAINT")
+
+    def test_haproxy_refusal_is_reported_and_the_server_is_still_disabled(self):
+        self.haproxy.add_reply = "Backend must use a dynamic load balancing to support dynamic servers."
+        result = self.switch()[0]
+        self.assertEqual(result.reserve_skipped, [ReserveSkipped(LB, AddFailure.STATIC_BALANCE)])
+        self.assertEqual((result.reserve, self.status("srv1")), ([], "MAINT"))
+
+    def test_server_missing_from_the_config_on_disk_is_an_error(self):
+        self.config = f"backend {LB}\n    server srv2 10.0.0.2:443 check\n"
+        with self.assertLogs("app.services.haproxy_quarantine", level="WARNING"):
+            result = self.switch()[0]
+        self.assertEqual(result.reserve_skipped, [ReserveSkipped(LB, AddFailure.ERROR)])
+        self.assertEqual(self.status("srv1"), "MAINT")
+
+    def test_reserve_row_that_did_not_come_up_is_removed(self):
+        self.haproxy.replies[f"set server {LB}/{RSV} state ready"] = "No such server.\n"
+        result = self.switch()[0]
+        self.assertEqual((result.reserve, result.reserve_skipped), ([], [ReserveSkipped(LB, AddFailure.ERROR)]))
+        self.assertIsNone(self.haproxy.row(LB, RSV))
+        self.assertEqual(self.quarantine.reserve_exits(), {})
+
+    def test_weight_of_the_main_row_is_copied(self):
+        self.haproxy.row(LB, "srv1")["weight"] = 7
+        self.switch()
+        self.assertIn(f"set server {LB}/{RSV} weight 7", self.haproxy.commands)
+
+    def test_second_apply_adds_nothing(self):
+        self.switch()
+        self.haproxy.commands.clear()
+        self.switch()
+        self.assertEqual(self.haproxy.commands, [])
+
+    def test_return_leaves_sessions_on_the_reserve_row_alone(self):
+        self.switch()
+        self.haproxy.row(LB, RSV)["scur"] = 2
+        self.haproxy.commands.clear()
+        self.apply()
+        self.assertEqual(self.haproxy.commands, [
+            f"set server {LB}/srv1 state ready", f"set server {LB}/{RSV} state maint", f"del server {LB}/{RSV}",
+        ])
+        self.assertEqual(self.status(RSV), "MAINT")          # del отказал: соединения живы
+        self.haproxy.row(LB, RSV)["scur"] = 0
+        self.quarantine.reconcile()
+        self.assertIsNone(self.haproxy.row(LB, RSV))
+        self.assertEqual(self.quarantine.reserve_exits(), {})
+
+    def test_changed_exit_closes_sessions_on_the_old_reserve_row(self):
+        self.switch()
+        self.haproxy.commands.clear()
+        self.apply(A, dead=(A,), exits={A: "10.0.0.114"})
+        self.assertIn(f"shutdown sessions server {LB}/{RSV}", self.haproxy.commands)
+        self.assertEqual(self.status("srv1_rsv_10.0.0.114"), "UP")
+        self.assertEqual(self.quarantine.reserve_exits(), {A: "10.0.0.114"})
+
+    def test_withdrawn_exit_closes_the_reserve_row_and_keeps_the_server_disabled(self):
+        self.switch()
+        self.apply(A, dead=(A,))
+        self.assertIn(f"shutdown sessions server {LB}/{RSV}", self.haproxy.commands)
+        self.assertEqual(self.status("srv1"), "MAINT")
+
+    def test_reload_brings_the_reserve_row_back(self):
+        self.switch()
+        self.haproxy.reload()
+        self.haproxy.commands.clear()
+        self.quarantine.reconcile()
+        self.assertEqual((self.status(RSV), self.status("srv1")), ("UP", "MAINT"))
+
+    def test_ttl_expiry_returns_to_the_main_row(self):
+        self.switch()
+        self.clock.now += TTL + 1
+        self.quarantine.reconcile()
+        self.assertEqual(self.status("srv1"), "UP")
+        self.assertIsNone(self.haproxy.row(LB, RSV))
+
+    def test_reserve_row_is_a_live_server_for_other_addresses(self):
+        self.switch()
+        result = self.apply(A, B, dead=(A,), exits={A: EXIT}, share=100)[1]
+        self.assertEqual(result.skipped, [])                 # не last_server: запасная строка в работе
+
+    def test_reserve_row_is_not_disabled_as_a_row_of_its_address(self):
+        self.switch()
+        self.switch()
+        self.assertEqual(self.status(RSV), "UP")
+
+    def test_no_reserve_row_for_a_server_someone_switched_off(self):
+        self.haproxy.row(LB, "srv1")["status"] = "MAINT"
+        result = self.switch()[0]
+        self.assertEqual((result.reserve, result.reserve_skipped), ([], []))
+        self.assertFalse(any(c.startswith("add server") for c in self.haproxy.commands))
+
+    def test_reserve_row_goes_when_the_main_row_moved_to_another_address(self):
+        self.switch()
+        self.haproxy.row(LB, "srv1")["addr"] = "10.0.0.9:443"
+        self.quarantine.reconcile()
+        self.assertIsNone(self.haproxy.row(LB, RSV))
+
+    def test_reserve_row_leaves_when_its_address_left_the_node(self):
+        self.switch()
+        self.local_ips = ("10.0.0.97",)
+        result = self.switch()[0]
+        self.assertEqual(result.reserve_skipped, [ReserveSkipped(LB, AddFailure.NO_ADDRESS)])
+        row = self.haproxy.row(LB, RSV)
+        self.assertTrue(row is None or row["status"] == "MAINT")
+        self.assertEqual(self.quarantine.reserve_exits(), {})
+
+    def test_unknown_reserve_rows_are_cleaned_up(self):
+        self.haproxy.run(f"add server {LB}/srv2_rsv_10.0.0.114 10.0.0.2:443")
+        self.haproxy.run(f"set server {LB}/srv2_rsv_10.0.0.114 state ready")
+        self.switch()
+        self.assertIsNone(self.haproxy.row(LB, "srv2_rsv_10.0.0.114"))
+
+    def test_state_survives_an_agent_restart(self):
+        self.switch()
+        self.quarantine = self.make_quarantine()
+        self.assertEqual(self.quarantine.reserve_exits(), {A: EXIT})
+        self.haproxy.commands.clear()
+        self.quarantine.reconcile()
+        self.assertEqual(self.haproxy.commands, [])
+
+    def test_state_file_of_an_older_agent_loads(self):
+        self.state_path.write_text(json.dumps({
+            "max_share_pct": 50, "drop_sessions": True, "owned": [],
+            "leases": [{"ip": A[0], "port": A[1], "deadline": self.clock.now + 60, "dead": True}],
+        }), encoding="utf-8")
+        self.assertEqual(self.make_quarantine().reserve_exits(), {})
+
+
+class ReserveExitTwoRulesTests(QuarantineTestCase):
+    """Сервер в двух правилах: LB строку принимает, OTHER (balance source) — нет."""
+    config = (f"backend {LB}\n    server srv1 10.0.0.1:443 check\n"
+              f"backend {OTHER}\n    server srv1 10.0.0.1:443 check\n")
+    local_ips = (EXIT,)
+    make_haproxy = ApplyTests.make_haproxy
+
+    def test_reserve_row_in_one_rule_and_refusal_in_another(self):
+        self.haproxy.add_replies = {OTHER: "Backend must use a dynamic load balancing to support dynamic servers."}
+        result = self.apply(A, dead=(A,), exits={A: EXIT})[0]
+        self.assertEqual(result.reserve, [ReserveRow(LB, RSV, EXIT)])
+        self.assertEqual(result.reserve_skipped, [ReserveSkipped(OTHER, AddFailure.STATIC_BALANCE)])
+        self.assertEqual((self.status("srv1", OTHER), self.status(RSV)), ("MAINT", "UP"))
 
 
 if __name__ == "__main__":
