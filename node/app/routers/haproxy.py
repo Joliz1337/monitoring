@@ -35,6 +35,8 @@ from app.models.haproxy import (
     HAProxyValidateResponse,
     QuarantineAppliedRow,
     QuarantineRequest,
+    QuarantineReserveRow,
+    QuarantineReserveSkipped,
     QuarantineResponse,
     QuarantineSkippedBackend,
     QuarantineTargetResult,
@@ -44,6 +46,7 @@ from app.models.haproxy import (
 )
 from app.services.haproxy_manager import HAProxyRule, StatsSocketUnavailableError, get_haproxy_manager
 from app.services.haproxy_quarantine import get_quarantine
+from app.services.haproxy_reserve_rows import parse_reserve_row
 from app.services.haproxy_runtime_weights import SocketPermissionError, WeightItem, get_runtime_weights
 from app.models.haproxy import BackendServerModel, BalancerOptionsModel
 from app.services.firewall_manager import get_firewall_manager
@@ -115,6 +118,8 @@ async def get_haproxy_stats():
     for proxy in stats.proxies:
         for server in proxy.servers:
             server.quarantined = (proxy.name, server.name) in quarantined
+            reserve = parse_reserve_row(server.name)
+            server.reserve_exit = reserve[1] if reserve else None
     return get_loss_probe().annotate_haproxy(stats)
 
 
@@ -139,9 +144,11 @@ async def set_quarantine(request: QuarantineRequest):
     """Адреса, выведенные панелью из балансировки: полный список релея, на лету, с ограниченным сроком"""
     targets = [(target.ip, target.port) for target in request.targets]
     dead = frozenset((target.ip, target.port) for target in request.targets if target.dead)
+    exits = {(target.ip, target.port): target.exit for target in request.targets if target.exit}
     try:
         results = await asyncio.to_thread(
             get_quarantine().apply, targets, request.ttl_seconds, request.max_share_pct, request.drop_sessions, dead,
+            exits,
         )
     except SocketPermissionError:
         raise HTTPException(status_code=409, detail="HAProxy stats socket is not admin level")
@@ -155,6 +162,10 @@ async def set_quarantine(request: QuarantineRequest):
                      for row in result.applied],
             skipped=[QuarantineSkippedBackend(backend=skip.backend, reason=skip.reason.value)
                      for skip in result.skipped],
+            reserve=[QuarantineReserveRow(backend=row.backend, server=row.server, exit=row.exit_ip)
+                     for row in result.reserve],
+            reserve_skipped=[QuarantineReserveSkipped(backend=skip.backend, reason=skip.reason.value)
+                             for skip in result.reserve_skipped],
         )
         for result in results
     ])

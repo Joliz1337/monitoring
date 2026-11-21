@@ -22,7 +22,10 @@ from app.capabilities import parse_capabilities  # noqa: E402
 from app.models.haproxy import QuarantineRequest  # noqa: E402
 from app.routers import haproxy as haproxy_router  # noqa: E402
 from app.services.haproxy_manager import StatsSocketUnavailableError  # noqa: E402
-from app.services.haproxy_quarantine import AppliedRow, SkippedBackend, SkipReason, TargetResult  # noqa: E402
+from app.services.haproxy_quarantine import (  # noqa: E402
+    AppliedRow, ReserveRow, ReserveSkipped, SkippedBackend, SkipReason, TargetResult,
+)
+from app.services.haproxy_reserve_rows import AddFailure  # noqa: E402
 from app.services.haproxy_runtime_weights import SocketPermissionError  # noqa: E402
 
 PATH = "/api/haproxy/runtime/quarantine"
@@ -63,6 +66,19 @@ class RequestModelTests(unittest.TestCase):
         self.assertFalse(QuarantineRequest(**body()).targets[0].dead)
 
 
+class ExitFieldTests(unittest.TestCase):
+    def test_exit_without_dead_is_rejected(self):
+        with self.assertRaises(ValidationError):
+            QuarantineRequest(targets=[{"ip": "10.0.0.1", "port": 443, "exit": "10.0.0.113"}],
+                              ttl_seconds=180, max_share_pct=50)
+
+    def test_exit_must_be_an_ipv4(self):
+        for bad in ("host", "::1", "10.0.0.113:80"):
+            with self.subTest(exit=bad), self.assertRaises(ValidationError):
+                QuarantineRequest(targets=[{"ip": "10.0.0.1", "port": 443, "dead": True, "exit": bad}],
+                                  ttl_seconds=180, max_share_pct=50)
+
+
 class RouteTests(unittest.TestCase):
     def call(self, quarantine: mock.Mock, **overrides):
         request = QuarantineRequest(**body(**overrides))
@@ -78,11 +94,12 @@ class RouteTests(unittest.TestCase):
         quarantine = mock.Mock(apply=mock.Mock(return_value=[result]))
         response = self.call(quarantine, drop_sessions=False)
 
-        quarantine.apply.assert_called_once_with([("10.0.0.5", 443)], 180, 50, False, frozenset())
+        quarantine.apply.assert_called_once_with([("10.0.0.5", 443)], 180, 50, False, frozenset(), {})
         self.assertEqual(response.model_dump(), {"results": [{
             "ip": "10.0.0.5", "port": 443, "found": True,
             "applied": [{"backend": "backend_tcp_lb", "server": "srv1", "sessions": 7}],
             "skipped": [{"backend": "backend_tcp_other", "reason": "last_server"}],
+            "reserve": [], "reserve_skipped": [],
         }]})
 
     def test_dead_marks_reach_the_manager(self):
@@ -95,8 +112,38 @@ class RouteTests(unittest.TestCase):
             asyncio.run(haproxy_router.set_quarantine(request))
 
         quarantine.apply.assert_called_once_with(
-            [("10.0.0.5", 443), ("10.0.0.6", 443)], 180, 50, True, frozenset({("10.0.0.5", 443)}),
+            [("10.0.0.5", 443), ("10.0.0.6", 443)], 180, 50, True, frozenset({("10.0.0.5", 443)}), {},
         )
+
+    def test_exit_reaches_the_manager(self):
+        request = QuarantineRequest(
+            targets=[{"ip": "10.0.0.1", "port": 443, "dead": True, "exit": "10.0.0.113"}],
+            ttl_seconds=180, max_share_pct=50,
+        )
+        quarantine = mock.Mock(apply=mock.Mock(return_value=[]))
+        with mock.patch.object(haproxy_router, "get_quarantine", return_value=quarantine):
+            asyncio.run(haproxy_router.set_quarantine(request))
+
+        self.assertEqual(quarantine.apply.call_args.args[5], {("10.0.0.1", 443): "10.0.0.113"})
+
+    def test_answer_lists_reserve_rows_and_refusals(self):
+        result = TargetResult(
+            "10.0.0.1", 443, True, applied=[], skipped=[],
+            reserve=[ReserveRow("backend_tcp_lb", "srv1_rsv_10.0.0.113", "10.0.0.113")],
+            reserve_skipped=[ReserveSkipped("backend_tcp_other", AddFailure.STATIC_BALANCE)],
+        )
+        response = self.call(mock.Mock(apply=mock.Mock(return_value=[result])))
+
+        dumped = response.model_dump()["results"][0]
+        self.assertEqual(dumped["reserve"], [
+            {"backend": "backend_tcp_lb", "server": "srv1_rsv_10.0.0.113", "exit": "10.0.0.113"}])
+        self.assertEqual(dumped["reserve_skipped"], [{"backend": "backend_tcp_other", "reason": "static_balance"}])
+
+    def test_old_request_without_exit_still_works(self):
+        result = TargetResult("10.0.0.5", 443, True, applied=[], skipped=[])
+        response = self.call(mock.Mock(apply=mock.Mock(return_value=[result])))
+        self.assertEqual(response.results[0].reserve, [])
+        self.assertEqual(response.results[0].reserve_skipped, [])
 
     def test_missing_socket_is_503_not_an_empty_answer(self):
         for error in (StatsSocketUnavailableError("no socket"), OSError("socket is gone"), TimeoutError()):
@@ -142,6 +189,24 @@ class StatsMarkTests(unittest.TestCase):
         # srv2 в обслуживании по чужой воле (disabled в конфиге) — метки нет
         self.assertEqual((ours.quarantined, manual.quarantined), (True, False))
         self.assertNotIn("quarantined", STATS_DICT["proxies"][0]["servers"][0])
+
+
+    def test_stats_mark_the_reserve_row(self):
+        stats = {"available": True, "proxies": [{
+            "name": "backend_tcp_lb",
+            "servers": [
+                {"name": "srv1", "kind": "server", "status": "UP", "addr": "10.0.0.5:443"},
+                {"name": "srv1_rsv_10.0.0.113", "kind": "server", "status": "UP", "addr": "10.0.0.5:443"},
+            ],
+        }]}
+        manager = mock.Mock(get_stats=mock.Mock(return_value=stats))
+        probe = mock.Mock(annotate_haproxy=lambda value: value)
+        quarantine = mock.Mock(quarantined_rows=mock.Mock(return_value=frozenset()))
+        with mock.patch.object(haproxy_router, "get_haproxy_manager", return_value=manager),                 mock.patch.object(haproxy_router, "get_loss_probe", return_value=probe),                 mock.patch.object(haproxy_router, "get_quarantine", return_value=quarantine):
+            response = asyncio.run(haproxy_router.get_haproxy_stats())
+
+        main, reserve = response.proxies[0].servers
+        self.assertEqual((main.reserve_exit, reserve.reserve_exit), (None, "10.0.0.113"))
 
 
 if __name__ == "__main__":

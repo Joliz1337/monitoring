@@ -1,8 +1,9 @@
 """Pydantic models for HAProxy API"""
 
+import ipaddress
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.models.loss_probe import ProbeStats, TargetRequest
 
@@ -337,6 +338,7 @@ class HAProxyStatRow(BaseModel):
     chkdown: Optional[int] = None  # переходов UP→DOWN с запуска воркера
     probe: Optional[ProbeStats] = None  # потери до addr, только у серверов
     quarantined: bool = False  # в обслуживание сервер перевела панель (автоотключение)
+    reserve_exit: Optional[str] = None  # запасная строка: выходной адрес из её имени
 
 
 class HAProxyProxyStats(BaseModel):
@@ -402,6 +404,21 @@ class QuarantineTarget(TargetRequest):
     # Сервер не отвечает на проверку «как клиент» — не работает наверняка: выводится сверх
     # max_share_pct и даже последним в backend
     dead: bool = False
+    # Другой адрес релея, с которого идти к этому серверу; только для мёртвых — живому он не нужен
+    exit: Optional[str] = None
+
+    @field_validator("exit")
+    @classmethod
+    def _exit_is_ipv4(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return str(ipaddress.IPv4Address(value))
+
+    @model_validator(mode="after")
+    def _exit_only_for_dead(self) -> "QuarantineTarget":
+        if self.exit is not None and not self.dead:
+            raise ValueError("exit is allowed only together with dead")
+        return self
 
 
 class QuarantineRequest(BaseModel):
@@ -426,6 +443,17 @@ class QuarantineSkippedBackend(BaseModel):
     reason: str  # last_server | share_limit | manual_maint | error
 
 
+class QuarantineReserveRow(BaseModel):
+    backend: str
+    server: str
+    exit: str
+
+
+class QuarantineReserveSkipped(BaseModel):
+    backend: str
+    reason: str  # AddFailure: no_address | static_balance | unsupported | error
+
+
 class QuarantineTargetResult(BaseModel):
     ip: str
     port: int
@@ -433,6 +461,8 @@ class QuarantineTargetResult(BaseModel):
     found: bool
     applied: list[QuarantineAppliedRow]
     skipped: list[QuarantineSkippedBackend]
+    reserve: list[QuarantineReserveRow] = []
+    reserve_skipped: list[QuarantineReserveSkipped] = []
 
 
 class QuarantineResponse(BaseModel):
