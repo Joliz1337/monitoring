@@ -616,10 +616,10 @@ class QuarantineTracker:
     def _step_active(self, item: _Observed, pair: Pair, policy: QuarantinePolicy, now: float) -> list[Event]:
         self._note_dead(item, pair, policy, now)
         reading = item.reading
-        exit_gone = pair.exit is not None and bool(reading.reserve) and _find_way(reading, pair.exit) is None
-        if exit_gone and reading.answers is True:
-            # Запасной ушёл из замера (адрес убрали с релея или он стал выходным адресом правила),
-            # а с выходных адресов сервер отвечает: держать отвечающий сервер отключённым нельзя
+        if pair.exit is not None and reading.answers is True and _exit_failed(reading, pair.exit):
+            # Запасной умер или ушёл из замера (адрес убрали с релея, он стал выходным адресом
+            # правила), а с выходных адресов сервер отвечает: держать отвечающий сервер
+            # отключённым до затишья нельзя
             return self._restore(pair, RestoreCause.CALM, now)
         self._watch_dead_exits(reading, pair, policy, now)
         events = self._follow_exit(item, pair, policy, now)
@@ -667,15 +667,18 @@ class QuarantineTracker:
         """Запасной умер — следующий годный (выключатель выключен — никакой) или обычное
         отключение. Пока текущий работает, на другой пара не переходит, даже на лучший:
         переключение — это обрыв соединений. Пара без запасного переводится, когда
-        условия перевода выполнились позже решения."""
+        условия перевода выполнились позже решения, по какой бы причине она ни была решена."""
         if pair.exit is not None and _exit_failed(item.reading, pair.exit):
             pair.exit_dead[pair.exit] = None
             fit = fit_exits(item.reading, pair, item.mode, policy) if policy.reserve_exit else []
             pair.exit, pair.exit_active = (fit[0] if fit else None), False
-        elif pair.exit is None and pair.reason_kind is ReasonKind.NO_REPLY:
+        elif pair.exit is None:
             fit = self._switch_exits(item, pair, policy, now)
             if fit:
-                pair.exit, pair.exit_active = fit[0], False
+                # Молчание всё удержание по счёту, который пауза не сбрасывает, — мёртв наверняка.
+                # На паузе _note_dead этого не увидит: его таймер она стирает каждый цикл
+                pair.exit, pair.exit_active, pair.reason_kind = fit[0], False, ReasonKind.NO_REPLY
+                self._stalled.pop(item.key, None)
         return self._exit_news(pair, now)
 
     def _exit_news(self, pair: Pair, now: float) -> list[Event]:
@@ -766,7 +769,9 @@ class QuarantineTracker:
         pair.node, pair.missing, pair.guard_reported = {}, 0, False
         pair.exit = pair.exit_reported = pair.exit_refused = None
         pair.exit_active, pair.exit_dead = False, {}
-        # Молчание проверки, замеченное у закрытой записи, новому решению удержание не сокращает
+        # Таймеры обычного решения у закрытой записи сбрасываются: замеченное до закрытия молчание
+        # новому отключению удержание не сокращает. Счёт молчания для перевода (_silent_since)
+        # остаётся намеренно: закрытая паузой пара переводится, как только он наберётся
         self._forget_timers((pair.relay_id, pair.target))
 
     def _close_silent(self, seen: set[PairKey], now: float) -> None:

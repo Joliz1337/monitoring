@@ -28,6 +28,7 @@ from app.services.backend_quarantine import (  # noqa: E402
 )
 from app.services.loss_alerts import MIN_SAMPLES  # noqa: E402
 from app.services.loss_registry import (  # noqa: E402
+    STALE_AFTER_SEC,
     ExcludedTarget,
     LossReading,
     LossRegistry,
@@ -1198,6 +1199,16 @@ class ReserveExitTests(TrackerTestCase):
         self.assertEqual([(e.kind, e.cause, e.exit) for e in events], [(EventKind.RESTORED, RestoreCause.CALM, EXIT)])
         self.assertEqual(self.state(), PairState.IDLE)
 
+    def test_dead_reserve_while_main_answers_returns_at_once(self):
+        for dead in (way(answers=False, active=True), way(active=True, stalled=True)):
+            with self.subTest(dead=dead):
+                self.setUp()
+                self.switch()
+                events = self.step(snap(reading(answers=True, reserve=(dead,))))
+                self.assertEqual([(e.kind, e.cause, e.exit) for e in events],
+                                 [(EventKind.RESTORED, RestoreCause.CALM, EXIT)])
+                self.assertEqual((self.state(), self.pair().hold_until), (PairState.IDLE, self.now + STALE_AFTER_SEC))
+
     def test_return_to_the_main_address_follows_the_calm_rules(self):
         self.switch()
         back = snap(reading(answers=True, reserve=(way(active=True),)))
@@ -1323,6 +1334,32 @@ class ReserveExitRelayTroubleTests(TrackerTestCase):
             self.answer(node_answer(target=f"{ip}:443", reserve=(EXIT,)))
         self.step(self.relay(way(active=True)), advance=POLICY.sustained_sec)
         self.assertEqual(self.tracker.paused_relays(), {})
+
+    def test_servers_on_the_reserve_stay_out_of_the_bad_share_without_a_fit_reserve(self):
+        # Сервер уже на запасном: потери до запасного или пропавший из замера список его не делают плохим
+        for ways in ((), (way(loss=30.0, active=True),)):
+            with self.subTest(ways=ways):
+                self.setUp()
+                self.step(self.relay(way()))
+                self.step(self.relay(way()), advance=POLICY.sustained_sec)
+                for ip in self.IPS:
+                    self.answer(node_answer(target=f"{ip}:443", reserve=(EXIT,)))
+                self.step(self.relay(*ways), advance=POLICY.sustained_sec)
+                self.assertEqual(self.tracker.paused_relays(), {})
+                self.assertEqual(len(self.tracker.reserve_pairs()), len(self.IPS))
+
+    def test_pair_disabled_for_loss_is_switched_during_the_pause(self):
+        others = [f"10.0.0.{n}" for n in range(6, 10)]
+        lossy = snap(reading(60.0), *(reading(ip=ip) for ip in others))
+        self.step(lossy)
+        self.step(lossy, advance=POLICY.sustained_sec)
+        self.answer(node_answer())
+        trouble = snap(silent(way()), *(silent(ip=ip) for ip in others[:3]), reading(ip=others[3]))
+        self.assertEqual(kinds(self.step(trouble)), [EventKind.RELAY_PAUSED])
+        self.step(trouble, advance=POLICY.sustained_sec)
+        self.assertIn(RELAY, self.tracker.paused_relays())
+        pair = self.tracker.pairs[(RELAY, TARGET)]
+        self.assertEqual((pair.exit, pair.reason_kind), (EXIT, ReasonKind.NO_REPLY))
 
     def test_pause_keeps_a_pair_waiting_for_the_node_with_its_exit(self):
         target = f"{self.IPS[0]}:443"
