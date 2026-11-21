@@ -301,33 +301,46 @@ class SweepTests(RemovedRowsTestCase):
             self.assertEqual(self.rows.tick(), [(LB, "srv2")])
 
     def test_other_refusal_past_the_hour_does_not_shut_sessions(self):
-        # Reload применения успел вернуть имя в работу новому процессу: его соединения — не наши
+        # Строку вернули в работу руками (или ручной reload): её соединения — не повод
         self.hour_passed_with_sessions()
         self.haproxy.answers[DELETE] = "Only servers in maintenance mode can be deleted.\n"
-        self.assertEqual(self.rows.tick(), [])
+        with self.assertLogs(removed_module.logger, "WARNING"):
+            self.assertEqual(self.rows.tick(), [])
         self.assertNotIn(SHUTDOWN, self.haproxy.commands)
         del self.haproxy.answers[DELETE]
         self.haproxy.row(LB, "srv2")["scur"] = 0
         self.assertEqual(self.rows.tick(), [(LB, "srv2")])
 
-    def test_apply_started_mid_pass_stops_it_before_the_next_command(self):
-        # Запись нового файла стирает знание о загруженном конфиге до проверки и reload
-        for changed in (None, CONFIG + "# правка\n"):
-            with self.subTest(changed=changed):
-                haproxy = relay_rows()
-                haproxy.add(LB, "srv3", "MAINT", "10.0.0.3:443")
-                source = {"config": CONFIG}
+    def test_unexpected_refusal_is_logged_once_per_row(self):
+        self.haproxy.answers[DELETE] = "Permission denied\n"
+        with self.assertLogs(removed_module.logger, "WARNING") as logs:
+            self.assertEqual(self.rows.tick(), [])
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn(f"{LB}/srv2", logs.output[0])
+        self.assertIn("Permission denied", logs.output[0])
+        with self.assertNoLogs(removed_module.logger, "WARNING"):
+            self.assertEqual(self.rows.tick(), [])
+        del self.haproxy.answers[DELETE]
+        self.assertEqual(self.rows.tick(), [(LB, "srv2")])
 
-                def run(command: str) -> str:
-                    reply = haproxy.run(command)
-                    source["config"] = changed
-                    return reply
+    def test_refusal_while_connections_live_is_not_logged(self):
+        self.haproxy.row(LB, "srv2")["scur"] = 3
+        with self.assertNoLogs(removed_module.logger, "WARNING"):
+            self.assertEqual(self.rows.tick(), [])
+            self.assertEqual(self.rows.tick(), [])
 
-                rows = RemovedRows(run, haproxy.read, lambda: source["config"], Clock())
-                self.assertEqual(rows.tick(), [(LB, "srv2")])
-                self.assertEqual(haproxy.commands, [DELETE])
-                source["config"] = changed or CONFIG
-                self.assertEqual(rows.tick(), [(LB, "srv3")])
+    def test_config_is_read_once_per_pass(self):
+        # Под замком изменения конфига применение посреди прохода не начнётся: перечитывать незачем
+        self.haproxy.add(LB, "srv3", "MAINT", "10.0.0.3:443")
+        reads = []
+
+        def read_config() -> str:
+            reads.append(True)
+            return CONFIG
+
+        self.rows = RemovedRows(self.haproxy.run, self.haproxy.read, read_config, self.clock)
+        self.assertEqual(self.rows.tick(), [(LB, "srv2"), (LB, "srv3")])
+        self.assertEqual(len(reads), 1)
 
     def test_request_during_the_config_read_survives_the_pass(self):
         del self.haproxy.rows[(LB, "srv2")]
@@ -444,7 +457,7 @@ class SingletonTests(unittest.IsolatedAsyncioTestCase):
     def test_sweep_runs_inside_the_config_lock_against_the_config_haproxy_is_known_to_run(self):
         self.assertEqual(get_removed_rows().tick(), [(LB, "srv2")])
         self.assertEqual(self.settled, [("enter", 0), ("exit", 1)])
-        self.manager.loaded_config.assert_called_with()
+        self.manager.loaded_config.assert_called_once_with()
 
     async def test_loop_retries_the_reload_owed_by_the_manager(self):
         with mock.patch.object(removed_module, "SWEEP_SECONDS", 0.01):

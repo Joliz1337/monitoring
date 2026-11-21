@@ -33,9 +33,13 @@ STALLED_REPLY_SHARE = 0.05
 STALLED_REPLY_BYTES_PER_SESSION = 50
 # show stat читается раз в 10 с; не читается (HAProxy остановлен) — вердикт устарел
 VERDICT_VALID_SEC = 30
+# На этот список опирается решение «строка server принадлежит правилу»: секция, которой в нём нет,
+# продолжила бы правило выше, и строка server под ней ушла бы в HAProxy как его сервер. При поддержке
+# новой ветки HAProxy список сверяют со списком секций её документации
 CONFIG_SECTIONS = frozenset({
     "global", "defaults", "frontend", "backend", "listen", "resolvers", "peers", "userlist",
     "mailers", "cache", "program", "ring", "http-errors", "fcgi-app", "crt-store", "log-forward",
+    "namespace_list", "traces", "log-profile", "acme",
 })
 
 

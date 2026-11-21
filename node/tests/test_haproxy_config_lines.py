@@ -51,6 +51,14 @@ class ParseSectionsTests(unittest.TestCase):
         self.assertEqual(parse_sections(config)[-1].skeleton, ("frontend f", "server x 1.1.1.1:1"))
         self.assertEqual(server_lines(config), {})
 
+    def test_sections_of_newer_haproxy_end_the_rule_above_them(self):
+        # Иначе строка server под такой секцией сошла бы за сервер правила выше и ушла бы в HAProxy на лету
+        for header in ("traces", "log-profile syslog", "acme le", "namespace_list"):
+            with self.subTest(header):
+                sections = parse_sections(f"backend b\n    server s1 10.0.0.1:443\n{header}\n    server s2 10.0.0.2:443\n")
+                self.assertEqual(list(sections[1].servers), ["s1"])
+                self.assertEqual(sections[2].skeleton, (header, "server s2 10.0.0.2:443"))
+
     def test_short_server_lines_stay_in_the_skeleton(self):
         config = "backend b\n    server s\n    server-template t 3\n"
         section = parse_sections(config)[-1]
