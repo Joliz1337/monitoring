@@ -69,6 +69,9 @@ STATS_SOCKET_TIMEOUT_SEC = 3.0
 LOADED_MARK_NAME = "haproxy_loaded.json"
 CONFIG_UNCHANGED_MESSAGE = "Config unchanged, reload skipped"
 STATS_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+# Ответ на set ssl cert: открыта новая транзакция или заменено содержимое незавершённой
+SSL_CERT_TRANSACTION_OPENED = ("Transaction created", "Transaction updated")
+SSL_CERT_COMMITTED = "Success!"
 
 
 class StatsSocketUnavailableError(OSError):
@@ -1222,7 +1225,92 @@ resolvers mydns
         except Exception as e:
             logger.error(f"Failed to create combined cert for {domain}: {e}")
             return None
-    
+
+    def _rebuild_combined_cert(self, domain: str) -> tuple[Optional[Path], bool]:
+        """Пересборка combined.pem; второе значение — изменились ли байты файла."""
+        before = self._file_bytes(self._get_cert_path(domain))
+        combined = self._create_combined_cert(domain)
+        if combined is None:
+            return None, False
+        return combined, self._file_bytes(combined) != before
+
+    @staticmethod
+    def _file_bytes(path: Path) -> Optional[bytes]:
+        try:
+            return path.read_bytes()
+        except OSError:
+            return None
+
+    def refresh_certificate(self, combined: Path) -> bool:
+        """Изменившийся на диске сертификат — в работающий HAProxy без reload. True — reload
+        из-за этого файла не нужен; False — без reload HAProxy отдавал бы старый сертификат."""
+        if not self.is_running():
+            return True
+        try:
+            pem_lines = [line for line in combined.read_text(encoding='utf-8').splitlines() if line.strip()]
+        except (OSError, UnicodeDecodeError) as e:
+            logger.warning("Cannot read certificate %s for HAProxy: %s", combined, e)
+            return False
+
+        path = str(combined)
+        try:
+            with self.config_settled():
+                if not self._ssl_cert_loaded(path):
+                    # Путь в конфиге панели начинается со своего каталога сертификатов, поэтому
+                    # сверяется хвост: HAProxy держит файл под другим путём — помочь может только reload
+                    referenced = f"/{combined.parent.name}/{combined.name}" in self._read_config()
+                    if referenced:
+                        logger.info("HAProxy does not list certificate %s the config refers to, "
+                                    "falling back to reload", path)
+                    return not referenced
+                refusal = self._replace_ssl_cert(path, pem_lines)
+                if refusal is not None:
+                    self.runtime_command(f"abort ssl cert {path}")
+                    logger.warning("HAProxy refused certificate %s, falling back to reload: %s",
+                                   path, refusal.strip())
+                    return False
+        except OSError as e:
+            logger.warning("HAProxy socket failed while replacing certificate %s: %s", path, e)
+            return False
+        logger.info("Certificate %s replaced in HAProxy without reload", path)
+        return True
+
+    def _ssl_cert_loaded(self, path: str) -> bool:
+        # Строка «*путь» — незавершённая транзакция, а не загруженный файл
+        return path in (line.strip() for line in self.runtime_command("show ssl cert").splitlines())
+
+    def _replace_ssl_cert(self, path: str, pem_lines: list[str]) -> Optional[str]:
+        """set + commit ssl cert; ответ HAProxy, если он отказал, иначе None."""
+        # Ввод после «<<» кончается первой пустой строкой, поэтому внутри PEM их нет, а
+        # завершающую даёт перевод строки, который _query_stats_socket ставит после команды
+        payload = "\n".join(pem_lines)
+        reply = self.runtime_command(f"set ssl cert {path} <<\n{payload}\n")
+        if not any(marker in reply for marker in SSL_CERT_TRANSACTION_OPENED):
+            return reply
+        reply = self.runtime_command(f"commit ssl cert {path}")
+        return None if SSL_CERT_COMMITTED in reply else reply
+
+    def _load_certificates(self, changed: list[Path]) -> None:
+        """Изменившиеся сертификаты — в HAProxy через сокет, а не принятые им — одним reload."""
+        if not changed:
+            return
+        # Reload не подхватит чужой непроверенный конфиг, транзакция сертификата не попадёт на reload
+        with self.config_settled():
+            # Сначала все через сокет: не пройди reload, принятые уже работают
+            refused = [combined for combined in changed if not self.refresh_certificate(combined)]
+            if not refused:
+                return
+            success, message = self.reload(auto_start=False)
+            if not success:
+                logger.error("HAProxy still serves old certificates %s: %s",
+                             ", ".join(map(str, refused)), message)
+
+    async def _load_certificates_after_certbot(self, changed: list[Path], haproxy_restarted: bool) -> None:
+        # Остановленный под certbot HAProxy поднят уже после записи файлов и прочитал их сам
+        if haproxy_restarted:
+            return
+        await asyncio.to_thread(self._load_certificates, changed)
+
     def add_rule(self, rule: HAProxyRule) -> tuple[bool, str]:
         """Add new rule to config"""
         if self.rule_exists(rule.name):
@@ -1790,6 +1878,7 @@ backend {backend_name}
 
             cmd.extend(["--standalone", "-d", domain])
             error_log = None
+            changed: list[Path] = []
 
             try:
                 result = await self._run_certbot(cmd, CERTBOT_ISSUE_TIMEOUT_SEC)
@@ -1802,7 +1891,10 @@ backend {backend_name}
                     # Find the actual cert directory (may have -0001 suffix)
                     cert_dir = await asyncio.to_thread(self._find_cert_dir, domain)
                     if cert_dir:
-                        await asyncio.to_thread(self._create_combined_cert, cert_dir.name)
+                        # certonly продлевает на месте сертификат, которому подошёл срок, — файл может быть в работе
+                        combined, rewritten = await asyncio.to_thread(self._rebuild_combined_cert, cert_dir.name)
+                        if rewritten:
+                            changed.append(combined)
                         message = f"Certificate for {domain} generated successfully"
                         logger.info(message)
                         success = True
@@ -1826,6 +1918,7 @@ backend {backend_name}
             finally:
                 await asyncio.to_thread(self._reclaim_port_80, resume_haproxy)
 
+            await self._load_certificates_after_certbot(changed, resume_haproxy)
             return success, message, error_log
 
         elif method == "webroot":
@@ -1845,7 +1938,9 @@ backend {backend_name}
                 if result.returncode == 0:
                     cert_dir = await asyncio.to_thread(self._find_cert_dir, domain)
                     if cert_dir:
-                        await asyncio.to_thread(self._create_combined_cert, cert_dir.name)
+                        combined, rewritten = await asyncio.to_thread(self._rebuild_combined_cert, cert_dir.name)
+                        if rewritten:
+                            await asyncio.to_thread(self._load_certificates, [combined])
                     return True, f"Certificate for {domain} generated successfully", None
 
                 error_log = (
@@ -1873,6 +1968,8 @@ backend {backend_name}
             logger.warning(f"Could not stop HAProxy: {stop_error}")
 
         renewed = []
+        # Отдельно от renewed: файлы, переписанные до сбоя, HAProxy тоже должен получить
+        changed: list[Path] = []
         try:
             logger.info("Running certbot renew --non-interactive")
 
@@ -1898,11 +1995,14 @@ backend {backend_name}
 
             for domain in available_certs:
                 logger.info(f"Processing certificate for {domain}")
-                if await asyncio.to_thread(self._create_combined_cert, domain):
+                combined, rewritten = await asyncio.to_thread(self._rebuild_combined_cert, domain)
+                if combined:
                     renewed.append(domain)
                 else:
                     failed.append(domain)
                     logger.warning(f"Failed to update combined cert for {domain}")
+                if rewritten:
+                    changed.append(combined)
 
             if result.returncode == 0:
                 message = f"Renewal completed. Updated: {len(renewed)}, Failed: {len(failed)}"
@@ -1921,9 +2021,7 @@ backend {backend_name}
         finally:
             await asyncio.to_thread(self._reclaim_port_80, resume_haproxy)
 
-        if renewed:
-            await asyncio.to_thread(self.reload, auto_start=False)
-
+        await self._load_certificates_after_certbot(changed, resume_haproxy)
         return success, message, renewed
 
     async def renew_certificate(self, domain: str) -> tuple[bool, str, Optional[str]]:
@@ -1950,6 +2048,7 @@ backend {backend_name}
             logger.warning(f"Could not stop HAProxy: {stop_error}")
 
         output_log = ""
+        changed: list[Path] = []
         try:
             # Use certonly --standalone like during generation (more reliable than renew)
             # This explicitly uses standalone authenticator and doesn't depend on renewal config
@@ -1990,7 +2089,9 @@ backend {backend_name}
                 # Find the cert directory (may have suffix like -0001) and update combined cert
                 renewed_cert_dir = await asyncio.to_thread(self._find_cert_dir, domain)
                 if renewed_cert_dir:
-                    await asyncio.to_thread(self._create_combined_cert, renewed_cert_dir.name)
+                    combined, rewritten = await asyncio.to_thread(self._rebuild_combined_cert, renewed_cert_dir.name)
+                    if rewritten:
+                        changed.append(combined)
                     message = f"Certificate for {domain} renewed successfully"
                     success = True
                     logger.info(message)
@@ -2011,9 +2112,7 @@ backend {backend_name}
         finally:
             await asyncio.to_thread(self._reclaim_port_80, resume_haproxy)
 
-        if success:
-            await asyncio.to_thread(self.reload, auto_start=False)
-        
+        await self._load_certificates_after_certbot(changed, resume_haproxy)
         return success, message, output_log
     
     def get_all_certs_info(self) -> list[dict]:
@@ -2108,7 +2207,8 @@ backend {backend_name}
         fullchain_file = cert_dir / "fullchain.pem"
         privkey_file = cert_dir / "privkey.pem"
         combined_file = cert_dir / "combined.pem"
-        
+        combined_before = self._file_bytes(combined_file)
+
         try:
             # Validate certificate before saving
             with tempfile.NamedTemporaryFile(mode='w', suffix='.pem', delete=False) as tmp:
@@ -2141,8 +2241,6 @@ backend {backend_name}
 
             self._invalidate_cert_info(cert_dir)
             logger.info(f"Uploaded certificate for {domain}")
-            return True, f"Certificate for {domain} uploaded successfully"
-            
         except Exception as e:
             # Cleanup on error
             fullchain_file.unlink(missing_ok=True)
@@ -2152,7 +2250,11 @@ backend {backend_name}
                 cert_dir.rmdir()
             logger.error(f"Failed to upload certificate: {e}")
             return False, f"Failed to upload: {e}"
-    
+
+        if self._file_bytes(combined_file) != combined_before:
+            self._load_certificates([combined_file])
+        return True, f"Certificate for {domain} uploaded successfully"
+
 
 # Singleton instance
 _manager: Optional[HAProxyManager] = None
