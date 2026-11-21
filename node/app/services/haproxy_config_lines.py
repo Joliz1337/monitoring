@@ -5,14 +5,14 @@
 """
 
 from dataclasses import dataclass, field
-from typing import Mapping, Optional
+from typing import Iterable, Mapping, Optional
 
 from .haproxy_down_counter import RowKey
 from .haproxy_traffic_watch import CONFIG_SECTIONS
 
 __all__ = [
     "RowKey", "ServerLine", "Section", "parse_sections", "server_lines", "template_lines",
-    "template_member", "template_has_server",
+    "template_member", "template_rows", "template_has_server",
 ]
 
 SERVER_SECTIONS = ("backend", "listen")
@@ -136,3 +136,13 @@ def template_member(config: str, rule: str, server: str) -> Optional[ServerLine]
         if template_rule == rule and template_has_server(prefix, count, server):
             return line
     return None
+
+
+def template_rows(config: str, rows: Iterable[RowKey]) -> frozenset[RowKey]:
+    """Какие из строк HAProxy создаёт по server-template своего правила; конфиг разбирается один раз."""
+    templates = _parse(config)[1]
+    return frozenset(
+        (rule, server) for rule, server in rows
+        if any(template_rule == rule and template_has_server(prefix, count, server)
+               for template_rule, prefix, count, _line in templates)
+    )

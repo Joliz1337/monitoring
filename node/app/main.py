@@ -75,6 +75,13 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"Quarantine loop start failed, disabled servers may outlive the panel: {e}", exc_info=True)
 
+    from app.services.haproxy_removed_rows import get_removed_rows
+    removed_rows = get_removed_rows()
+    try:
+        await removed_rows.start()
+    except Exception as e:
+        logger.error(f"Removed HAProxy rows sweep start failed, removed servers stay until a reload: {e}", exc_info=True)
+
     counter_sampler = get_traffic_counter_sampler()
     try:
         await counter_sampler.init(address_source=get_collector().accounted_ipv4_addresses)
@@ -182,6 +189,10 @@ async def lifespan(app: FastAPI):
         await quarantine.stop()
     except Exception as e:
         logger.error(f"Quarantine loop stop failed: {e}", exc_info=True)
+    try:
+        await removed_rows.stop()
+    except Exception as e:
+        logger.error(f"Removed HAProxy rows sweep stop failed: {e}", exc_info=True)
     try:
         await affinity_sync.stop()
     except Exception as e:

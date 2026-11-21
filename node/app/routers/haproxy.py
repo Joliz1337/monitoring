@@ -46,6 +46,7 @@ from app.models.haproxy import (
 )
 from app.services.haproxy_manager import HAProxyRule, StatsSocketUnavailableError, get_haproxy_manager
 from app.services.haproxy_quarantine import get_quarantine
+from app.services.haproxy_removed_rows import get_removed_rows
 from app.services.haproxy_reserve_rows import parse_reserve_row, reserve_rows
 from app.services.haproxy_runtime_weights import SocketPermissionError, WeightItem, get_runtime_weights
 from app.models.haproxy import BackendServerModel, BalancerOptionsModel
@@ -356,7 +357,8 @@ async def apply_config(request: ConfigApplyRequest):
     if success:
         logger.info(f"HAProxy config applied from panel (reloaded: {reloaded})")
         get_loss_probe().request_refresh()
-    
+        get_removed_rows().request_sweep()
+
     return ConfigApplyResponse(
         success=success,
         message=message,

@@ -152,6 +152,26 @@ class ApplyConfigTests(ManagerFixture, unittest.TestCase):
         self.manager.apply_config(CONFIG_A)
         self.assertEqual(self.reloads, 1)
 
+    def test_loaded_config_is_known_only_while_the_file_matches(self):
+        self.assertIsNone(self.manager.loaded_config())
+        self.manager.apply_config(CONFIG_A)
+        self.assertEqual(self.manager.loaded_config(), CONFIG_A)
+        self.config_path.write_text(CONFIG_B)
+        self.assertIsNone(self.manager.loaded_config())
+
+    def test_loaded_config_is_unknown_while_a_new_file_is_checked(self):
+        # Файл уже новый, а HAProxy работает со старым: круг удаления не должен сверяться с файлом
+        self.manager.apply_config(CONFIG_A)
+        seen = []
+
+        def check_config() -> tuple[bool, str]:
+            seen.append(self.manager.loaded_config())
+            return False, "bad"
+
+        self.manager.check_config = check_config
+        self.manager.apply_config(CONFIG_B)
+        self.assertEqual((seen, self.config_path.read_text()), ([None], CONFIG_A))
+
 
 class LiveApplyConfigTests(ManagerFixture, unittest.TestCase):
     """Правка строк server уходит в работающий HAProxy через сокет; любое сомнение — прежний reload."""

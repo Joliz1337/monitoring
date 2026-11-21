@@ -528,6 +528,42 @@ class RealDataPathTests(unittest.TestCase):
         found, *_ = self.discover_with_reserve([({"name": "srv9_rsv_10.0.0.113"},)])
         self.assertNotIn(("10.0.0.5", 443), found.targets)
 
+    DRAINING_CONFIG = (
+        "defaults\n    mode tcp\n    option contstats\n"
+        "backend backend_tcp_relay\n    server srv1 10.0.0.5:443 source 10.0.0.97\n"
+    )
+
+    @staticmethod
+    def draining_stats(*rows: dict) -> dict:
+        """srv2 и srv3 убраны из конфига правкой через сокет и доживают соединения в обслуживании."""
+        base = STATS_DICT["proxies"][0]
+        servers = [{"name": "srv2", "addr": "10.0.0.6:443"}, {"name": "srv3", "addr": "10.0.0.5:443"}, *rows]
+        return {"available": True, "proxies": [{**base, "servers": [
+            {"kind": "server", "status": "MAINT", **row} for row in servers
+        ]}]}
+
+    def test_row_removed_from_the_config_is_not_probed(self):
+        stats = self.draining_stats({"name": "srv1", "status": "UP", "addr": "10.0.0.5:443"})
+        found = self.discover_with(DownCounter(), stats, self.DRAINING_CONFIG)
+        # Адрес srv3 проверяется за srv1 и только с его выходного адреса
+        self.assertEqual(found.targets, {("10.0.0.5", 443): {Source.HAPROXY}})
+        self.assertEqual(found.exits, {("10.0.0.5", 443): ("10.0.0.97",)})
+
+    def test_maint_row_of_the_config_stays_a_target(self):
+        stats = self.draining_stats({"name": "srv1", "addr": "10.0.0.7:443"})
+        found = self.discover_with(DownCounter(), stats, self.DRAINING_CONFIG)
+        self.assertEqual(set(found.targets), {("10.0.0.7", 443)})
+
+    def test_downs_and_traffic_of_a_draining_row_are_not_observed(self):
+        target = ("10.0.0.6", 443)
+        counter, watch = DownCounter(), TrafficWatch()
+        for chkdown, stot, bytes_in in ((1, 100, 4_000_000), (4, 160, 4_300_000)):
+            stats = self.draining_stats()
+            stats["proxies"][0]["servers"][0].update(chkdown=chkdown, stot=stot, bin=bytes_in, bout=90_000_000)
+            with mock.patch("app.services.loss_probe.get_traffic_watch", return_value=watch):
+                self.discover_with(counter, stats, self.DRAINING_CONFIG)
+        self.assertEqual((counter.downs(target), watch.stalled(target)), (0, None))
+
     def test_probe_singleton_reports_the_traffic_watch_verdict(self):
         from app.services import loss_probe as loss_probe_module
 
@@ -1386,7 +1422,7 @@ class FrequentProbeTests(unittest.IsolatedAsyncioTestCase):
 
     def make(self, verdicts: dict, reserve: bool, unreachable=(), active_exit=None, reserve_stalled=None,
              sources: frozenset = frozenset({Source.HAPROXY}), stalled=None,
-             local_ips: tuple | None =RULE_EXITS + SPARE_IPS) -> LossProbe:
+             local_ips: tuple | None = RULE_EXITS + SPARE_IPS) -> LossProbe:
         self.clock = FakeClock()
         self.client = OwnAddressClientProbe(verdicts)
         self.reserve = reserve

@@ -966,6 +966,8 @@ class LossProbe:
 def discover_targets() -> Discovery:
     from app.services.dnat_manager import get_dnat_manager
     from app.services.haproxy_manager import get_haproxy_manager
+    # Модуль круга удаления через запасные строки сам импортирует этот — сверху импорт был бы круговым
+    from app.services.haproxy_removed_rows import draining_rows
 
     found: dict[Target, set[Source]] = {}
     unknown: set[Source] = set()
@@ -977,12 +979,15 @@ def discover_targets() -> Discovery:
         # Запасная строка в конфиге не значится: за выход правила её не считать, её
         # падения — не падения сервера, а её ответы не отменяют молчание основного адреса
         reserve = reserve_rows((row for row, _, _ in every_row), lambda: config)
-        rows = [row for row in every_row if row[0] not in reserve]
+        # Строка, убранная из конфига, доживает соединения в обслуживании: сервером правила она уже
+        # не считается, иначе мёртвый удалённый сервер ещё час поднимал бы тревоги о потерях
+        excluded = reserve | draining_rows((proxy.model_dump() for proxy in stats.proxies), config)
+        rows = [row for row in every_row if row[0] not in excluded]
         get_down_counter().observe(rows)
         # Без наблюдений вердикт слежения устаревает сам: признака нет, а не «не молчит»
         if counts_bytes_continuously(config):
             traffic = haproxy_traffic(stats)
-            get_traffic_watch().observe([row for row in traffic if row[0] not in reserve])
+            get_traffic_watch().observe([row for row in traffic if row[0] not in excluded])
             get_reserve_traffic_watch().observe([row for row in traffic if row[0] in reserve])
         proxy_rules = haproxy_proxy_headers(config)
         proxy_headers, exits = target_proxy_headers(rows, proxy_rules), target_exits(rows, proxy_rules)

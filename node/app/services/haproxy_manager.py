@@ -1548,21 +1548,24 @@ backend {backend_name}
         content = cpu_affinity.apply(content, psutil.cpu_count() or 1)
         return self._normalize_config(self._add_silent_drop_rst_ttl(content))
 
+    def loaded_config(self) -> Optional[str]:
+        """Конфиг, с которым работает HAProxy: его загрузил сам агент, и файл на диске с тех
+        пор тот же. None — неизвестно: в том числе пока новый файл записан, а проверен или
+        применён ещё нет. После рестарта агента загруженное подтверждает отметка на диске."""
+        loaded = self._loaded_config
+        if loaded is None or loaded != self._read_config():
+            return None
+        return loaded
+
     def _is_loaded(self, content: str) -> bool:
-        """С этим конфигом HAProxy уже работает: его загрузил сам агент, файл с тех
-        пор никто не трогал, сервис запущен. После рестарта агента это подтверждает
-        отметка на диске; её нет или файл менялся — первое применение идёт через reload."""
-        return (
-            content == self._loaded_config
-            and content == self._read_config()
-            and self.is_running()
-        )
+        """С этим конфигом HAProxy уже работает и сервис запущен; иначе первое применение идёт через reload."""
+        return content == self.loaded_config() and self.is_running()
 
     def _live_plan(self, content: str) -> Optional[LivePlan]:
         """План правки через сокет; None — нужен reload. План есть, только когда HAProxy
         работает ровно с файлом на диске: от другого конфига разница считалась бы неверно."""
-        loaded = self._loaded_config
-        if loaded is None or loaded != self._read_config():
+        loaded = self.loaded_config()
+        if loaded is None:
             return None
         plan = plan_live_change(loaded, content)
         if plan is None or not self.is_running():

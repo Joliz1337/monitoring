@@ -139,7 +139,8 @@ class HaproxyConfigApplyTests(unittest.TestCase):
         manager.apply_config.return_value = (True, "Config applied and reloaded", True)
         with node_policy(raw_policy), \
                 mock.patch.object(haproxy_router, "get_haproxy_manager", return_value=manager), \
-                mock.patch.object(haproxy_router, "get_loss_probe"):
+                mock.patch.object(haproxy_router, "get_loss_probe"), \
+                mock.patch.object(haproxy_router, "get_removed_rows"):
             response = asyncio.run(haproxy_router.apply_config(ConfigApplyRequest(config_content=config)))
         return response, manager.apply_config.call_count
 
