@@ -1,4 +1,4 @@
-import type { LossTarget } from '../../api/client'
+import type { LossRelay, LossTarget } from '../../api/client'
 import { LOSS_WARN_PCT } from '../ui/LossProbeBadge'
 
 // Столбцы таблицы адресов, по которым её упорядочивает нажатие на заголовок
@@ -12,17 +12,33 @@ export interface TargetSort {
 export interface TargetRow {
   target: LossTarget
   lossyRelays: number
+  // Релей для столбца худших потерь в строке адреса
+  worstRelay: LossRelay
+  // Релеи, где адрес выведен автоотключением и не переведён на запасной
+  disabledRelays: number
 }
 
 export function isLossy(lossPct: number): boolean {
   return lossPct > LOSS_WARN_PCT
 }
 
+export function reserveExitOf(target: LossTarget, relay: LossRelay): string | undefined {
+  return target.reserve[String(relay.server_id)]
+}
+
+// Релей, который ведёт сервер через запасной адрес, клиентов не теряет: ни потерей, ни отключением
+// он не считается. Релеи приходят худшими вперёд; если теряют только переведённые, в строке —
+// худший из них, иначе не было бы видно, почему адрес в таблице
 export function describeTargets(targets: LossTarget[]): TargetRow[] {
-  return targets.map(target => ({
-    target,
-    lossyRelays: target.relays.filter(relay => isLossy(relay.loss_pct)).length,
-  }))
+  return targets.map(target => {
+    const lossy = target.relays.filter(relay => isLossy(relay.loss_pct) && reserveExitOf(target, relay) === undefined)
+    return {
+      target,
+      lossyRelays: lossy.length,
+      worstRelay: lossy[0] ?? target.relays[0],
+      disabledRelays: target.quarantined.filter(relayId => !(String(relayId) in target.reserve)).length,
+    }
+  })
 }
 
 // Адрес сравнивается по числам: «10.0.0.3» раньше «10.0.0.20», а по буквам вышло бы наоборот

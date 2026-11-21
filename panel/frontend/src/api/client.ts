@@ -405,6 +405,8 @@ export interface HAProxyStatRow {
   probe?: LossProbeStats | null
   // Сервер выведен из балансировки автоотключением панели; у старых нод поля нет
   quarantined?: boolean
+  // Запасная строка `<основная>_rsv_<IPv4>`: свой адрес релея, с которого она ходит к серверу
+  reserve_exit?: string | null
 }
 
 export interface LossProbeStats {
@@ -2378,6 +2380,8 @@ export interface LossTarget {
   episode: { level: number; opened_at: number } | null
   // Релеи, на которых адрес сейчас выведен из балансировки автоотключением
   quarantined: number[]
+  // id релея → его запасной адрес, через который релей сейчас ведёт этот сервер
+  reserve: Record<string, string>
 }
 
 export interface LossExcludedTarget {
@@ -2407,6 +2411,8 @@ export interface QuarantineSettingsData {
   notify_dead_share_pct: number
   // Релеи проверяют адреса назначения «как клиент» (TLS-рукопожатие)
   client_probe: boolean
+  // Неотвечающий сервер переводится на другой адрес релея, с которого он отвечает; без client_probe не работает
+  reserve_exit: boolean
   exempt_server_ids: number[]
   // Формат адресов — как у excluded_targets
   exempt_targets: string[]
@@ -2416,7 +2422,12 @@ export interface LossSettingsData {
   excluded_server_ids: number[]
   excluded_targets: LossExcludedTarget[]
   quarantine: QuarantineSettingsData
+  // С какой версии нода умеет запасную строку — для подсказки у выключателя
+  reserve_exit_min_node: string
 }
+
+// Версию ноды панель только сообщает: при сохранении её не шлют
+export type LossSettingsUpdate = Omit<LossSettingsData, 'reserve_exit_min_node'>
 
 export type QuarantineBlockedReason =
   | 'last_server'
@@ -2427,6 +2438,9 @@ export type QuarantineBlockedReason =
   | 'denied'
   | 'offline'
   | 'error'
+
+// Почему нода не поставила запасную строку
+export type QuarantineExitRefusal = 'static_balance' | 'unsupported' | 'no_address' | 'error'
 
 // Пара «релей → адрес»: одна запись на каждый релей, где адрес отключён или должен быть отключён
 export interface QuarantineItem {
@@ -2448,6 +2462,9 @@ export interface QuarantineItem {
   blocked_reason: QuarantineBlockedReason | null
   // Только у disabled: в части правил релея нода отключить сервер отказалась
   partial_reason: QuarantineBlockedReason | null
+  // Запасной адрес релея, через который пара сейчас работает; только у disabled
+  exit: string | null
+  exit_refused: QuarantineExitRefusal | null
 }
 
 export interface QuarantineOverview {
@@ -2472,6 +2489,8 @@ export interface LossWay {
   answers: boolean | null
   // За сколько секунд набрано окно попыток
   span_sec: number
+  // Автоотключение перевело сервер на этот адрес: трафик сейчас идёт через него
+  active?: boolean
 }
 
 export interface LossWaysResult {
@@ -2599,7 +2618,7 @@ export const lossApi = {
     api.post<{ job: BackendEditJob }>('/loss/backends/apply', { edits }),
   jobs: () => api.get<{ jobs: BackendEditJob[] }>('/loss/jobs'),
   settings: () => api.get<LossSettingsData>('/loss/settings'),
-  updateSettings: (data: LossSettingsData) => api.put<LossSettingsData>('/loss/settings', data),
+  updateSettings: (data: LossSettingsUpdate) => api.put<LossSettingsData>('/loss/settings', data),
   quarantine: () => api.get<QuarantineOverview>('/loss/quarantine'),
   releaseQuarantine: (serverId: number, target: string) =>
     api.post<{ released: boolean }>('/loss/quarantine/release', { server_id: serverId, target }),

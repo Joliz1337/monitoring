@@ -7,7 +7,7 @@ function address(target: string, losses: number[], over: Partial<LossTarget> = {
   const relays = losses
     .map((loss, index) => ({ server_id: index + 1, name: `релей ${index + 1}`, rtt_ms: 40, samples: 60, loss_pct: loss, answers: null }))
     .sort((left, right) => right.loss_pct - left.loss_pct)
-  return { target, ip, port: Number(port), owner: null, total_only: false, relays, worst_loss: relays[0].loss_pct, episode: null, quarantined: [], ...over }
+  return { target, ip, port: Number(port), owner: null, total_only: false, relays, worst_loss: relays[0].loss_pct, episode: null, quarantined: [], reserve: {}, ...over }
 }
 
 // Порядок панели: как пришло
@@ -52,5 +52,27 @@ describe('таблица адресов: порядок по нажатию на
     expect(nextSort(worst, 'worst')).toEqual({ key: 'worst', descending: false })
     expect(nextSort(worst, 'address')).toEqual({ key: 'address', descending: false })
     expect(nextSort({ key: 'address', descending: false }, 'address')).toEqual({ key: 'address', descending: true })
+  })
+})
+
+describe('таблица адресов: релей, который ведёт адрес через запасной', () => {
+  const [row] = describeTargets([address('10.0.0.7:443', [100, 40, 0], { reserve: { '1': '10.0.0.113' } })])
+
+  it('в релеи с потерями не входит', () => {
+    expect(row.lossyRelays).toBe(1)
+  })
+
+  it('в строке адреса — худший из остальных', () => {
+    expect(row.worstRelay.server_id).toBe(2)
+  })
+
+  it('остальные без потерь — в строке адреса он сам: так видно, почему адрес в таблице', () => {
+    const [clean] = describeTargets([address('10.0.0.7:443', [100, 0], { reserve: { '1': '10.0.0.113' } })])
+    expect([clean.lossyRelays, clean.worstRelay.server_id]).toEqual([0, 1])
+  })
+
+  it('в отключённые не входит', () => {
+    const [moved] = describeTargets([address('10.0.0.7:443', [100, 100], { quarantined: [1, 2], reserve: { '1': '10.0.0.113' } })])
+    expect(moved.disabledRelays).toBe(1)
   })
 })

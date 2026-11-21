@@ -56,6 +56,37 @@ function statsStatusClass(status: string): string {
   return 'bg-dark-700/50 text-dark-400 border-dark-600/30'
 }
 
+// Запасную строку автоотключения нода называет `<основная>_rsv_<IPv4>`
+const RESERVE_ROW_MARK = '_rsv_'
+const reserveBadgeCls = 'ml-2 px-1.5 py-0.5 rounded text-2xs font-medium bg-accent-500/10 text-accent-400 border border-accent-500/20'
+
+// Основная строка правила → запасной адрес, на который автоотключение её перевело
+function reserveExits(servers: HAProxyStatRow[]): Map<string, string> {
+  const exits = new Map<string, string>()
+  for (const row of servers) {
+    if (!row.reserve_exit) continue
+    const suffix = `${RESERVE_ROW_MARK}${row.reserve_exit}`
+    if (row.name.endsWith(suffix)) exits.set(row.name.slice(0, -suffix.length), row.reserve_exit)
+  }
+  return exits
+}
+
+// Строка, выведенная автоотключением; переведённая на запасной адрес называет его
+function QuarantinedBadge({ movedTo }: { movedTo: string | undefined }) {
+  const { t } = useTranslation()
+  return (
+    <Tooltip label={t('haproxy.stats_quarantined_hint')} maxWidth={280}>
+      {movedTo ? (
+        <span className={reserveBadgeCls}>{t('haproxy.stats_moved_badge', { ip: movedTo })}</span>
+      ) : (
+        <span className="ml-2 px-1.5 py-0.5 rounded text-2xs font-medium bg-warning/10 text-warning border border-warning/20">
+          {t('haproxy.stats_quarantined_badge')}
+        </span>
+      )}
+    </Tooltip>
+  )
+}
+
 // У кнопок этой страницы нет своего вида для disabled: без приглушения отключённые
 // при молчащей ноде выглядели бы рабочими
 const SILENT_CONTENT_CLASS = '[&_button:disabled]:opacity-40 [&_button:disabled]:cursor-not-allowed'
@@ -438,22 +469,34 @@ export default function HAProxy() {
     if (!stats?.available) return []
     const byName = new Map(stats.proxies.map(p => [p.name, p]))
     const paired = new Set<string>()
-    const groups: { name: string; mode: string | null; frontend: HAProxyStatRow | null; backend: HAProxyStatRow | null; servers: HAProxyStatRow[] }[] = []
+    const groups: {
+      name: string
+      mode: string | null
+      frontend: HAProxyStatRow | null
+      backend: HAProxyStatRow | null
+      servers: HAProxyStatRow[]
+      movedTo: Map<string, string>
+    }[] = []
     for (const proxy of stats.proxies) {
       if (proxy.name.startsWith('backend_')) continue
       const backendProxy = byName.get(`backend_${proxy.name}`)
       if (backendProxy) paired.add(backendProxy.name)
+      const servers = proxy.servers.length ? proxy.servers : backendProxy?.servers ?? []
       groups.push({
         name: proxy.name,
         mode: proxy.mode ?? backendProxy?.mode ?? null,
         frontend: proxy.frontend,
         backend: proxy.backend ?? backendProxy?.backend ?? null,
-        servers: proxy.servers.length ? proxy.servers : backendProxy?.servers ?? [],
+        servers,
+        movedTo: reserveExits(servers),
       })
     }
     for (const proxy of stats.proxies) {
       if (!proxy.name.startsWith('backend_') || paired.has(proxy.name)) continue
-      groups.push({ name: proxy.name, mode: proxy.mode, frontend: proxy.frontend, backend: proxy.backend, servers: proxy.servers })
+      groups.push({
+        name: proxy.name, mode: proxy.mode, frontend: proxy.frontend, backend: proxy.backend,
+        servers: proxy.servers, movedTo: reserveExits(proxy.servers),
+      })
     }
     return groups
   }, [stats])
@@ -1326,11 +1369,10 @@ export default function HAProxy() {
                                     <span className={`px-2 py-0.5 rounded text-xs font-medium border ${statsStatusClass(row.status)}`}>
                                       {row.status}
                                     </span>
-                                    {row.quarantined && (
-                                      <Tooltip label={t('haproxy.stats_quarantined_hint')} maxWidth={280}>
-                                        <span className="ml-2 px-1.5 py-0.5 rounded text-2xs font-medium bg-warning/10 text-warning border border-warning/20">
-                                          {t('haproxy.stats_quarantined_badge')}
-                                        </span>
+                                    {row.quarantined && <QuarantinedBadge movedTo={group.movedTo.get(row.name)} />}
+                                    {row.reserve_exit && (
+                                      <Tooltip label={t('haproxy.stats_reserve_hint')} maxWidth={280}>
+                                        <span className={reserveBadgeCls}>{t('haproxy.stats_reserve_badge', { ip: row.reserve_exit })}</span>
                                       </Tooltip>
                                     )}
                                   </td>

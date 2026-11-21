@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ChevronDown, ChevronRight, Loader2, Settings2 } from 'lucide-react'
-import type { LossExcludedTarget, LossSettingsData, QuarantineSettingsData, Server } from '../../api/client'
+import type { LossExcludedTarget, LossSettingsData, LossSettingsUpdate, QuarantineSettingsData, Server } from '../../api/client'
 import { Checkbox } from '../ui/Checkbox'
 import { ServerSelector } from '../ssh/ServerSelector'
 import AddressList from './AddressList'
@@ -11,7 +11,7 @@ interface Props {
   servers: Server[]
   settings: LossSettingsData | null
   loadFailed: boolean
-  onSave: (next: LossSettingsData) => Promise<boolean>
+  onSave: (next: LossSettingsUpdate) => Promise<boolean>
 }
 
 function sameIds(a: number[], b: number[]): boolean {
@@ -87,7 +87,7 @@ export default function LossSettings({ servers, settings, loadFailed, onSave }: 
         <div className="border-t border-dark-800/50 p-4 space-y-5">
           {loadFailed ? (
             <p className="text-sm text-danger">{t('loss.settings_load_failed')}</p>
-          ) : quarantineDraft === null ? (
+          ) : quarantineDraft === null || settings === null ? (
             <Loader2 className="w-5 h-5 text-accent-400 animate-spin" />
           ) : (
             <>
@@ -116,7 +116,12 @@ export default function LossSettings({ servers, settings, loadFailed, onSave }: 
                 />
               </div>
               <div className="border-t border-dark-800/50 pt-5">
-                <QuarantineSettings servers={servers} value={quarantineDraft} onChange={setQuarantineDraft} />
+                <QuarantineSettings
+                  servers={servers}
+                  value={quarantineDraft}
+                  onChange={setQuarantineDraft}
+                  reserveExitMinNode={settings.reserve_exit_min_node}
+                />
               </div>
               <div className="flex justify-end">
                 <button

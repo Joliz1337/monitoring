@@ -51,6 +51,18 @@ describe('потери с каждого IP релея', () => {
     expect(spare).not.toContain('не отвечает')
   })
 
+  it('адрес, через который сервер переведён, подписан «сейчас идёт через него»', async () => {
+    answer({ status: 'ok', ways: [USED, { ...SPARE, active: true }] })
+
+    render(<RelayWays {...RELAY} />)
+    await settle()
+
+    const [used, spare] = screen.getAllByRole('listitem').map(row => row.textContent)
+    expect(spare).toContain('сейчас идёт через него')
+    expect(spare).not.toContain('не используется')
+    expect(used).toContain('выход правила')
+  })
+
   it('адрес по умолчанию без IP назван словами, неизвестный ответ не выдумывается', async () => {
     answer({ status: 'ok', ways: [{ ...USED, local_ip: null, answers: null }] })
 

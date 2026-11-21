@@ -7,7 +7,9 @@ import {
   lossApi,
   type BackendEditJob,
   type LossCheckResult,
+  type LossRelay,
   type LossSettingsData,
+  type LossSettingsUpdate,
   type LossTarget,
   type QuarantineOverview,
 } from '../api/client'
@@ -27,6 +29,7 @@ import {
   describeTargets,
   isLossy,
   nextSort,
+  reserveExitOf,
   sortTargets,
   type SortKey,
   type TargetSort,
@@ -61,6 +64,17 @@ const inputCls = 'w-full px-3 py-2 bg-dark-800 border border-dark-700 rounded-lg
 function endpointText({ ip, port }: ExemptAddress): string {
   if (port === null) return ip
   return ip.includes(':') ? `[${ip}]:${port}` : `${ip}:${port}`
+}
+
+// Релей, который не слышит сервер со своего выходного адреса, ведёт его через запасной: клиенты его не теряют
+function RelayLoss({ relay, exit }: { relay: LossRelay; exit: string | undefined }) {
+  const { t } = useTranslation()
+  if (exit === undefined) return <LossProbeBadge probe={relay} />
+  return (
+    <span className="px-2 py-0.5 rounded text-xs font-medium border whitespace-nowrap bg-accent-500/10 text-accent-400 border-accent-500/20">
+      {t('loss.reserve_cell', { ip: exit })}
+    </span>
+  )
 }
 
 function errorDetail(err: unknown): string | undefined {
@@ -109,7 +123,7 @@ export default function Loss() {
       .catch(() => setSettingsLoadFailed(true))
   }, [])
 
-  const saveSettings = async (next: LossSettingsData, successMessage: string): Promise<boolean> => {
+  const saveSettings = async (next: LossSettingsUpdate, successMessage: string): Promise<boolean> => {
     try {
       const { data } = await lossApi.updateSettings(next)
       setSettings(data)
@@ -126,7 +140,7 @@ export default function Loss() {
   // Кнопки строк правят одну запись настроек. Настройки перед этим перечитываются:
   // вкладка, открытая до чужой правки, иначе вернула бы прежние режим автоотключения и списки
   const patchSettings = async (
-    patch: (fresh: LossSettingsData) => LossSettingsData,
+    patch: (fresh: LossSettingsData) => LossSettingsUpdate,
     successMessage: string,
   ): Promise<boolean> => {
     try {
@@ -389,7 +403,7 @@ export default function Loss() {
                 </tr>
               </thead>
               <tbody>
-                {visible.map(({ target, lossyRelays }) => {
+                {visible.map(({ target, lossyRelays, worstRelay, disabledRelays }) => {
                   const isOpen = expanded.has(target.target)
                   return (
                     <Fragment key={target.target}>
@@ -413,16 +427,16 @@ export default function Loss() {
                               <div className="text-xs text-dark-500">
                                 {target.owner ?? t('loss.owner_unknown')}
                                 {target.total_only && <span title={t('loss.total_only_hint')}> · {t('loss.total_only_mark')}</span>}
-                                {target.quarantined.length > 0 && (
+                                {disabledRelays > 0 && (
                                   <span className="ml-2 px-1.5 rounded text-2xs font-medium bg-warning/10 text-warning border border-warning/20">
-                                    {t('loss.quarantined_relays', { count: target.quarantined.length })}
+                                    {t('loss.quarantined_relays', { count: disabledRelays })}
                                   </span>
                                 )}
                               </div>
                             </div>
                           </div>
                         </td>
-                        <td className="px-4 py-2"><LossProbeBadge probe={target.relays[0]} /></td>
+                        <td className="px-4 py-2"><RelayLoss relay={worstRelay} exit={reserveExitOf(target, worstRelay)} /></td>
                         <td className="px-4 py-2 text-dark-300 whitespace-nowrap">
                           {t('loss.relays_lossy', { lossy: lossyRelays, total: target.relays.length })}
                         </td>
@@ -461,7 +475,7 @@ export default function Loss() {
                         <tr key={`${target.target}@${relay.server_id}`} className="bg-dark-900/30 text-xs">
                           <td />
                           <td className="px-4 py-1.5 pl-10 text-dark-300">{relay.name}</td>
-                          <td className="px-4 py-1.5"><LossProbeBadge probe={relay} /></td>
+                          <td className="px-4 py-1.5"><RelayLoss relay={relay} exit={reserveExitOf(target, relay)} /></td>
                           <td className="px-4 py-1.5 text-dark-500" colSpan={2}>
                             <span className="inline-flex items-center gap-3 flex-wrap">
                               {t('loss.samples', { count: relay.samples })}

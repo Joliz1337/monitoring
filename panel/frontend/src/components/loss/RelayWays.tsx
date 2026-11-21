@@ -20,13 +20,20 @@ function lossCls(lossPct: number): string {
   return lossPct > LOSS_WARN_PCT ? 'text-warning' : 'text-success'
 }
 
+function roleKey(way: LossWay): string {
+  if (way.used) return 'loss.ways_used'
+  // Автоотключение перевело сервер на этот адрес: правило им не ходит, а клиенты идут
+  return way.active ? 'loss.ways_active' : 'loss.ways_unused'
+}
+
 function WayRow({ way }: { way: LossWay }) {
   const { t } = useTranslation()
+  const inUse = way.used || way.active === true
   return (
     <li className="flex items-baseline gap-x-3 gap-y-0.5 flex-wrap">
-      <span className={way.used ? 'text-accent-400' : 'text-dark-600'}>{way.used ? '●' : '○'}</span>
+      <span className={inUse ? 'text-accent-400' : 'text-dark-600'}>{inUse ? '●' : '○'}</span>
       <span className="font-mono text-dark-100">{way.local_ip ?? t('loss.ways_default_address')}</span>
-      <span className="text-dark-500">{t(way.used ? 'loss.ways_used' : 'loss.ways_unused')}</span>
+      <span className="text-dark-500">{t(roleKey(way))}</span>
       <span className={`ml-auto ${lossCls(way.loss_pct)}`}>{t('loss.ways_loss', { pct: way.loss_pct })}</span>
       {way.answers !== null && (
         <span className={way.answers ? 'text-success' : 'text-danger'}>

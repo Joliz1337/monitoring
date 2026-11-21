@@ -6,16 +6,25 @@ import type { QuarantineSettingsData } from '../src/api/client'
 const SETTINGS: QuarantineSettingsData = {
   mode: 'enforce', loss_threshold: 50, sustained_seconds: 180, downs_threshold: 3, calm_seconds: 600,
   chronic_strikes: 4, max_share_pct: 50, drop_sessions: true, notify: true, notify_scope: 'all',
-  notify_dead_share_pct: 70, client_probe: false, exempt_server_ids: [], exempt_targets: [],
+  notify_dead_share_pct: 70, client_probe: false, reserve_exit: false, exempt_server_ids: [], exempt_targets: [],
 }
 const ALL = 'Все события'
 const DEAD = 'Только умершие адреса'
 const OFF = 'Выключены'
 const SHARE = 'Адрес умер — отключён на такой доле релеев, %'
+const CLIENT_PROBE = 'Проверять серверы как клиент (TLS)'
+const RESERVE_EXIT = 'Переводить на другой адрес релея'
+const NEEDS_PROBE = 'Работает только с проверкой серверов как клиент'
+// Нужную версию ноды называет ответ панели, а не текст интерфейса
+const RESERVE_EXIT_MIN_NODE = '10.36.2'
 
 function show(over: Partial<QuarantineSettingsData> = {}) {
   const onChange = vi.fn<(next: QuarantineSettingsData) => void>()
-  render(<QuarantineSettings servers={[]} value={{ ...SETTINGS, ...over }} onChange={onChange} />)
+  render(
+    <QuarantineSettings
+      servers={[]} value={{ ...SETTINGS, ...over }} onChange={onChange} reserveExitMinNode={RESERVE_EXIT_MIN_NODE}
+    />,
+  )
   return onChange
 }
 
@@ -89,5 +98,40 @@ describe('настройки автоотключения: о чём писат�
   it('порог, которого не видно, сохранению не мешает', () => {
     expect(isQuarantineValid({ ...SETTINGS, notify_dead_share_pct: NaN })).toBe(true)
     expect(isQuarantineValid({ ...SETTINGS, notify: false, notify_scope: 'dead', notify_dead_share_pct: NaN })).toBe(true)
+  })
+})
+
+describe('настройки автоотключения: перевод на другой адрес релея', () => {
+  it('выключатель включает и выключает перевод', () => {
+    const onChange = show({ client_probe: true })
+    expect(pressed(RESERVE_EXIT)).toBe('false')
+
+    press(RESERVE_EXIT)
+
+    expect(lastChange(onChange)).toMatchObject({ client_probe: true, reserve_exit: true })
+    expect(screen.queryByText(NEEDS_PROBE)).toBeNull()
+  })
+
+  it('без проверки как клиент выключатель погашен, не переключается и объясняет почему', () => {
+    const onChange = show({ client_probe: false, reserve_exit: true })
+
+    expect(pressed(RESERVE_EXIT)).toBe('false')
+    expect(screen.getByText(NEEDS_PROBE)).toBeTruthy()
+    press(RESERVE_EXIT)
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it('выключение проверки как клиент выключает и перевод', () => {
+    const onChange = show({ client_probe: true, reserve_exit: true })
+
+    press(CLIENT_PROBE)
+
+    expect(lastChange(onChange)).toMatchObject({ client_probe: false, reserve_exit: false })
+  })
+
+  it('в подсказке — версия ноды, которую назвала панель', () => {
+    show({ client_probe: true })
+
+    expect(screen.getByText(/Нужна нода 10\.36\.2 или новее\.$/)).toBeTruthy()
   })
 })

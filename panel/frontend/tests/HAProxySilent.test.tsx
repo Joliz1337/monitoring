@@ -13,6 +13,7 @@ import {
   type FirewallRule,
   type HAProxyLiveStats,
   type HAProxyRule,
+  type HAProxyStatRow,
   type HAProxyStatus,
 } from '../src/api/client'
 import { formatMoment } from '../src/components/servers/SavedAnswerNote'
@@ -307,5 +308,67 @@ describe('Настройки сервера, когда нода не отвеч
 
     expect(await screen.findByText(NO_COPY_NOTE, {}, WAIT)).toBeTruthy()
     expect(screen.queryByText('Failed to load config')).toBeNull()
+  })
+})
+
+describe('Живая статистика: сервер, переведённый на запасной адрес', () => {
+  const QUARANTINED = 'отключён панелью'
+
+  function serverRow(name: string, patch: Partial<HAProxyStatRow> = {}): HAProxyStatRow {
+    return {
+      name, kind: 'server', status: 'UP', check_status: 'L4OK', addr: '193.141.60.129:8443',
+      scur: 0, smax: 0, slim: null, stot: 0, rate: 0, rate_max: 0, bin: 0, bout: 0,
+      econ: null, eresp: null, weight: 100, backup: false, lastchg: 60, downtime: null, ...patch,
+    }
+  }
+
+  // Копия молчащей ноды: статистика страницы — ровно эти правила и строки, без живых обновлений
+  function showRules(rules: Record<string, HAProxyStatRow[]>) {
+    const proxies = Object.entries(rules).map(([name, servers]) => ({ name, mode: 'tcp', frontend: null, backend: null, servers }))
+    mockApi(() => respond(silentCopy({ stats: { ...liveStats, proxies } })))
+    renderPage()
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    localStorage.clear()
+    useServersStore.setState({ servers: [], isLoading: false, error: null, metricsUpdatedAt: null })
+    useSettingsStore.setState({ refreshInterval: NO_AUTO_REFRESH_S })
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('основная строка — «переведён на», запасная — «через» с пояснением, «отключён панелью» нет', async () => {
+    showRules({
+      vless: [
+        serverRow('srv9', { status: 'MAINT', quarantined: true }),
+        serverRow('srv9_rsv_10.0.0.113', { reserve_exit: '10.0.0.113' }),
+      ],
+    })
+
+    expect(await screen.findByText('переведён на 10.0.0.113', {}, WAIT)).toBeTruthy()
+    expect(screen.getByText('через 10.0.0.113')).toBeTruthy()
+    expect(screen.getByTitle(/^Запасная строка: сервер не отвечает с выходного адреса правила/)).toBeTruthy()
+    expect(screen.queryByText(QUARANTINED)).toBeNull()
+  })
+
+  it('отключённый сервер без запасной строки в своём правиле — по-прежнему «отключён панелью»', async () => {
+    showRules({
+      vless: [
+        serverRow('srv8', { status: 'MAINT', quarantined: true }),
+        serverRow('srv9', { status: 'MAINT', quarantined: true }),
+      ],
+      // Одноимённый сервер другого правила переведён — к строке правила vless это не относится
+      trojan: [
+        serverRow('srv9', { status: 'MAINT', quarantined: true }),
+        serverRow('srv9_rsv_10.0.0.113', { reserve_exit: '10.0.0.113' }),
+      ],
+    })
+
+    expect(await screen.findByText('переведён на 10.0.0.113', {}, WAIT)).toBeTruthy()
+    expect(screen.getAllByText('переведён на 10.0.0.113')).toHaveLength(1)
+    expect(screen.getAllByText(QUARANTINED)).toHaveLength(2)
   })
 })

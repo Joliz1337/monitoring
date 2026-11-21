@@ -21,7 +21,7 @@ function item(target: string, relay: Relay, over: Partial<QuarantineItem> = {}):
     target, ip, port: Number(port), owner: 'Тубо 2', server_id: relay[0], server_name: relay[1],
     state: 'disabled', reason: { kind: 'no_reply', loss_pct: 100, downs: 0 },
     disabled_at: NOW - 61 * MINUTE, until: NOW + 59 * MINUTE, strikes: 1, sessions: 0,
-    blocked_reason: null, partial_reason: null, ...over,
+    blocked_reason: null, partial_reason: null, exit: null, exit_refused: null, ...over,
   }
 }
 
@@ -43,7 +43,7 @@ function probed(target: string, readings: LossRelay[]): LossTarget {
   const [ip, port] = target.split(':')
   return {
     target, ip, port: Number(port), owner: 'Тубо 2', total_only: false, relays: readings,
-    worst_loss: Math.max(...readings.map(reading => reading.loss_pct)), episode: null, quarantined: [],
+    worst_loss: Math.max(...readings.map(reading => reading.loss_pct)), episode: null, quarantined: [], reserve: {},
   }
 }
 
@@ -322,6 +322,46 @@ describe('Потери: блок «Отключённые адреса»', () =>
 
     expect(rowsOf('Тубо 2')[0].textContent).toContain('10.0.9.9:443')
     expect(rowsOf('Тубо 2')[1].textContent).toContain('10.0.0.1:443')
+  })
+
+  it('сервер, переведённый на запасной адрес, — своим состоянием, у релея видно, через какой адрес', () => {
+    show(overview([
+      item('193.141.60.129:8443', BRIDGE_3, { exit: '10.0.0.113', sessions: 37 }),
+      item('193.141.60.129:8443', BRIDGE_5),
+    ]))
+    const row = rowOf('193.141.60.129:8443')
+    expect(row.textContent).toContain('Вк мост 3 через 10.0.0.113, Вк мост 5 · не отвечает как клиент · 37 соед.')
+
+    expand('193.141.60.129:8443')
+
+    expect(row.textContent).toContain('На запасном адресе на 1 релее · Вк мост 3 через 10.0.0.113')
+    expect(row.textContent).toContain(
+      'не отвечает на проверку как клиент · 1 ч 1 мин назад · вернётся не раньше чем через 59 мин, когда будет отвечать на проверку · соединений переведено: 37',
+    )
+    // Релей без запасного остаётся отключённым — отдельной строкой подробностей
+    expect(row.textContent).toContain('Отключён на 1 релее · Вк мост 5')
+  })
+
+  it('сервер на запасном адресе можно вернуть, как отключённый', async () => {
+    const release = vi.spyOn(lossApi, 'releaseQuarantine').mockResolvedValue({ data: { released: true } } as never)
+    const { onReleased } = show(overview([item('193.141.60.129:8443', BRIDGE_3, { exit: '10.0.0.113' })]))
+
+    pickAction('193.141.60.129:8443', 'Вернуть')
+
+    await waitFor(() => expect(onReleased).toHaveBeenCalledTimes(1))
+    expect(release.mock.calls).toEqual([[3, '193.141.60.129:8443']])
+  })
+
+  it('перевести на запасной не удалось — причина названа словами', () => {
+    show(overview([item('193.141.60.129:8443', BRIDGE_3, { exit_refused: 'static_balance' })]))
+    const row = rowOf('193.141.60.129:8443')
+    const refusal = 'перевести на запасной не удалось: правило с балансировкой, в которую HAProxy не добавляет серверы на лету'
+    expect(row.textContent).toContain(refusal)
+
+    expand('193.141.60.129:8443')
+
+    expect(row.textContent).toContain('Отключён на 1 релее · Вк мост 3')
+    expect(within(row).getAllByText(new RegExp(refusal))).toHaveLength(2)
   })
 
   it('отказ без названной причины и «ошибка HAProxy» идут одной строкой', () => {

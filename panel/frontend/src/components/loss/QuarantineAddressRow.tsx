@@ -2,19 +2,30 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { AlertTriangle, ChevronDown, Repeat, Replace, RotateCcw, Shield } from 'lucide-react'
-import type { QuarantineBlockedReason, QuarantineItem } from '../../api/client'
+import type { QuarantineBlockedReason, QuarantineExitRefusal, QuarantineItem } from '../../api/client'
 import RowMenu, { type MenuAction } from './RowMenu'
 import { RelayWaysCard } from './RelayWays'
 import { releaseItems } from './quarantineRelease'
 import {
+  exitRefusal,
   groupBySituation,
   relayNames,
   releasable,
+  situationState,
   type AddressGroup,
   type BackendAddress,
   type ExemptAddress,
 } from './quarantineGroups'
-import { formatCount, reasonsBrief, refusalText, relayList, returnBrief, situationText } from './quarantineText'
+import {
+  exitRefusalText,
+  formatCount,
+  reasonsBrief,
+  refusalText,
+  relayLabels,
+  relayList,
+  returnBrief,
+  situationText,
+} from './quarantineText'
 import { spreadLevel, type Spread, type SpreadLevel } from './quarantineSpread'
 
 // Столько релеев в краткой строке названо поимённо, больше — числом
@@ -58,13 +69,15 @@ function SpreadMark({ spread }: { spread: Spread }) {
   )
 }
 
+// Пара на запасном для клиентов работает, как адрес в работе, — точка отличается от неё только цветом
 function dotClass(items: QuarantineItem[]): string {
-  const states = new Set(items.map(item => item.state))
+  const states = new Set(items.map(situationState))
   const off = states.has('disabled') || states.has('pending')
   if (off && states.has('blocked')) return HALF_DOT
   if (off) return 'bg-warning'
   if (states.has('blocked')) return 'bg-danger'
   if (states.has('would_disable')) return 'border border-warning'
+  if (states.has('on_reserve')) return 'bg-accent-400'
   return 'bg-dark-600'
 }
 
@@ -86,6 +99,16 @@ function partialReasons(items: QuarantineItem[]): QuarantineBlockedReason[] {
   return [...new Set(reasons)]
 }
 
+function exitRefusals(items: QuarantineItem[]): QuarantineExitRefusal[] {
+  const reasons = items.map(exitRefusal).filter((reason): reason is QuarantineExitRefusal => reason !== null)
+  return [...new Set(reasons)]
+}
+
+// Запасные адреса, через которые идут пары строки
+function exitsOf(items: QuarantineItem[]): string[] {
+  return [...new Set(items.map(item => item.exit).filter((exit): exit is string => exit !== null))]
+}
+
 function When({ items, now }: { items: QuarantineItem[]; now: number }) {
   const { t } = useTranslation()
   const disabled = items.filter(item => item.state === 'disabled')
@@ -100,12 +123,13 @@ function When({ items, now }: { items: QuarantineItem[]; now: number }) {
   return <span className="text-dark-500">{t('loss.quarantine_in_service')}</span>
 }
 
-function Where({ names }: { names: string[] }) {
+function Where({ relays }: { relays: QuarantineItem[] }) {
   const { t } = useTranslation()
-  if (names.length <= RELAYS_INLINE) return <>{names.join(', ')}</>
+  const labels = relayLabels(relays, t)
+  if (labels.length <= RELAYS_INLINE) return <>{labels.join(', ')}</>
   return (
-    <span title={relayList(names, t)} className="underline decoration-dotted decoration-dark-600 underline-offset-4">
-      {t('loss.quarantine_relays_count', { count: names.length })}
+    <span title={relayList(labels, t)} className="underline decoration-dotted decoration-dark-600 underline-offset-4">
+      {t('loss.quarantine_relays_count', { count: relayNames(relays).length })}
     </span>
   )
 }
@@ -118,9 +142,12 @@ function Facts({ group, byRelay }: { group: AddressGroup; byRelay: boolean }) {
   // Адрес, который нигде не отключён, описывается по релеям, где отключить его не удалось
   const shown = working.length > 0 ? working : group.items
   const sessions = working.reduce((sum, item) => sum + item.sessions, 0)
+  // В карточке релея строка называет ноду, а не релей: запасной адрес идёт отдельным фактом
+  const exits = byRelay ? exitsOf(shown) : []
   return (
     <>
-      {byRelay ? (group.owner ?? t('loss.owner_unknown')) : <Where names={relayNames(shown)} />}
+      {byRelay ? (group.owner ?? t('loss.owner_unknown')) : <Where relays={shown} />}
+      {exits.length > 0 && ` · ${t('loss.quarantine_exit_via', { ip: exits.join(', ') })}`}
       {' · '}
       {reasonsBrief(shown, t)}
       {sessions > 0 && ` · ${t('loss.quarantine_sessions_short', { sessions: formatCount(sessions) })}`}
@@ -130,15 +157,14 @@ function Facts({ group, byRelay }: { group: AddressGroup; byRelay: boolean }) {
 
 function Situation({ relays, sustainedSeconds, now }: { relays: QuarantineItem[]; sustainedSeconds: number | null; now: number }) {
   const { t } = useTranslation()
-  const names = relayNames(relays)
-  const [{ state }] = relays
+  const state = situationState(relays[0])
   return (
     <div className="text-xs">
       <p className={state === 'blocked' ? 'text-danger' : 'text-dark-100'}>
         <span className="font-medium">
-          {t(`loss.quarantine_state_${state}`, { where: t('loss.quarantine_relays_loc', { count: names.length }) })}
+          {t(`loss.quarantine_state_${state}`, { where: t('loss.quarantine_relays_loc', { count: relayNames(relays).length }) })}
         </span>
-        <span className="text-dark-300"> · {relayList(names, t)}</span>
+        <span className="text-dark-300"> · {relayList(relayLabels(relays, t), t)}</span>
       </p>
       <p className="text-dark-400">{situationText(relays, sustainedSeconds, now, t)}</p>
     </div>
@@ -237,6 +263,9 @@ export default function QuarantineAddressRow({
               <span key={reason} className="block text-xs text-warning">
                 {t('loss.quarantine_partial', { reason: refusalText(reason, t) })}
               </span>
+            ))}
+            {exitRefusals(group.items).map(reason => (
+              <span key={reason} className="block text-xs text-warning">{exitRefusalText(reason, t)}</span>
             ))}
           </span>
         </button>

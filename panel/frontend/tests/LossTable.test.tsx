@@ -30,7 +30,7 @@ function address(target: string, owner: string | null, losses: Reading[], over: 
   const relays = losses.map(reading).sort((left, right) => right.loss_pct - left.loss_pct)
   return {
     target, ip, port: Number(port), owner, total_only: false, relays,
-    worst_loss: relays[0].loss_pct, episode: null, quarantined: [], ...over,
+    worst_loss: relays[0].loss_pct, episode: null, quarantined: [], reserve: {}, ...over,
   }
 }
 
@@ -107,5 +107,41 @@ describe('Потери: таблица адресов упорядочивает
     fireEvent.click(screen.getByText('10.0.0.1:443'))
 
     expect(screen.getAllByText('по IP релея').length).toBeGreaterThan(0)
+  })
+})
+
+describe('Потери: релей, который ведёт адрес через запасной', () => {
+  const MOVED = '10.0.0.7:443'
+  // Релей 10 сервер не слышит со своего выходного адреса и ведёт его через запасной
+  // Пара на запасном для автоотключения отключена: панель кладёт релей и в quarantined
+  const movedOn10 = (relays: LossRelay[], quarantined: number[] = [10]): LossTarget => ({
+    ...address(MOVED, 'тубо', [0]), relays, worst_loss: relays[0].loss_pct, quarantined, reserve: { '10': '10.0.0.113' },
+  })
+  const rowOf = (text: string) => screen.getByText(text).closest('tr') as HTMLElement
+
+  it('вместо «не отвечает» и процента — «на запасном» с адресом', async () => {
+    await open([movedOn10([reading(SILENT, 9), reading(0, 0)])])
+    expect(rowOf(MOVED).textContent).toContain('на запасном 10.0.0.113')
+    expect(rowOf(MOVED).textContent).not.toContain('не отвечает')
+    expect(rowOf(MOVED).textContent).not.toContain('отключён')
+
+    fireEvent.click(screen.getByText(MOVED))
+
+    expect(rowOf('релей 10').textContent).toContain('на запасном 10.0.0.113')
+    expect(rowOf('релей 10').textContent).not.toMatch(/не отвечает|%/)
+  })
+
+  it('переведённый релей потерей не считается: в строке адреса — худший из остальных', async () => {
+    await open([movedOn10([reading(SILENT, 9), reading(SILENT, 1), reading(0, 0)], [2, 10])])
+
+    expect(rowOf(MOVED).textContent).toContain('не отвечает')
+    expect(rowOf(MOVED).textContent).not.toContain('на запасном')
+    expect(rowOf(MOVED).textContent).toContain('1 из 3')
+    expect(rowOf(MOVED).textContent).toContain('отключён на 1 релее')
+
+    fireEvent.click(screen.getByText(MOVED))
+
+    expect(rowOf('релей 10').textContent).toContain('на запасном 10.0.0.113')
+    expect(rowOf('релей 2').textContent).toContain('не отвечает')
   })
 })

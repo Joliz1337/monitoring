@@ -8,6 +8,8 @@ interface Props {
   servers: Server[]
   value: QuarantineSettingsData
   onChange: (next: QuarantineSettingsData) => void
+  // С какой версии нода умеет переводить на другой адрес релея — её называет панель
+  reserveExitMinNode: string
 }
 
 const MODES: QuarantineMode[] = ['off', 'observe', 'enforce']
@@ -81,10 +83,16 @@ function fromInput(threshold: Threshold, typed: string): number {
   return threshold.perInputUnit === 1 ? stored : Math.round(stored)
 }
 
-export default function QuarantineSettings({ servers, value, onChange }: Props) {
+export default function QuarantineSettings({ servers, value, onChange, reserveExitMinNode }: Props) {
   const { t } = useTranslation()
   const chosen = notifyChoice(value)
   const shareValid = isDeadShareValid(value.notify_dead_share_pct)
+
+  // Запасной адрес выбирается по ответу сервера на проверку «как клиент»: без неё перевод гаснет
+  const toggleClientProbe = () => {
+    const clientProbe = !value.client_probe
+    onChange({ ...value, client_probe: clientProbe, reserve_exit: clientProbe && value.reserve_exit })
+  }
 
   return (
     <div className="space-y-5">
@@ -140,7 +148,22 @@ export default function QuarantineSettings({ servers, value, onChange }: Props) 
           <p className="text-sm text-dark-200">{t('loss.quarantine_client_probe')}</p>
           <p className="text-xs text-dark-500">{t('loss.quarantine_client_probe_hint')}</p>
         </div>
-        <Toggle on={value.client_probe} onClick={() => onChange({ ...value, client_probe: !value.client_probe })} />
+        <Toggle on={value.client_probe} onClick={toggleClientProbe} title={t('loss.quarantine_client_probe')} />
+      </div>
+      <div className="flex items-center justify-between gap-4">
+        <div>
+          <p className="text-sm text-dark-200">{t('loss.quarantine_reserve_exit')}</p>
+          <p className="text-xs text-dark-500">{t('loss.quarantine_reserve_exit_hint', { version: reserveExitMinNode })}</p>
+          {!value.client_probe && (
+            <p className="text-xs text-warning mt-1">{t('loss.quarantine_reserve_exit_needs_probe')}</p>
+          )}
+        </div>
+        <Toggle
+          on={value.client_probe && value.reserve_exit}
+          onClick={() => onChange({ ...value, reserve_exit: !value.reserve_exit })}
+          disabled={!value.client_probe}
+          title={t('loss.quarantine_reserve_exit')}
+        />
       </div>
       <div className="flex items-center justify-between gap-4">
         <div>

@@ -1,5 +1,6 @@
-import type { QuarantineBlockedReason, QuarantineItem } from '../../api/client'
+import type { QuarantineBlockedReason, QuarantineExitRefusal, QuarantineItem } from '../../api/client'
 import i18n from '../../i18n'
+import { exitRefusal } from './quarantineGroups'
 
 type Translate = (key: string, options?: Record<string, unknown>) => string
 
@@ -42,6 +43,20 @@ function worst(relays: QuarantineItem[], pick: (relay: QuarantineItem) => number
 
 export function refusalText(reason: QuarantineBlockedReason | null, t: Translate): string {
   return t(`loss.quarantine_blocked_${reason ?? 'error'}`)
+}
+
+export function exitRefusalText(reason: QuarantineExitRefusal, t: Translate): string {
+  return t('loss.quarantine_exit_refused', { reason: t(`loss.quarantine_exit_refused_${reason}`) })
+}
+
+// Релей, который ведёт сервер через запасной адрес, назван вместе с этим адресом. Без различия
+// портов один релей приходит несколькими записями — каждая пара «релей — запасной» один раз
+export function relayLabels(items: QuarantineItem[], t: Translate): string[] {
+  const labels = new Set<string>()
+  for (const item of items) {
+    labels.add(item.exit === null ? item.server_name : `${item.server_name} ${t('loss.quarantine_exit_via', { ip: item.exit })}`)
+  }
+  return [...labels]
 }
 
 export function relayList(names: string[], t: Translate): string {
@@ -117,5 +132,7 @@ export function situationText(relays: QuarantineItem[], sustainedSeconds: number
   const sessions = relays.reduce((sum, relay) => sum + relay.sessions, 0)
   if (sessions > 0) parts.push(t('loss.quarantine_sessions_moved', { sessions: formatCount(sessions) }))
   if (partialReason) parts.push(t('loss.quarantine_partial', { reason: refusalText(partialReason, t) }))
+  const refused = exitRefusal(relays[0])
+  if (refused) parts.push(exitRefusalText(refused, t))
   return parts.join(' · ')
 }
