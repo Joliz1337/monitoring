@@ -26,6 +26,11 @@ TCP-правил DNAT. Ничего из этого нет — цикл прос
 пути «адрес назначения — свой адрес» ведётся своё окно, а остальные адреса релея
 проверяются справочно, отдельными задачами. Справочные результаты ничего не
 решают — их читает только подсказка на странице «Потери».
+
+Исключение — поиск запасного адреса по просьбе панели: сервер HAProxy, молчащий с
+выходных адресов правила или уже переведённый на запасной, проверяется «как
+клиент» каждый раунд сразу со всех адресов релея, и в метрики уходит, сколько
+проверок подряд дал каждый путь, — по этому панель решает перевод.
 """
 
 import asyncio
@@ -82,12 +87,15 @@ CLIENT_PROBE_INTERVAL_SEC = 30.0
 CLIENT_PROBE_LEASE_SEC = 120.0
 # Раунд, в котором подключиться не удалось, вердикта не даёт: прежний живёт столько
 CLIENT_PROBE_VALID_SEC = 90.0
-MAX_CONCURRENT_CLIENT_PROBES = 32
+# Раунд укладывается в интервал и тогда, когда под учащённой проверкой молчат все серверы
+# разом: MAX_TARGETS × 2 выходных адреса × таймаут рукопожатия 4 с / 96 ≈ 21 с
+MAX_CONCURRENT_CLIENT_PROBES = 96
 # Справочные проверки с адресов релея, которыми правило не ходит: окно короче
 # основного — адреса проверяются по очереди, и длинное окно копилось бы часами
 REFERENCE_WINDOW_ATTEMPTS = 30
 MAX_CONCURRENT_REFERENCE_ATTEMPTS = 32
-MAX_CONCURRENT_REFERENCE_CLIENT_PROBES = 16
+# Учащённая проверка шлёт рукопожатия со всех запасных адресов молчащего сервера, не по одному
+MAX_CONCURRENT_REFERENCE_CLIENT_PROBES = 96
 # Каждый лишний адрес в очереди — реже проверка каждого: больше стольких не берётся
 MAX_SPARE_WAYS = 8
 
@@ -338,6 +346,25 @@ def _verdict_lifetime(queue: int) -> float:
     return CLIENT_PROBE_VALID_SEC + CLIENT_PROBE_INTERVAL_SEC * (queue - 1)
 
 
+@dataclass(frozen=True)
+class Seen:
+    """Последняя проверка пути «как клиент»: ответил ли сервер, когда она кончилась и сколько
+    проверок подряд дали тот же вердикт."""
+    answered: bool
+    at: float
+    checks: int = 1
+
+    def fresh(self, now: float, queue: int) -> bool:
+        return now - self.at <= _verdict_lifetime(queue)
+
+
+def next_seen(previous: Optional[Seen], answered: bool, finished: float, queue: int) -> Seen:
+    """Счёт подряд продолжает только тот же вердикт, пока прежний не устарел: смена вердикта
+    и перерыв в проверках начинают его заново."""
+    in_a_row = previous is not None and previous.answered == answered and previous.fresh(finished, queue)
+    return Seen(answered, finished, previous.checks + 1 if in_a_row else 1)
+
+
 def haproxy_targets(stats: HAProxyStatsResponse) -> set[Target]:
     return {target for _, target, _ in haproxy_rows(stats)}
 
@@ -407,6 +434,9 @@ class AttemptWindow:
     def record(self, rtt_ms: Optional[float]) -> None:
         self._results.append(rtt_ms)
 
+    def all_lost(self) -> bool:
+        return bool(self._results) and all(rtt_ms is None for rtt_ms in self._results)
+
     def stats(self) -> Optional[ProbeStats]:
         if not self._results:
             return None
@@ -429,11 +459,16 @@ class LossProbe:
         client_probe_fn: Callable[..., Awaitable[Optional[bool]]] = client_probe.probe,
         clock: Callable[[], float] = time.monotonic,
         source_ip_fn: Callable[[str, int], Optional[str]] = default_source_ip,
+        active_exit_fn: Callable[[Target], Optional[str]] = lambda _target: None,
+        reserve_stalled_fn: Callable[[Target], Optional[bool]] = lambda _target: None,
     ):
         self._discover = discover
         self._attempt = attempt_fn
         self._downs = downs_fn
         self._stalled = stalled_fn
+        # Запасной адрес, чья строка HAProxy сейчас в работе у сервера, и слежение за её ответами
+        self._active_exit = active_exit_fn
+        self._reserve_stalled = reserve_stalled_fn
         self._client_probe = client_probe_fn
         self._proxy_headers: dict[Target, ProxyHeader] = {}
         self._exits: dict[Target, Exits] = {}
@@ -444,11 +479,13 @@ class LossProbe:
         # Источники, которые панели разрешено читать: остальные адреса не проверяются
         self._client_sources: set[Source] = set()
         self._clock = clock
-        # (адрес, выходной адрес) → ответил ли на последнюю проверку «как клиент» и когда она была
-        self._answers: dict[tuple[Target, Optional[str]], tuple[bool, float]] = {}
+        # (адрес, выходной адрес) → последняя проверка «как клиент», давшая вердикт
+        self._answers: dict[Way, Seen] = {}
         # (адрес, выходной адрес) → когда закончилась последняя проверка, чем бы ни кончилась
-        self._tried: dict[tuple[Target, Optional[str]], float] = {}
+        self._tried: dict[Way, float] = {}
         self._client_wanted_until = 0.0
+        # Панель просит искать молчащим серверам запасные адреса — срок тот же, что у просьбы о проверке
+        self._reserve_asked = False
         self._next_client_round = 0.0
         self._client_task: Optional[asyncio.Task] = None
         self._client_semaphore = asyncio.Semaphore(MAX_CONCURRENT_CLIENT_PROBES)
@@ -463,7 +500,7 @@ class LossProbe:
         # остальные — справочными попытками; в решения идёт только общее окно адреса
         self._exit_windows: dict[Way, AttemptWindow] = {}
         self._spare_windows: dict[Way, AttemptWindow] = {}
-        self._spare_answers: dict[Way, tuple[bool, float]] = {}
+        self._spare_answers: dict[Way, Seen] = {}
         self._reference_rounds = 0
         self._reference_client_rounds = 0
         self._next_reference_client_round = 0.0
@@ -557,12 +594,15 @@ class LossProbe:
         self._start_reference_round()
         await self.run_round()
 
-    def request_client_probe(self, sources: set[Source]) -> None:
+    def request_client_probe(self, sources: set[Source], reserve: bool = False) -> None:
         """Панель просит проверять адреса как клиент; без повторной просьбы проверка
         прекращается. `sources` — разделы, которые панели разрешено читать: адреса
-        остальных она не увидит, и слать им рукопожатия незачем."""
+        остальных она не увидит, и слать им рукопожатия незачем. `reserve` — искать
+        молчащим серверам запасные адреса; просьба без него (панель выключила поиск)
+        учащённую проверку прекращает сразу."""
         self._client_wanted_until = self._clock() + CLIENT_PROBE_LEASE_SEC
         self._client_sources = sources
+        self._reserve_asked = reserve
 
     async def probe_as_client(self, target: Target) -> Optional[bool]:
         """Разовая проверка по запросу панели — с тем же заголовком и с тех же адресов,
@@ -588,8 +628,8 @@ class LossProbe:
     async def _run_client_round(self) -> None:
         turn, self._client_rounds = self._client_rounds, self._client_rounds + 1
         ways = [
-            (target, self._exit_in_turn(target, turn))
-            for target, sources in self._sources.items() if sources & self._client_sources
+            way for target, sources in self._sources.items() if sources & self._client_sources
+            for way in self._client_ways(target, turn)
         ]
         verdicts = await asyncio.gather(
             *(self._limited_client_probe(target, local_ip) for target, local_ip in ways),
@@ -606,7 +646,38 @@ class LossProbe:
                 continue
             self._tried[way] = finished
             if isinstance(answered, bool):
-                self._answers[way] = (answered, finished)
+                self._answers[way] = next_seen(self._answers.get(way), answered, finished, len(self.exits_for(way[0])))
+
+    def _client_ways(self, target: Target, turn: int) -> list[Way]:
+        if self._boosted(target):
+            return [(target, local_ip) for local_ip in self.exits_for(target)]
+        return [(target, self._exit_in_turn(target, turn))]
+
+    def _boosted(self, target: Target) -> bool:
+        """Учащённая проверка: каждый раунд со всех своих адресов релея, а не с одного по кругу, —
+        иначе подтверждения для перевода на запасной адрес набирались бы десятки минут. Идёт по
+        просьбе панели у сервера HAProxy (запасная строка бывает только у него), который молчит
+        с выходных адресов правила либо уже переведён на запасной."""
+        if not self._reserve_asked or self._clock() >= self._client_wanted_until:
+            return False
+        if Source.HAPROXY not in self._sources.get(target, set()) & self._client_sources:
+            return False
+        if self._active_exit(target) is not None:
+            return True
+        return {seen.answered for seen in self._exit_verdicts(target) if seen is not None} == {False}
+
+    def _exit_verdicts(self, target: Target) -> list[Optional[Seen]]:
+        """Свежие вердикты выходных адресов правила по порядку; устаревший — None."""
+        exits = self.exits_for(target)
+        now = self._clock()
+        seen_by_exit = [self._answers.get((target, local_ip)) for local_ip in exits]
+        return [seen if seen is not None and seen.fresh(now, len(exits)) else None for seen in seen_by_exit]
+
+    def _silent_checks(self, target: Target) -> int:
+        verdicts = self._exit_verdicts(target)
+        if any(seen is None or seen.answered for seen in verdicts):
+            return 0
+        return min(seen.checks for seen in verdicts)
 
     async def _limited_client_probe(self, target: Target, local_ip: Optional[str]) -> Optional[bool]:
         async with self._client_semaphore:
@@ -616,10 +687,7 @@ class LossProbe:
         exits = self.exits_for(target)
         valid_for = _verdict_lifetime(len(exits))
         now = self._clock()
-        fresh = [
-            seen[0] for local_ip in exits
-            if (seen := self._answers.get((target, local_ip))) is not None and now - seen[1] <= valid_for
-        ]
+        fresh = [seen.answered for seen in self._exit_verdicts(target) if seen is not None]
         if any(fresh):
             return True
         # Молчание — вердикт, только когда испробованы все выходные адреса: после запуска и у
@@ -692,12 +760,27 @@ class LossProbe:
 
     async def run_reference_client_round(self) -> None:
         turn, self._reference_client_rounds = self._reference_client_rounds, self._reference_client_rounds + 1
-        ways = self._spare_in_turn(turn, self._client_sources)
+        ways = self._reference_client_ways(turn)
         verdicts = await asyncio.gather(*(self._reference_client_probe(way) for way in ways), return_exceptions=True)
         finished = self._clock()
         for way, answered in zip(ways, verdicts):
-            if isinstance(answered, bool) and way[1] in self.spare_for(way[0]):
-                self._spare_answers[way] = (answered, finished)
+            spare = self.spare_for(way[0])
+            if isinstance(answered, bool) and way[1] in spare:
+                self._spare_answers[way] = next_seen(self._spare_answers.get(way), answered, finished, len(spare))
+
+    def _reference_client_ways(self, turn: int) -> list[Way]:
+        """Серверу под учащённой проверкой — все запасные адреса, с которых до него доходит
+        подключение: адрес без дороги рукопожатий не получает. Остальным — по одному по кругу."""
+        ways = []
+        for target, local_ip in self._spare_in_turn(turn, self._client_sources):
+            if not self._boosted(target):
+                ways.append((target, local_ip))
+                continue
+            for spare in self.spare_for(target):
+                window = self._spare_windows.get((target, spare))
+                if window is None or not window.all_lost():
+                    ways.append((target, spare))
+        return ways
 
     async def _reference_client_probe(self, way: Way) -> Optional[bool]:
         target, local_ip = way
@@ -713,6 +796,7 @@ class LossProbe:
         # Счётчики HAProxy видят, что клиентам сервер отвечает: значит, он просто не говорит
         # с незнакомцем, и молчание на проверку ничего не значит — как в общем вердикте адреса
         silence_counts = self._stalled(target) is not False
+        active_exit = self._active_exit(target)
         used = [
             self._way_row(self._exit_windows.get((target, local_ip)), self._answers.get((target, local_ip)),
                           local_ip or self._default_ips.get(target), True, len(exits), silence_counts)
@@ -720,7 +804,7 @@ class LossProbe:
         ]
         unused = [
             self._way_row(self._spare_windows.get((target, local_ip)), self._spare_answers.get((target, local_ip)),
-                          local_ip, False, len(spare), silence_counts)
+                          local_ip, False, len(spare), silence_counts, active=local_ip == active_exit)
             for local_ip in spare
         ]
         return [row for row in used + unused if row is not None]
@@ -735,20 +819,47 @@ class LossProbe:
             if sources & readable and (rows := self.ways((ip, port)))
         ]
 
-    def _way_row(self, window: Optional[AttemptWindow], seen: Optional[tuple[bool, float]],
-                 local_ip: Optional[str], used: bool, queue: int, silence_counts: bool) -> Optional[dict]:
+    def _way_row(self, window: Optional[AttemptWindow], seen: Optional[Seen], local_ip: Optional[str],
+                 used: bool, queue: int, silence_counts: bool, active: bool = False) -> Optional[dict]:
         stats = window.stats() if window else None
         if stats is None:
             return None
-        fresh = seen is not None and self._clock() - seen[1] <= _verdict_lifetime(queue)
-        answers = seen[0] if fresh else None
+        answers = seen.answered if seen is not None and seen.fresh(self._clock(), queue) else None
         return {
-            "local_ip": local_ip, "used": used,
+            "local_ip": local_ip, "used": used, "active": active,
             "loss_pct": stats.loss_pct, "rtt_ms": stats.rtt_ms, "samples": stats.samples,
             "answers": None if answers is False and not silence_counts else answers,
             # Адреса очереди проверяются по одному за раунд: окно пути набрано за столько секунд
             "span_sec": round(stats.samples * ATTEMPT_INTERVAL_SEC * queue),
         }
+
+    def _reserve_rows(self, target: Target) -> list[dict]:
+        """Запасные адреса сервера под учащённой проверкой — по ним панель решает перевод.
+        Адрес без справочного окна не показывается: о его дороге ничего не известно."""
+        active_exit = self._active_exit(target)
+        spare = self.spare_for(target)
+        now = self._clock()
+        rows = []
+        for local_ip in spare:
+            window = self._spare_windows.get((target, local_ip))
+            stats = window.stats() if window else None
+            if stats is None:
+                continue
+            active = local_ip == active_exit
+            stalled = self._reserve_stalled(target) if active else None
+            seen = self._spare_answers.get((target, local_ip))
+            fresh = seen if seen is not None and seen.fresh(now, len(spare)) else None
+            answers = fresh.answered if fresh is not None else None
+            rows.append({
+                "ip": local_ip,
+                # То же вето, что у основного адреса: клиенты запасной строки ответы получают,
+                # значит, сервер просто не говорит с незнакомцем
+                "answers": None if answers is False and stalled is False else answers,
+                "checks": fresh.checks if fresh is not None else 0,
+                "loss_pct": stats.loss_pct, "rtt_ms": stats.rtt_ms, "samples": stats.samples,
+                "active": active, "stalled": stalled,
+            })
+        return rows
 
     def stats_for(self, target: Optional[Target]) -> Optional[ProbeStats]:
         """Итог основного окна адреса; справочные проверки сюда не входят."""
@@ -782,11 +893,15 @@ class LossProbe:
                 continue
             # Падения и ответы сервера — сведения HAProxy: у цели DNAT их нет
             in_haproxy = Source.HAPROXY in shown
-            entries.append({
+            entry = {
                 "ip": ip, "port": port, **stats.model_dump(),
                 "downs": self._downs((ip, port)) if in_haproxy else None,
                 "stalled": self._stalled((ip, port)) if in_haproxy else None,
-            })
+            }
+            if in_haproxy and self._boosted((ip, port)):
+                entry["silent_checks"] = self._silent_checks((ip, port))
+                entry["reserve"] = self._reserve_rows((ip, port))
+            entries.append(entry)
         return entries
 
     async def start(self) -> None:
@@ -866,9 +981,14 @@ _probe: Optional[LossProbe] = None
 def get_loss_probe() -> LossProbe:
     global _probe
     if _probe is None:
+        # Модуль автоотключения сам импортирует этот — сверху импорт был бы круговым
+        from app.services.haproxy_quarantine import get_quarantine
+
         _probe = LossProbe(
             discover=discover_all,
             downs_fn=get_down_counter().downs,
             stalled_fn=get_traffic_watch().stalled,
+            active_exit_fn=lambda target: get_quarantine().reserve_exits().get(target),
+            reserve_stalled_fn=get_reserve_traffic_watch().stalled,
         )
     return _probe

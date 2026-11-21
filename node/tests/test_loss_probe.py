@@ -30,19 +30,21 @@ from app.models.haproxy import (  # noqa: E402
     HAProxyStatRow,
     HAProxyStatsResponse,
 )
-from app.models.loss_probe import CHECK_ATTEMPTS_MAX, LossCheckRequest, ProbeStats  # noqa: E402
+from app.models.loss_probe import CHECK_ATTEMPTS_MAX, LossCheckRequest, LossProbeEntry, ProbeStats  # noqa: E402
 from app.services.haproxy_down_counter import DownCounter  # noqa: E402
 from app.services.haproxy_traffic_watch import TrafficWatch  # noqa: E402
 from app.routers import loss_probe as loss_probe_router  # noqa: E402
 from app.services import loss_probe as loss_probe_module  # noqa: E402
-from app.services.client_probe import ProxyHeader  # noqa: E402
+from app.services.client_probe import CLIENT_PROBE_TIMEOUT_SEC, ProxyHeader  # noqa: E402
 from app.services.loss_probe import (  # noqa: E402
     CLIENT_PROBE_INTERVAL_SEC,
     CLIENT_PROBE_LEASE_SEC,
     CLIENT_PROBE_VALID_SEC,
     APPLY_SETTLE_SEC,
+    MAX_CONCURRENT_CLIENT_PROBES,
     MAX_SPARE_WAYS,
     MAX_TARGETS,
+    REFERENCE_WINDOW_ATTEMPTS,
     TARGETS_REFRESH_SEC,
     UNKNOWN_GRACE_SEC,
     AttemptWindow,
@@ -524,15 +526,40 @@ class RealDataPathTests(unittest.TestCase):
         probe._windows[target].record(5.0)
         self.assertIs(probe.snapshot({Source.HAPROXY})[0]["stalled"], True)
 
+    def test_probe_singleton_reads_the_reserve_exit_and_its_watch(self):
+        from app.services import haproxy_quarantine
+        from app.services import loss_probe as loss_probe_module
+
+        target = ("10.0.0.5", 443)
+        quarantine = mock.Mock(reserve_exits=mock.Mock(return_value={target: "10.0.0.113"}))
+        reserve_watch = mock.Mock(stalled=mock.Mock(return_value=False))
+        with mock.patch.object(loss_probe_module, "_probe", None), \
+                mock.patch.object(loss_probe_module, "get_reserve_traffic_watch", return_value=reserve_watch), \
+                mock.patch.object(haproxy_quarantine, "get_quarantine", return_value=quarantine):
+            probe = loss_probe_module.get_loss_probe()
+            self.assertEqual(probe._active_exit(target), "10.0.0.113")
+        self.assertIs(probe._reserve_stalled(target), False)
+
     def test_metrics_route_passes_the_panel_request_for_the_client_probe(self):
         from app.routers import metrics as metrics_router
 
         collector = mock.Mock(get_all_metrics=mock.AsyncMock(return_value={}))
         with mock.patch.object(metrics_router, "get_collector", return_value=collector):
-            asyncio.run(metrics_router.get_all_metrics(window=None, client_probe=False))
+            asyncio.run(metrics_router.get_all_metrics(window=None, client_probe=False, reserve=False))
             collector.request_client_probe.assert_not_called()
-            asyncio.run(metrics_router.get_all_metrics(window=None, client_probe=True))
-        collector.request_client_probe.assert_called_once_with()
+            asyncio.run(metrics_router.get_all_metrics(window=None, client_probe=True, reserve=False))
+        collector.request_client_probe.assert_called_once_with(reserve=False)
+
+    def test_metrics_route_passes_the_request_for_reserve_addresses(self):
+        from app.routers import metrics as metrics_router
+
+        collector = mock.Mock(get_all_metrics=mock.AsyncMock(return_value={}))
+        with mock.patch.object(metrics_router, "get_collector", return_value=collector):
+            # Запасные ищутся только вместе с проверкой «как клиент»: без неё просьбы нет
+            asyncio.run(metrics_router.get_all_metrics(window=None, client_probe=False, reserve=True))
+            collector.request_client_probe.assert_not_called()
+            asyncio.run(metrics_router.get_all_metrics(window=None, client_probe=True, reserve=True))
+        collector.request_client_probe.assert_called_once_with(reserve=True)
 
     def test_probe_is_asked_only_for_what_the_panel_may_read(self):
         # Панель с правами «только мониторинг» бэкендов не видит — и рукопожатий к ним не заказывает
@@ -542,7 +569,9 @@ class RealDataPathTests(unittest.TestCase):
         collector._loss_probe = mock.Mock()
         collector._loss_probe_sources = {Source.DNAT}
         collector.request_client_probe()
-        collector._loss_probe.request_client_probe.assert_called_once_with({Source.DNAT})
+        collector._loss_probe.request_client_probe.assert_called_once_with({Source.DNAT}, reserve=False)
+        collector.request_client_probe(reserve=True)
+        collector._loss_probe.request_client_probe.assert_called_with({Source.DNAT}, reserve=True)
 
     def test_discovery_finds_the_header_of_a_server_named_by_a_domain(self):
         config = "backend backend_tcp_relay\n    server srv1 backend.example:443 resolvers mydns check send-proxy\n"
@@ -1322,6 +1351,175 @@ class WaysTests(unittest.IsolatedAsyncioTestCase):
                          (True, 0.0, 3))
         self.assertEqual((rows["127.0.0.3"]["used"], rows["127.0.0.3"]["loss_pct"], rows["127.0.0.3"]["samples"]),
                          (False, 0.0, 3))
+
+
+BACKEND = ("10.0.0.5", 443)
+RULE_EXITS = ("10.0.0.97", "10.0.0.98")
+SPARE_IPS = ("10.0.0.113", "10.0.0.114")
+
+
+class OwnAddressClientProbe(FakeClientProbe):
+    """Проверка «как клиент» к одному серверу: в маршрутах — только свой адрес релея, с которого она ушла."""
+
+    async def __call__(self, ip: str, port: int, proxy=None, local_ip=None):
+        self.routes.append(local_ip)
+        return self.verdicts.get((ip, port, local_ip), self.verdicts.get((ip, port)))
+
+
+class FrequentProbeTests(unittest.IsolatedAsyncioTestCase):
+    """Поиск запасного адреса: панель решает перевод по нескольким проверкам подряд, а молчащий
+    сервер проверяется сразу со всех адресов релея, чтобы подтверждения набирались за минуты."""
+
+    def make(self, verdicts: dict, reserve: bool, unreachable=(), active_exit=None, reserve_stalled=None,
+             sources: frozenset = frozenset({Source.HAPROXY})) -> LossProbe:
+        self.clock = FakeClock()
+        self.client = OwnAddressClientProbe(verdicts)
+        self.reserve = reserve
+        targets, exits, local_ips = {BACKEND: set(sources)}, {BACKEND: RULE_EXITS}, RULE_EXITS + SPARE_IPS
+        probe = LossProbe(
+            discover=lambda: Discovery(targets, exits=exits, local_ips=local_ips),
+            attempt_fn=RoutedAttempts({ip: None for ip in unreachable}), client_probe_fn=self.client,
+            clock=self.clock, active_exit_fn={BACKEND: active_exit}.get,
+            reserve_stalled_fn=lambda _target: reserve_stalled,
+        )
+        probe.refresh_targets(targets, exits=exits, local_ips=local_ips)
+        for local_ip in SPARE_IPS:
+            window = probe._spare_windows.setdefault((BACKEND, local_ip), AttemptWindow(REFERENCE_WINDOW_ATTEMPTS))
+            for _ in range(REFERENCE_WINDOW_ATTEMPTS):
+                window.record(None if local_ip in unreachable else 10.0)
+        return probe
+
+    async def round(self, probe: LossProbe, advance: float = 0.0, ask: bool = True) -> None:
+        self.clock.now += advance
+        if ask:
+            probe.request_client_probe(set(Source), reserve=self.reserve)
+        await probe.tick(self.clock.now)
+        for task in (probe._client_task, probe._reference_client_task, probe._reference_task):
+            if task is not None:
+                await task
+
+    @staticmethod
+    def entry(probe: LossProbe) -> dict:
+        return next(entry for entry in probe.snapshot(set(Source)) if (entry["ip"], entry["port"]) == BACKEND)
+
+    async def test_checks_count_the_same_verdict_in_a_row(self):
+        probe = self.make({BACKEND: False}, reserve=True)
+        # Первый раунд — один выходной адрес по кругу: со всех сервер проверяется со второго
+        for _ in range(4):
+            await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
+        self.assertEqual(self.entry(probe)["silent_checks"], 3)
+        self.client.verdicts[BACKEND] = True
+        await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
+        self.assertEqual(self.entry(probe).get("silent_checks", 0), 0)
+
+    async def test_silent_server_is_probed_from_every_address_each_round(self):
+        probe = self.make({BACKEND: False, (*BACKEND, "10.0.0.113"): True, (*BACKEND, "10.0.0.114"): True},
+                          reserve=True)
+        await self.round(probe)                                   # первый вердикт: молчит с одного выходного
+        self.client.routes.clear()
+        await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
+        self.assertEqual(sorted(self.client.routes), ["10.0.0.113", "10.0.0.114", "10.0.0.97", "10.0.0.98"])
+
+    async def test_without_the_request_rounds_stay_as_before(self):
+        probe = self.make({BACKEND: False}, reserve=False)
+        await self.round(probe)
+        self.client.routes.clear()
+        await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
+        self.assertEqual(len(self.client.routes), 2)              # один выходной и один справочный, по кругу
+        self.assertNotIn("reserve", self.entry(probe))
+        self.assertEqual(self.entry(probe).get("silent_checks", 0), 0)
+
+    async def test_request_without_reserve_ends_frequent_probing_at_once(self):
+        # Панель выключила поиск запасных: следующая же просьба без них возвращает прежний порядок
+        probe = self.make({BACKEND: False}, reserve=True)
+        await self.round(probe)
+        self.assertIn("reserve", self.entry(probe))
+        probe.request_client_probe(set(Source))
+        self.assertNotIn("reserve", self.entry(probe))
+        self.reserve = False
+        self.client.routes.clear()
+        await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
+        self.assertEqual(len(self.client.routes), 2)
+
+    async def test_address_without_a_road_gets_no_handshake(self):
+        probe = self.make({BACKEND: False}, reserve=True, unreachable=("10.0.0.114",))   # справочное окно: 100 % потерь
+        await self.round(probe)
+        self.client.routes.clear()
+        await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
+        self.assertNotIn("10.0.0.114", self.client.routes)
+        self.assertIn("10.0.0.113", self.client.routes)
+
+    async def test_reserve_rows_carry_checks_loss_and_activity(self):
+        probe = self.make({BACKEND: False, (*BACKEND, "10.0.0.113"): True}, reserve=True,
+                          active_exit="10.0.0.113", reserve_stalled=False)
+        for _ in range(3):
+            await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
+        row = next(way for way in self.entry(probe)["reserve"] if way["ip"] == "10.0.0.113")
+        self.assertEqual((row["answers"], row["checks"], row["active"], row["stalled"]), (True, 3, True, False))
+        self.assertEqual(set(row), {"ip", "answers", "checks", "loss_pct", "rtt_ms", "samples", "active", "stalled"})
+
+    async def test_silence_of_the_active_reserve_is_not_shown_when_its_clients_are_answered(self):
+        # То же вето, что у основного: клиенты запасной строки ответы получают — молчание незнакомцу ничего не значит
+        probe = self.make({BACKEND: False}, reserve=True, active_exit="10.0.0.113", reserve_stalled=False)
+        await self.round(probe)
+        rows = {way["ip"]: way for way in self.entry(probe)["reserve"]}
+        self.assertEqual((rows["10.0.0.113"]["answers"], rows["10.0.0.113"]["stalled"]), (None, False))
+        self.assertEqual((rows["10.0.0.114"]["answers"], rows["10.0.0.114"]["stalled"]), (False, None))
+
+    async def test_server_on_the_reserve_stays_under_frequent_probing(self):
+        probe = self.make({BACKEND: True}, reserve=True, active_exit="10.0.0.113")
+        await self.round(probe)
+        self.client.routes.clear()
+        await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
+        self.assertEqual(len(self.client.routes), 4)
+
+    async def test_dnat_target_is_not_probed_more_often(self):
+        # Запасная строка бывает только у сервера HAProxy: цель DNAT перевести некуда, и лишние рукопожатия ей ни к чему
+        probe = self.make({BACKEND: False}, reserve=True, sources=frozenset({Source.DNAT}))
+        await self.round(probe)
+        self.client.routes.clear()
+        await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
+        self.assertEqual(len(self.client.routes), 2)
+        self.assertNotIn("reserve", self.entry(probe))
+
+    async def test_healthy_server_has_no_reserve_block(self):
+        probe = self.make({BACKEND: True}, reserve=True)
+        await self.round(probe)
+        self.assertNotIn("reserve", self.entry(probe))
+
+    async def test_lapsed_request_forgets_the_counts(self):
+        probe = self.make({BACKEND: False}, reserve=True)
+        for _ in range(3):
+            await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
+        await self.round(probe, advance=CLIENT_PROBE_LEASE_SEC + 1, ask=False)
+        await self.round(probe)
+        self.assertLessEqual(self.entry(probe)["silent_checks"], 1)
+
+    async def test_entry_without_frequent_probing_keeps_its_old_fields(self):
+        # Метрики идут через модель ответа: значения по умолчанию добавили бы новые поля в каждую запись
+        probe = self.make({BACKEND: True}, reserve=True)
+        await self.round(probe)
+        dumped = LossProbeEntry.model_validate(self.entry(probe)).model_dump(mode="json")
+        self.assertEqual(set(dumped), {"ip", "port", "loss_pct", "rtt_ms", "samples", "answers", "downs", "stalled"})
+
+    async def test_entry_under_frequent_probing_carries_its_fields_through_the_model(self):
+        probe = self.make({BACKEND: False, (*BACKEND, "10.0.0.113"): True}, reserve=True)
+        for _ in range(4):
+            await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
+        dumped = LossProbeEntry.model_validate(self.entry(probe)).model_dump(mode="json")
+        self.assertEqual(dumped["silent_checks"], 3)
+        self.assertEqual([(way["ip"], way["answers"]) for way in dumped["reserve"]],
+                         [("10.0.0.113", True), ("10.0.0.114", False)])
+
+    def test_mass_silence_round_fits_the_interval(self):
+        # 256 серверов × 2 выходных адреса, каждое рукопожатие до таймаута
+        self.assertLessEqual(MAX_TARGETS * 2 * CLIENT_PROBE_TIMEOUT_SEC / MAX_CONCURRENT_CLIENT_PROBES,
+                             CLIENT_PROBE_INTERVAL_SEC)
+
+    async def test_ways_mark_the_address_in_use(self):
+        probe = self.make({BACKEND: False, (*BACKEND, "10.0.0.113"): True}, reserve=True, active_exit="10.0.0.113")
+        await self.round(probe)
+        self.assertEqual([way["local_ip"] for way in probe.ways(BACKEND) if way["active"]], ["10.0.0.113"])
 
 
 class WaysRouteTests(unittest.IsolatedAsyncioTestCase):

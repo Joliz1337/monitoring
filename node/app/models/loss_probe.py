@@ -22,6 +22,22 @@ class ProbeStats(BaseModel):
     answers: Optional[bool] = None
 
 
+class ReserveWay(BaseModel):
+    """Запасной адрес релея у сервера под учащённой проверкой: по таким строкам панель выбирает, куда его перевести."""
+    ip: str
+    # Ответил ли сервер с этого адреса на проверку «как клиент»; None — свежего вердикта нет
+    answers: Optional[bool] = None
+    # Сколько проверок подряд дали нынешний вердикт пути
+    checks: int = 0
+    loss_pct: float
+    rtt_ms: Optional[float] = None
+    samples: int
+    # Запасная строка HAProxy с этим адресом сейчас в работе
+    active: bool = False
+    # Слежение за ответами по запасной строке — только у активной
+    stalled: Optional[bool] = None
+
+
 class LossProbeEntry(ProbeStats):
     """Строка блока `loss_probe` в метриках."""
     ip: str
@@ -32,6 +48,13 @@ class LossProbeEntry(ProbeStats):
     # Клиенты шлют, а сервер HAProxy с этим адресом не отвечает ни байтом;
     # None — судить не по чему: мало новых сессий либо адреса в HAProxy нет
     stalled: Optional[bool] = None
+    # Поля учащённой проверки, которую панель просит для поиска запасного адреса. Метрики идут
+    # через эту модель, и запись сервера без такой проверки должна остаться прежней: значения
+    # по умолчанию в ответ не попадают (нет silent_checks — значит 0)
+    # Сколько проверок «как клиент» подряд сервер молчит с каждого выходного адреса правила (минимум по ним)
+    silent_checks: int = Field(0, exclude_if=lambda checks: checks == 0)
+    # None — учащённой проверки нет; [] — идёт, а запасных адресов с замером у сервера нет
+    reserve: Optional[list[ReserveWay]] = Field(None, exclude_if=lambda rows: rows is None)
 
 
 class WayStats(ProbeStats):
@@ -40,6 +63,8 @@ class WayStats(ProbeStats):
     local_ip: Optional[str] = None
     # Ходит ли этим адресом правило; False — адрес проверяется справочно
     used: bool
+    # Запасная строка HAProxy с этим адресом сейчас в работе
+    active: bool = False
     # За сколько секунд набрано окно пути: адреса одной очереди проверяются по одному за раунд
     span_sec: int
 
