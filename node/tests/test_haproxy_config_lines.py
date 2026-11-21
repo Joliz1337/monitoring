@@ -10,7 +10,7 @@ from app.services.haproxy_config_lines import (
 
 CONFIG = """# шапка
 global
-    stats socket /run/h.sock   # сокет
+    stats socket /run/h.sock   # socket
 
 defaults
     mode tcp
@@ -72,6 +72,35 @@ class ParseSectionsTests(unittest.TestCase):
     def test_comment_line_with_a_quote_is_still_a_comment(self):
         self.assertEqual(parse_sections("global\n    # it's a comment\n    maxconn 5\n")[-1].skeleton,
                          ("global", "maxconn 5"))
+
+    def test_repeated_server_name_keeps_the_first_and_leaves_a_trace_in_the_skeleton(self):
+        config = "backend b\n    server s 1.1.1.1:1\n    server s 2.2.2.2:2\n"
+        section = parse_sections(config)[-1]
+        self.assertEqual(list(section.servers), ["s"])
+        self.assertEqual(section.servers["s"].address, "1.1.1.1:1")
+        self.assertEqual(section.skeleton, ("backend b", "server s 2.2.2.2:2"))
+
+    def test_non_breaking_space_makes_the_line_opaque(self):
+        config = "frontend f\n    bind\xa0*:443\n"
+        self.assertEqual(parse_sections(config)[-1].skeleton, ("frontend f", "bind\xa0*:443"))
+
+    def test_non_ascii_trailing_comment_makes_the_line_opaque(self):
+        self.assertEqual(parse_sections("global\n    maxconn 5   # лимит\n")[-1].skeleton,
+                         ("global", "maxconn 5   # лимит"))
+
+    def test_non_ascii_comment_line_is_still_a_comment(self):
+        self.assertEqual(parse_sections("global\n    # только комментарий\n    maxconn 5\n")[-1].skeleton,
+                         ("global", "maxconn 5"))
+
+    def test_opaque_default_server_appears_once_in_the_skeleton(self):
+        config = 'backend b\n    default-server  check "x  y"\n    server s 1.1.1.1:1\n'
+        section = parse_sections(config)[-1]
+        self.assertEqual(section.skeleton, ("backend b", 'default-server  check "x  y"'))
+
+    def test_opaque_server_template_appears_once_in_the_skeleton(self):
+        config = 'backend b\n    server-template t 2 h:1 cookie "a  b"\n'
+        self.assertEqual(parse_sections(config)[-1].skeleton, ("backend b", 'server-template t 2 h:1 cookie "a  b"'))
+        self.assertIn(("b", "t"), template_lines(config))
 
 
 class ServerLinesTests(unittest.TestCase):

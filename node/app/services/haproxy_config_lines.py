@@ -23,9 +23,12 @@ DEFAULTS_SECTION = "defaults"
 # server <имя> <адрес> и server-template <префикс> <число> <адрес> — короче это уже не строка сервера
 MIN_SERVER_WORDS = 3
 MIN_TEMPLATE_WORDS = 4
-# Строка с кавычкой или обратной косой чертой не нормализуется: `#` и повторные пробелы внутри
-# кавычек значимы, и правка такой строки обязана менять скелет
+# Строка с кавычкой, обратной косой чертой или символом вне печатного ASCII не нормализуется:
+# `#` и пробелы внутри кавычек значимы, а str.split() считает разделителем NBSP и прочие
+# юникод-пробелы, которые HAProxy разделителем не считает. Правка такой строки обязана менять скелет
 OPAQUE_MARKS = frozenset('"\'\\')
+TAB = "\t"
+BLANK_EDGES = " \t\r"
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,10 @@ class _SectionBuilder:
         return Section(self.kind, self.name, tuple(self.skeleton), self.servers)
 
 
+def _is_opaque(text: str) -> bool:
+    return any(char in OPAQUE_MARKS or not (" " <= char <= "~" or char == TAB) for char in text)
+
+
 def template_has_server(prefix: str, count: str, server: str) -> bool:
     number = server[len(prefix):]
     return (server.startswith(prefix) and count.isdigit() and number.isdigit()
@@ -70,14 +77,14 @@ def _parse(config: str) -> tuple[list[Section], list[tuple[str, str, str, Server
     templates: list[tuple[str, str, str, ServerLine]] = []
     from_defaults: list[str] = []
     inherited: list[str] = []
-    for raw in config.splitlines():
-        text = raw.strip()
+    for raw in config.split("\n"):
+        text = raw.strip(BLANK_EDGES)
         if not text or text.startswith("#"):
             continue
         words = text.split("#", 1)[0].split()
         if not words:
             continue
-        opaque = not OPAQUE_MARKS.isdisjoint(text)
+        opaque = _is_opaque(text)
         kept = text if opaque else " ".join(words)
         keyword = words[0]
         current = builders[-1]
@@ -92,9 +99,10 @@ def _parse(config: str) -> tuple[list[Section], list[tuple[str, str, str, Server
             if current.kind == DEFAULTS_SECTION:
                 from_defaults = inherited
         elif current.kind in SERVER_SECTIONS and keyword == SERVER_KEYWORD and len(words) >= MIN_SERVER_WORDS:
-            current.servers.setdefault(words[1], ServerLine(words[2], tuple(words[3:]), tuple(inherited)))
-            if opaque:
+            # Повторное имя в секции: первая строка остаётся в servers, повтор виден в скелете
+            if opaque or words[1] in current.servers:
                 current.skeleton.append(kept)
+            current.servers.setdefault(words[1], ServerLine(words[2], tuple(words[3:]), tuple(inherited)))
             continue
         elif current.kind in SERVER_SECTIONS and keyword == TEMPLATE_KEYWORD and len(words) >= MIN_TEMPLATE_WORDS:
             templates.append((current.name, words[1], words[2],

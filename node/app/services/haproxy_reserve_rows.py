@@ -10,12 +10,11 @@ import ipaddress
 from enum import Enum
 from typing import Callable, Collection, Iterable, Optional, Sequence
 
-from .haproxy_config_lines import server_lines, template_has_server as _template_has_server, template_member
+from .haproxy_config_lines import SERVER_SECTIONS, server_lines, template_has_server, template_member
 from .haproxy_down_counter import RowKey
 from .haproxy_traffic_watch import CONFIG_SECTIONS
 
 RESERVE_MARK = "_rsv_"
-SERVER_SECTIONS = ("backend", "listen")
 REGISTERED_REPLY = "New server registered."
 
 # Опции, которые динамическая строка не принимает или которые принадлежат только основной строке
@@ -70,7 +69,7 @@ def _configured_rows(config: str, rows: Collection[RowKey]) -> set[RowKey]:
         if keyword == "server" and len(words) >= 3 and words[1] in wanted:
             found.add((section, words[1]))
         elif keyword == "server-template" and len(words) >= 4:
-            found.update((section, server) for server in wanted if _template_has_server(words[1], words[2], server))
+            found.update((section, server) for server in wanted if template_has_server(words[1], words[2], server))
     return found
 
 
