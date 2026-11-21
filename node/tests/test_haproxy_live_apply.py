@@ -19,6 +19,7 @@ backend backend_tcp_lb
 LB = "backend_tcp_lb"
 SRV2 = "    server srv2 10.0.0.2:443 check inter 5s fall 3 rise 2\n"
 SRV3 = "    server srv3 10.0.0.3:443 check\n"
+HEAD = "global\n    stats socket /run/h.sock level admin\ndefaults\n    mode tcp\n"
 CHECK = ("check", "inter", "5s", "fall", "3", "rise", "2")
 
 
@@ -149,6 +150,66 @@ class PlanLiveChangeTests(unittest.TestCase):
             "server a 10.1.0.1:443\n", "server a 10.1.0.1:443\n    server b 10.1.0.2:443\n")
         plan = plan_live_change(two, new)
         self.assertEqual([(row.backend, row.name) for row in plan.add], [(LB, "srv9"), ("second", "b")])
+
+    def test_same_text_with_preprocessor_lines_is_an_empty_plan(self):
+        text = HEAD + "backend b\n    server s1 10.0.0.1:443\n.if defined(SPARE)\n    server s2 10.0.0.2:443\n.endif\n"
+        self.assertTrue(plan_live_change(text, text).is_empty)
+
+    def test_preprocessor_blocks_go_through_a_reload(self):
+        inside = HEAD + "backend b\n    balance roundrobin\n    server s1 10.0.0.1:443\n.if defined(SPARE)\n    server s2 10.0.0.2:443\n.endif\n"
+        grown = inside.replace("    server s2 10.0.0.2:443\n", "    server s2 10.0.0.2:443\n    server s3 10.0.0.3:443\n")
+        moved_out = HEAD + "backend b\n    balance roundrobin\n    server s1 10.0.0.1:443\n    server s2 10.0.0.2:443\n.if defined(SPARE)\n.endif\n"
+        self.assertIsNone(plan_live_change(inside, grown))
+        self.assertIsNone(plan_live_change(inside, moved_out))
+
+    def test_template_line_makes_order_a_change_for_first(self):
+        old = HEAD + "backend b\n    balance first\n    server-template web 2 10.0.1.1:443\n    server s1 10.0.0.1:443\n"
+        new = HEAD + "backend b\n    balance first\n    server s1 10.0.0.1:443\n    server-template web 2 10.0.1.1:443\n"
+        self.assertIsNone(plan_live_change(old, new))
+
+    def test_named_defaults_make_the_algorithm_unknown(self):
+        old = ("defaults base\n    mode tcp\n    balance first\ndefaults\n    mode tcp\n"
+               "backend b from base\n    server s1 10.0.0.1:443 maxconn 10\n    server s2 10.0.0.2:443 maxconn 10\n")
+        swapped = old.replace("    server s1 10.0.0.1:443 maxconn 10\n    server s2 10.0.0.2:443 maxconn 10\n",
+                              "    server s2 10.0.0.2:443 maxconn 10\n    server s1 10.0.0.1:443 maxconn 10\n")
+        self.assertIsNone(plan_live_change(old, swapped))
+        self.assertEqual(plan_live_change(old, old.replace("    server s2 10.0.0.2:443 maxconn 10\n", "")).remove, (("b", "s2"),))
+        self.assertEqual(len(plan_live_change(old, old.replace("10.0.0.2:443", "10.0.0.9:443")).readdress), 1)
+
+    def test_balance_hash_is_static_unless_consistent(self):
+        old = HEAD + "backend b\n    balance hash req.hdr(host)\n    server s1 10.0.0.1:443\n    server s2 10.0.0.2:443\n"
+        grown = old.replace("    server s2 10.0.0.2:443\n", "    server s2 10.0.0.2:443\n    server s3 10.0.0.3:443\n")
+        swapped = old.replace("    server s1 10.0.0.1:443\n    server s2 10.0.0.2:443\n",
+                              "    server s2 10.0.0.2:443\n    server s1 10.0.0.1:443\n")
+        self.assertIsNone(plan_live_change(old, grown))
+        self.assertIsNone(plan_live_change(old, swapped))
+        consistent = old.replace("balance hash", "hash-type consistent\n    balance hash")
+        grown = consistent.replace("    server s2 10.0.0.2:443\n", "    server s2 10.0.0.2:443\n    server s3 10.0.0.3:443\n")
+        self.assertEqual(len(plan_live_change(consistent, grown).add), 1)
+
+    def test_static_rr_stays_static_with_consistent_hash_type(self):
+        old = (HEAD.replace("    mode tcp\n", "    mode tcp\n    hash-type consistent\n")
+               + "backend b\n    balance static-rr\n    server s1 10.0.0.1:443\n    server s2 10.0.0.2:443\n")
+        grown = old.replace("    server s2 10.0.0.2:443\n", "    server s2 10.0.0.2:443\n    server s3 10.0.0.3:443\n")
+        self.assertIsNone(plan_live_change(old, grown))
+
+    def test_same_options_split_differently_change_nothing(self):
+        old = HEAD + "backend b\n    default-server maxconn 5\n    server s1 10.0.0.1:443 check\n"
+        new = HEAD + "backend b\n    server s1 10.0.0.1:443 maxconn 5 check\n    default-server maxconn 5\n"
+        self.assertTrue(plan_live_change(old, new).is_empty)
+
+    def test_same_address_spelled_differently_changes_nothing(self):
+        old = HEAD + "backend b\n    server s1 10.0.0.1:443\n"
+        self.assertTrue(plan_live_change(old, old.replace("10.0.0.1:443", "10.0.0.1:0443")).is_empty)
+
+    def test_every_part_of_the_plan_follows_the_order_of_the_config(self):
+        old = (HEAD + "backend first_rule\n    balance leastconn\n    server a 10.0.0.1:443\n    server b 10.0.0.2:443\n"
+               "backend second\n    balance leastconn\n    server c 10.1.0.1:443\n    server d 10.1.0.2:443\n")
+        new = (old.replace("    server b 10.0.0.2:443\n", "").replace("server a 10.0.0.1:443", "server a 10.0.0.9:443")
+               .replace("    server c 10.1.0.1:443\n    server d 10.1.0.2:443\n", "    server d 10.1.0.8:443\n"))
+        plan = plan_live_change(old, new)
+        self.assertEqual(plan.remove, (("first_rule", "b"), ("second", "c")))
+        self.assertEqual([(r.backend, r.name) for r in plan.readdress], [("first_rule", "a"), ("second", "d")])
 
 
 if __name__ == "__main__":

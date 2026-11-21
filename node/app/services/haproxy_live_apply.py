@@ -10,19 +10,22 @@ import re
 from dataclasses import dataclass
 from typing import Mapping, Optional
 
-from .haproxy_config_lines import RowKey, Section, ServerLine, parse_sections
+from .haproxy_config_lines import DEFAULTS_SECTION, RowKey, Section, ServerLine, parse_sections
 
 # слово → сколько значений за ним идёт; только то, что `add server` принимает на лету
 ADDABLE_OPTIONS: Mapping[str, int] = {
     "weight": 1, "maxconn": 1, "check": 0, "inter": 1, "fall": 1, "rise": 1,
     "send-proxy": 0, "send-proxy-v2": 0, "backup": 0, "slowstart": 1, "cookie": 1, "source": 1,
 }
-STATIC_BALANCE = frozenset({"static-rr", "source", "uri", "hdr", "url_param", "rdp-cookie"})
+STATIC_BALANCE = frozenset({"static-rr", "source", "uri", "hdr", "url_param", "rdp-cookie", "hash"})
+# `hash-type consistent` делает динамическими хеш-алгоритмы; static-rr от него не зависит
+HASH_BALANCE = STATIC_BALANCE - {"static-rr"}
 ORDERED_BALANCE = "first"
 BALANCE_KEYWORD = "balance"
 HASH_TYPE_KEYWORD = "hash-type"
 CONSISTENT_HASH = "consistent"
-DEFAULTS_SECTION = "defaults"
+TEMPLATE_KEYWORD = "server-template"
+PREPROCESSOR_PREFIX = "."
 NAMED_DEFAULTS_KEYWORD = "from"
 MAX_PORT = 65535
 # <IPv4>:<порт> или [<IPv6>]:<порт>; всё остальное (домен, ipv4@, смещение порта, диапазон) не число
@@ -106,9 +109,17 @@ def _inherited_directive(keyword: str, section: Section, defaults: Optional[Sect
     return _last_directive(defaults.skeleton, keyword)
 
 
+def _has_named_defaults_header(section: Section) -> bool:
+    # у ведущей секции (до первого заголовка) заголовка нет
+    return bool(section.skeleton) and NAMED_DEFAULTS_KEYWORD in section.skeleton[0].split()[2:]
+
+
 def _is_order_sensitive(section: Section, defaults: Optional[Section]) -> bool:
     """HAProxy нумерует серверы по порядку строк: `first` и статические алгоритмы привязаны к нему,
-    а строка, добавленная на лету, всегда получает последний номер."""
+    а строка, добавленная на лету, всегда получает последний номер. Цепочки именованных defaults
+    не разбираем: алгоритм правила с `from` неизвестен, считаем его таким же."""
+    if _has_named_defaults_header(section):
+        return True
     balance = _inherited_directive(BALANCE_KEYWORD, section, defaults)
     if not balance:
         return False
@@ -117,7 +128,9 @@ def _is_order_sensitive(section: Section, defaults: Optional[Section]) -> bool:
         return True
     hash_type = _inherited_directive(HASH_TYPE_KEYWORD, section, defaults)
     consistent = bool(hash_type) and hash_type[0] == CONSISTENT_HASH
-    return algorithm in STATIC_BALANCE and not consistent
+    if algorithm == "static-rr":
+        return True
+    return algorithm in HASH_BALANCE and not consistent
 
 
 def _options_are_addable(options: tuple[str, ...]) -> bool:
@@ -136,10 +149,16 @@ def _new_row(backend: str, name: str, line: ServerLine) -> Optional[NewRow]:
     return NewRow(backend, name, line)
 
 
+def _same_address(old: str, new: str) -> bool:
+    if old == new:
+        return True
+    parsed = _parse_numeric_address(old)
+    return parsed is not None and parsed == _parse_numeric_address(new)
+
+
 def _readdress(backend: str, name: str, old: ServerLine, new: ServerLine) -> Optional[Readdress]:
-    old_address = _parse_numeric_address(old.address)
     new_address = _parse_numeric_address(new.address)
-    if old.options != new.options or old_address is None or new_address is None:
+    if _parse_numeric_address(old.address) is None or new_address is None:
         return None
     return Readdress(backend, name, *new_address)
 
@@ -149,9 +168,14 @@ def _keeps_relative_order(old: Section, new: Section) -> bool:
             == [name for name in new.servers if name in old.servers])
 
 
+def _has_template(section: Section) -> bool:
+    return any(line.split()[0] == TEMPLATE_KEYWORD for line in section.skeleton[1:])
+
+
 def _plan_section(old: Section, new: Section, defaults: Optional[Section]) -> Optional[LivePlan]:
     order_sensitive = _is_order_sensitive(new, defaults)
-    if order_sensitive and not _keeps_relative_order(old, new):
+    # server-template тоже занимает номера, а порядок строк относительно него здесь не отслеживается
+    if order_sensitive and (not _keeps_relative_order(old, new) or _has_template(old) or _has_template(new)):
         return None
     add: list[NewRow] = []
     readdress: list[Readdress] = []
@@ -162,7 +186,9 @@ def _plan_section(old: Section, new: Section, defaults: Optional[Section]) -> Op
             if row is None:
                 return None
             add.append(row)
-        elif previous != line:
+        elif previous.options != line.options:
+            return None
+        elif not _same_address(previous.address, line.address):
             moved = _readdress(new.name, name, previous, line)
             if moved is None:
                 return None
@@ -172,13 +198,22 @@ def _plan_section(old: Section, new: Section, defaults: Optional[Section]) -> Op
 
 
 def _has_named_defaults(sections: list[Section]) -> bool:
-    return any(NAMED_DEFAULTS_KEYWORD in section.skeleton[0].split()[2:] for section in sections[1:])
+    return any(_has_named_defaults_header(section) for section in sections[1:])
+
+
+def _has_preprocessor_lines(sections: list[Section]) -> bool:
+    return any(line.split()[0].startswith(PREPROCESSOR_PREFIX) for section in sections for line in section.skeleton)
 
 
 def plan_live_change(loaded: str, new: str) -> Optional[LivePlan]:
     """План правки сокетом или None, если нужен reload."""
+    if loaded == new:
+        return LivePlan()
     old_sections = parse_sections(loaded)
     new_sections = parse_sections(new)
+    # Блоки .if/.elif/.else: сервер внутри блока может не попасть в конфиг, а разбор этого не видит
+    if _has_preprocessor_lines(old_sections) or _has_preprocessor_lines(new_sections):
+        return None
     if len(old_sections) != len(new_sections):
         return None
     add: list[NewRow] = []
