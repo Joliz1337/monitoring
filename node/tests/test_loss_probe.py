@@ -8,6 +8,7 @@ Runnable with plain stdlib:  python -m unittest discover -s node/tests
 
 import asyncio
 import errno
+import json
 import os
 import socket
 import sys
@@ -1603,6 +1604,91 @@ class FrequentProbeTests(unittest.IsolatedAsyncioTestCase):
         probe = self.make({BACKEND: False, (*BACKEND, "10.0.0.113"): True}, reserve=True, active_exit="10.0.0.113")
         await self.round(probe)
         self.assertEqual([way["local_ip"] for way in probe.ways(BACKEND) if way["active"]], ["10.0.0.113"])
+
+
+async def asgi_get(app, path: str, query: bytes = b"") -> tuple[int, dict]:
+    """GET через ASGI-приложение целиком — с разбором параметров и моделью ответа маршрута.
+    TestClient нужен httpx, а его в зависимостях ноды нет."""
+    sent: list[dict] = []
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    await app({
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "http",
+        "path": path, "raw_path": path.encode(), "root_path": "", "query_string": query, "headers": [],
+        "client": ("127.0.0.1", 50000), "server": ("testserver", 80),
+    }, receive, send)
+    status = next(message["status"] for message in sent if message["type"] == "http.response.start")
+    body = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
+    return status, json.loads(body)
+
+
+# Обязательные поля AllMetrics — минимально: тесту нужен только блок loss_probe
+BASE_METRICS = {
+    "timestamp": "2026-11-21T00:00:00Z", "server_name": "relay",
+    "cpu": {"cores_physical": 1, "cores_logical": 1, "model": "cpu", "usage_percent": 0.0, "per_cpu_percent": [],
+            "load_avg_1": 0.0, "load_avg_5": 0.0, "load_avg_15": 0.0,
+            "frequency": {"current": 0.0, "min": 0.0, "max": 0.0}},
+    "memory": {"ram": {"total": 0, "used": 0, "free": 0, "available": 0, "percent": 0.0},
+               "swap": {"total": 0, "used": 0, "free": 0, "percent": 0.0}},
+    "disk": {"partitions": [], "io": {}},
+    "network": {"interfaces": [], "total": {"rx_bytes": 0, "tx_bytes": 0, "rx_packets": 0, "tx_packets": 0}},
+    "processes": {"total": 0, "running": 0, "sleeping": 0, "top_by_cpu": [], "top_by_memory": []},
+    "system": {"hostname": "relay", "os": "linux", "kernel": "6", "architecture": "x86_64", "boot_time": "",
+               "uptime_seconds": 0, "uptime_human": "0", "open_files": 0, "server_name": "relay",
+               "connections": {"established": 0, "listen": 0, "time_wait": 0, "other": 0}},
+}
+OLD_ENTRY_KEYS = {"ip", "port", "loss_pct", "rtt_ms", "samples", "answers", "downs", "stalled"}
+
+
+class MetricsWireFormatTests(unittest.IsolatedAsyncioTestCase):
+    """Запись `loss_probe` такой, какой её получает панель: настоящий маршрут `GET /api/metrics` с его
+    моделью ответа. На 2000 нод любое новое поле в записи здорового сервера — лишние байты каждый опрос."""
+
+    HEALTHY = ("10.0.0.6", 443)
+
+    async def probe_after_rounds(self) -> LossProbe:
+        clock = FakeClock()
+        client = OwnAddressClientProbe({BACKEND: False, self.HEALTHY: True, (*BACKEND, "10.0.0.113"): True})
+        targets = {BACKEND: {Source.HAPROXY}, self.HEALTHY: {Source.HAPROXY}}
+        exits, local_ips = {BACKEND: RULE_EXITS, self.HEALTHY: RULE_EXITS}, RULE_EXITS + SPARE_IPS
+        probe = LossProbe(discover=lambda: Discovery(targets, exits=exits, local_ips=local_ips),
+                          attempt_fn=RoutedAttempts(), client_probe_fn=client, clock=clock)
+        for _ in range(2):
+            clock.now += CLIENT_PROBE_INTERVAL_SEC
+            probe.request_client_probe({Source.HAPROXY}, reserve=True)
+            await probe.tick(clock.now)
+            for task in (probe._client_task, probe._reference_client_task, probe._reference_task):
+                if task is not None:
+                    await task
+        return probe
+
+    async def test_only_the_entry_under_frequent_probing_gets_new_fields(self):
+        from fastapi import FastAPI
+
+        from app.routers import metrics as metrics_router
+
+        probe = await self.probe_after_rounds()
+        collector = mock.Mock(
+            get_all_metrics=mock.AsyncMock(
+                side_effect=lambda _window: {**BASE_METRICS, "loss_probe": probe.snapshot({Source.HAPROXY})}),
+            request_client_probe=lambda reserve=False: probe.request_client_probe({Source.HAPROXY}, reserve=reserve),
+        )
+        app = FastAPI()
+        app.include_router(metrics_router.router)
+        with mock.patch.object(metrics_router, "get_collector", return_value=collector):
+            status, body = await asgi_get(app, "/api/metrics", b"client_probe=1&reserve=1")
+        self.assertEqual(status, 200)
+        entries = {(entry["ip"], entry["port"]): entry for entry in body["loss_probe"]}
+        self.assertEqual(set(entries[self.HEALTHY]), OLD_ENTRY_KEYS)
+        self.assertEqual(set(entries[BACKEND]), OLD_ENTRY_KEYS | {"silent_checks", "reserve"})
+        self.assertEqual([way["ip"] for way in entries[BACKEND]["reserve"]], list(SPARE_IPS))
+        self.assertEqual(set(entries[BACKEND]["reserve"][0]),
+                         {"ip", "answers", "checks", "loss_pct", "rtt_ms", "samples", "active", "stalled"})
 
 
 class WaysRouteTests(unittest.IsolatedAsyncioTestCase):
