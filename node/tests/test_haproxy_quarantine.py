@@ -131,6 +131,8 @@ class FakeHAProxy:
 class QuarantineTestCase(unittest.TestCase):
     config = ""
     local_ips: tuple[str, ...] = ()
+    # Сбой чтения адресов ноды — то, что бросает настоящий сборщик
+    addresses_error: Optional[OSError] = None
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -151,8 +153,13 @@ class QuarantineTestCase(unittest.TestCase):
         return Quarantine(
             self.haproxy.run, self.haproxy.read, self.state_path, clock=self.clock,
             on_maint=self.maint_rows.append, on_release=self.released.append,
-            read_config=lambda: self.config, local_ips=lambda: self.local_ips,
+            read_config=lambda: self.config, local_ips=self.node_addresses,
         )
+
+    def node_addresses(self) -> tuple[str, ...]:
+        if self.addresses_error is not None:
+            raise self.addresses_error
+        return self.local_ips
 
     def apply(self, *targets, share: int = 50, drop: bool = True, dead=(), exits=None):
         # Без exits — вызов, как до запасных строк: он должен работать по-прежнему
@@ -734,6 +741,55 @@ class ReserveExitTests(QuarantineTestCase):
         self.assertIn(f"shutdown sessions server {LB}/{RSV}", self.haproxy.commands)
         self.assertEqual(self.status("srv1"), "MAINT")
 
+    def test_server_returned_by_the_guard_keeps_the_sessions_of_its_reserve_row(self):
+        # Панель сняла dead и exit, адрес остался в списке (потери): единственный сервер правила
+        # предохранитель возвращает, и клиенты на запасной строке доживают сами
+        self.haproxy = FakeHAProxy((LB, [server("srv1", A, scur=7)]))
+        self.quarantine = self.make_quarantine()
+        self.switch()
+        self.haproxy.row(LB, RSV)["scur"] = 2
+        self.haproxy.commands.clear()
+        [result] = self.apply(A)
+        self.assertEqual([s.reason for s in result.skipped], [SkipReason.SHARE_LIMIT])
+        self.assertNotIn(f"shutdown sessions server {LB}/{RSV}", self.haproxy.commands)
+        self.assertEqual((self.status("srv1"), self.status(RSV)), ("UP", "MAINT"))
+
+    def test_reserve_row_follows_the_main_row_to_its_new_address(self):
+        # Сервер задан доменом: DNS перевёл основную на другой адрес, и тот тоже мёртв с того же выхода
+        moved = ("10.0.0.9", 443)
+        self.switch()
+        self.haproxy.row(LB, "srv1")["addr"] = "10.0.0.9:443"
+        [result] = self.apply(moved, dead=(moved,), exits={moved: EXIT})
+        self.assertEqual(result.reserve, [ReserveRow(LB, RSV, EXIT)])
+        self.assertEqual((self.haproxy.row(LB, RSV)["addr"], self.status(RSV)), ("10.0.0.9:443", "UP"))
+        self.assertEqual(self.quarantine.reserve_exits(), {moved: EXIT})
+
+    def test_unreadable_node_addresses_leave_the_working_reserve_row_alone(self):
+        self.switch()
+        self.haproxy.row(LB, RSV)["scur"] = 2
+        self.haproxy.commands.clear()
+        self.addresses_error = OSError("netlink is gone")
+        with self.assertLogs(reserve_module.logger, level="WARNING"):
+            [result] = self.switch()
+        with self.assertNoLogs(reserve_module.logger, level="WARNING"):
+            self.quarantine.reconcile()
+        self.assertEqual(self.haproxy.commands, [])
+        self.assertEqual((result.reserve, result.reserve_skipped), ([ReserveRow(LB, RSV, EXIT)], []))
+        self.assertEqual((self.status(RSV), self.haproxy.row(LB, RSV)["scur"]), ("UP", 2))
+        self.assertEqual(self.quarantine.reserve_exits(), {A: EXIT})
+
+    def test_unreadable_node_addresses_postpone_a_new_reserve_row(self):
+        self.addresses_error = OSError("netlink is gone")
+        with self.assertLogs(reserve_module.logger, level="WARNING"):
+            [result] = self.switch()
+        self.assertEqual(result.reserve_skipped, [ReserveSkipped(LB, AddFailure.ERROR)])
+        self.assertFalse(any(c.startswith("add server") for c in self.haproxy.commands))
+        self.assertEqual(self.status("srv1"), "MAINT")
+        # Это не отказ HAProxy: строку ставит уже круг, а не только следующий запрос панели
+        self.addresses_error = None
+        self.quarantine.reconcile()
+        self.assertEqual(self.status(RSV), "UP")
+
     def test_reload_brings_the_reserve_row_back(self):
         self.switch()
         self.haproxy.reload()
@@ -801,11 +857,19 @@ class ReserveExitTests(QuarantineTestCase):
         self.assertEqual(self.haproxy.commands, [])
 
     def test_state_file_of_an_older_agent_loads(self):
+        # Файл агента до запасных строк: без exit у сроков и без списков reserve и retired
         self.state_path.write_text(json.dumps({
-            "max_share_pct": 50, "drop_sessions": True, "owned": [],
+            "max_share_pct": 50, "drop_sessions": True,
+            "owned": [{"backend": LB, "server": "srv1", "ip": A[0], "port": A[1]}],
             "leases": [{"ip": A[0], "port": A[1], "deadline": self.clock.now + 60, "dead": True}],
         }), encoding="utf-8")
-        self.assertEqual(self.make_quarantine().reserve_exits(), {})
+        with self.assertNoLogs(quarantine_module.logger, level="ERROR"):
+            self.quarantine = self.make_quarantine()
+        self.assertEqual(self.quarantine.quarantined_rows(), frozenset({(LB, "srv1")}))
+        self.assertEqual(self.quarantine.reserve_exits(), {})
+        self.quarantine.reconcile()
+        self.assertEqual(self.status("srv1"), "MAINT")
+        self.assertFalse(any(c.startswith("add server") for c in self.haproxy.commands))
 
 
 class ReserveExitTwoRulesTests(QuarantineTestCase):

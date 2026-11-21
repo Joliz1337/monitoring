@@ -29,7 +29,7 @@ import logging
 import threading
 import time
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
@@ -172,6 +172,11 @@ def plan_quarantine(proxies: Sequence[dict], targets: Sequence[Target], max_shar
     return plan
 
 
+def _with_reserve(result: TargetResult, placement: Placement) -> TargetResult:
+    target = (result.ip, result.port)
+    return replace(result, reserve=placement.rows.get(target, []), reserve_skipped=placement.skipped.get(target, []))
+
+
 def _stored_lease(item: dict) -> _Lease:
     # Файл агента до пометок поля dead не знает: его адреса — в пределах доли; до запасных строк — поля exit
     exit_ip = item.get("exit")
@@ -259,11 +264,14 @@ class Quarantine:
             plan = plan_quarantine(proxies, list(self._leases), self._max_share_pct, dead, wanted.withdrawn)
             self._return_rows(live, plan.row_keys())
             placement = self._reserve_rows.place(live, wanted, self._refused, retry_refused)
-            self._reserve, self._refused = placement.in_work, placement.refused
-            results = self._disable_rows(plan, placement)
-            self._retired = self._reserve_rows.retire(live, self._reserve, placement.added, self._leases,
-                                                      self._drop_sessions)
-            return results
+            results = self._disable_rows(plan)
+            # Выведенные основные — уже после предохранителей этого прохода: вернувшемуся
+            # серверу соединения на запасной строке не рвут
+            retired = self._reserve_rows.retire(live, placement.in_work, placement.added, set(self._owned),
+                                                self._drop_sessions)
+            self._reserve_rows.place_blocked(placement, retired)
+            self._reserve, self._refused, self._retired = placement.in_work, placement.refused, retired
+            return [_with_reserve(result, placement) for result in results]
         finally:
             self._publish()
             self._save()
@@ -280,13 +288,11 @@ class Quarantine:
             if target not in self._leases and target not in still_out:
                 self._on_release(target)
 
-    def _disable_rows(self, plan: _Plan, placement: Placement) -> list[TargetResult]:
+    def _disable_rows(self, plan: _Plan) -> list[TargetResult]:
         results = []
         for target in self._leases:
             result = TargetResult(target[0], target[1], target in plan.found,
-                                  skipped=list(plan.skipped.get(target, [])),
-                                  reserve=placement.rows.get(target, []),
-                                  reserve_skipped=placement.skipped.get(target, []))
+                                  skipped=list(plan.skipped.get(target, [])))
             for backend, row in plan.rows.get(target, []):
                 key = (backend, row["name"])
                 outcome = self._disable_row(key, row, target)
@@ -405,14 +411,10 @@ class Quarantine:
 
 
 def _local_addresses() -> Collection[str]:
+    """OSError не глушится: сбой чтения — не «адреса нет», работающие запасные строки остаются."""
     from app.services.metrics_collector import get_collector
 
-    try:
-        return get_collector().accounted_ipv4_addresses()
-    except OSError as e:
-        # Без адресов запасная строка не ставится: панель получит no_address
-        logger.warning("Quarantine: local addresses are unreadable: %s", e)
-        return ()
+    return get_collector().accounted_ipv4_addresses()
 
 
 _quarantine: Optional[Quarantine] = None
