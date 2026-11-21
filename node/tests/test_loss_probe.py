@@ -1385,13 +1385,15 @@ class FrequentProbeTests(unittest.IsolatedAsyncioTestCase):
     сервер проверяется сразу со всех адресов релея, чтобы подтверждения набирались за минуты."""
 
     def make(self, verdicts: dict, reserve: bool, unreachable=(), active_exit=None, reserve_stalled=None,
-             sources: frozenset = frozenset({Source.HAPROXY}), stalled=None) -> LossProbe:
+             sources: frozenset = frozenset({Source.HAPROXY}), stalled=None,
+             local_ips: tuple | None =RULE_EXITS + SPARE_IPS) -> LossProbe:
         self.clock = FakeClock()
         self.client = OwnAddressClientProbe(verdicts)
         self.reserve = reserve
-        targets, exits, local_ips = {BACKEND: set(sources)}, {BACKEND: RULE_EXITS}, RULE_EXITS + SPARE_IPS
+        targets, exits = {BACKEND: set(sources)}, {BACKEND: RULE_EXITS}
+        self.discovered_ips = local_ips
         probe = LossProbe(
-            discover=lambda: Discovery(targets, exits=exits, local_ips=local_ips),
+            discover=lambda: Discovery(targets, exits=exits, local_ips=self.discovered_ips),
             attempt_fn=RoutedAttempts({ip: None for ip in unreachable}), client_probe_fn=self.client,
             clock=self.clock, active_exit_fn={BACKEND: active_exit}.get,
             stalled_fn=lambda _target: stalled, reserve_stalled_fn=lambda _target: reserve_stalled,
@@ -1482,6 +1484,26 @@ class FrequentProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(rows), list(SPARE_IPS))
         self.assertEqual((rows["10.0.0.113"]["active"], rows["10.0.0.113"]["samples"]), (True, 0))
         self.assertEqual((rows["10.0.0.114"]["active"], rows["10.0.0.114"]["samples"]), (False, 0))
+
+    async def test_no_reserve_key_until_own_addresses_were_read_once(self):
+        # Пустой список панель приняла бы за «запасной адрес снят с релея» и убрала бы живую строку
+        probe = self.make({BACKEND: False}, reserve=True, active_exit="10.0.0.113", local_ips=None)
+        await self.round(probe)
+        entry = self.entry(probe)
+        self.assertNotIn("reserve", entry)
+        self.assertIn("silent_checks", entry)
+
+    async def test_reserve_key_stays_after_a_later_failed_read(self):
+        probe = self.make({BACKEND: False}, reserve=True, active_exit="10.0.0.113")
+        self.discovered_ips = None                                # следующее чтение адресов не удалось
+        await self.round(probe)
+        self.assertEqual([way["ip"] for way in self.entry(probe)["reserve"]], list(SPARE_IPS))
+
+    async def test_read_but_empty_address_list_gives_an_empty_reserve(self):
+        probe = self.make({BACKEND: False}, reserve=True)
+        self.discovered_ips = ()
+        await self.round(probe)
+        self.assertEqual(self.entry(probe)["reserve"], [])
 
     def test_active_reserve_stays_a_spare_address_beyond_the_cap(self):
         # Адрес, добавленный на релей, сдвигает очередь: запасной в работе из первых восьми не выпадает

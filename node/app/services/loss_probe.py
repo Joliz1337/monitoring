@@ -495,7 +495,8 @@ class LossProbe:
         self._client_semaphore = asyncio.Semaphore(MAX_CONCURRENT_CLIENT_PROBES)
         self._windows: dict[Target, AttemptWindow] = {}
         self._source_ip = source_ip_fn
-        self._local_ips: tuple[str, ...] = ()
+        # None — свои адреса ещё ни разу не прочитаны: пустой список запасных отдавать нельзя
+        self._local_ips: Optional[tuple[str, ...]] = None
         # Адрес назначения → свой адрес, с которого ядро идёт к нему, когда правило адреса не задаёт
         self._default_ips: dict[Target, Optional[str]] = {}
         # Адрес назначения → адреса релея, которыми правило к нему не ходит
@@ -557,7 +558,7 @@ class LossProbe:
             exits = self.exits_for(target)
             default_ips[target] = self._source_ip(*target) if None in exits else None
             used = [ip for ip in (*exits, default_ips[target]) if ip is not None]
-            spare[target] = spare_ips(self._local_ips, used, target[0], self._active_exit(target))
+            spare[target] = spare_ips(self._local_ips or (), used, target[0], self._active_exit(target))
         self._default_ips, self._spare = default_ips, spare
         current = {(target, local_ip) for target, local_ips in spare.items() for local_ip in local_ips}
         self._spare_windows = {way: window for way, window in self._spare_windows.items() if way in current}
@@ -930,7 +931,9 @@ class LossProbe:
             }
             if in_haproxy and self._boosted((ip, port)):
                 entry["silent_checks"] = self._silent_checks((ip, port))
-                entry["reserve"] = self._reserve_rows((ip, port))
+                # Панель примет пустой список за снятый с релея запасной адрес, поэтому без прочитанных адресов ключа нет
+                if self._local_ips is not None:
+                    entry["reserve"] = self._reserve_rows((ip, port))
             entries.append(entry)
         return entries
 
