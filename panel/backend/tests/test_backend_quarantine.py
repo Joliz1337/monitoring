@@ -32,6 +32,7 @@ from app.services.loss_registry import (  # noqa: E402
     LossReading,
     LossRegistry,
     RelaySnapshot,
+    ReserveWay,
     TargetRules,
     parse_readings,
 )
@@ -43,11 +44,24 @@ TARGET = f"{IP}:443"
 NO_RULES = TargetRules()
 NO_EXEMPT = Exemptions()
 CYCLE_SEC = 60.0
+EXIT = "10.0.0.113"
+RESERVE_POLICY = QuarantinePolicy(reserve_exit=True)
 
 
 def reading(loss: float = 0.0, downs: int | None = 0, ip: str = IP, port: int = 443, samples: int = 60,
-            stalled: bool | None = None, answers: bool | None = None) -> LossReading:
-    return LossReading(ip, port, loss, 40.0, samples, downs, stalled, answers)
+            stalled: bool | None = None, answers: bool | None = None, silent_checks: int = 0,
+            reserve: tuple[ReserveWay, ...] = ()) -> LossReading:
+    return LossReading(ip, port, loss, 40.0, samples, downs, stalled, answers, silent_checks, reserve)
+
+
+def way(ip: str = EXIT, answers: bool | None = True, checks: int = 3, loss: float = 0.0, rtt: float | None = 40.0,
+        samples: int = 10, active: bool = False, stalled: bool | None = None) -> ReserveWay:
+    return ReserveWay(ip, answers, checks, loss, rtt, samples, active, stalled)
+
+
+def silent(*ways: ReserveWay, checks: int = 3, ip: str = IP) -> LossReading:
+    """Сервер молчит с выходных адресов правила."""
+    return reading(ip=ip, answers=False, silent_checks=checks, reserve=tuple(ways))
 
 
 def snap(*readings: LossReading, relay_id: int = RELAY) -> RelaySnapshot:
@@ -55,12 +69,15 @@ def snap(*readings: LossReading, relay_id: int = RELAY) -> RelaySnapshot:
 
 
 def node_answer(target: str = TARGET, sessions: tuple[int, ...] = (5,), skipped: tuple[str, ...] = (),
-                found: bool = True) -> list[dict]:
+                found: bool = True, reserve: tuple[str, ...] = (), reserve_skipped: tuple[str, ...] = ()) -> list[dict]:
     ip, _, port = target.rpartition(":")
     return [{
         "ip": ip, "port": int(port), "found": found,
         "applied": [{"backend": "backend_tcp_lb", "server": f"srv{i}", "sessions": n} for i, n in enumerate(sessions)],
         "skipped": [{"backend": "backend_tcp_lb", "reason": reason} for reason in skipped],
+        "reserve": [{"backend": "backend_tcp_lb", "server": f"srv1_rsv_{exit_ip}", "exit": exit_ip}
+                    for exit_ip in reserve],
+        "reserve_skipped": [{"backend": "backend_tcp_lb", "reason": reason} for reason in reserve_skipped],
     }]
 
 
@@ -1061,6 +1078,274 @@ class ClientProbeObserveTests(TrackerTestCase):
         self.step(snap(reading(answers=True)), advance=10)
         [event] = self.step(snap(reading(answers=True)), advance=600)
         self.assertEqual((event.kind, event.observe), (EventKind.RESTORED, True))
+
+
+class ReserveExitTests(TrackerTestCase):
+    def step(self, *snapshots, **kwargs):
+        return super().step(*snapshots, **{"policy": RESERVE_POLICY, **kwargs})
+
+    def hold(self, *ways, **fields):
+        self.step(snap(silent(*ways, **fields)))
+        return self.step(snap(silent(*ways, **fields)), advance=POLICY.sustained_sec)
+
+    def pair(self) -> Pair:
+        return self.tracker.pairs[(RELAY, TARGET)]
+
+    def switch(self) -> list[Event]:
+        self.hold(way())
+        return self.answer(node_answer(reserve=(EXIT,)))
+
+    def test_dead_server_with_a_working_reserve_gets_an_exit(self):
+        self.hold(way())
+        self.assertEqual((self.state(), self.pair().exit), (PairState.PENDING, EXIT))
+        self.assertEqual(self.tracker.exit_for(RELAY, TARGET), EXIT)
+        self.assertTrue(self.tracker.is_dead(RELAY, TARGET))
+
+    def test_switch_needs_three_silent_checks(self):
+        self.hold(way(), checks=2)
+        self.assertEqual((self.state(), self.pair().exit), (PairState.PENDING, None))
+
+    def test_reserve_must_answer_thrice_have_ten_samples_and_low_loss(self):
+        for bad in (way(checks=2), way(samples=9), way(loss=25.0), way(answers=None), way(stalled=True)):
+            with self.subTest(bad=bad):
+                self.setUp()
+                self.hold(bad)
+                self.assertIsNone(self.pair().exit)
+        self.setUp()
+        self.hold(way(loss=24.9))
+        self.assertEqual(self.pair().exit, EXIT)
+
+    def test_best_reserve_is_least_loss_then_least_delay(self):
+        self.hold(way(EXIT, loss=5.0), way("10.0.0.114", rtt=80.0), way("10.0.0.115", rtt=20.0))
+        self.assertEqual(self.pair().exit, "10.0.0.115")
+
+    def test_switch_is_reported_when_the_node_confirms(self):
+        events = self.switch()
+        self.assertEqual([(e.kind, e.exit, e.prev_exit, e.term_sec) for e in events],
+                         [(EventKind.SWITCHED, EXIT, None, 600)])
+        self.assertTrue(self.pair().on_reserve)
+        self.assertEqual((self.state(), len(self.pair().strikes)), (PairState.DISABLED, 1))
+        self.assertEqual(self.tracker.reserve_pairs(), frozenset({(RELAY, TARGET)}))
+
+    def test_partial_reserve_counts_as_switched(self):
+        self.hold(way())
+        events = self.answer(node_answer(reserve=(EXIT,), reserve_skipped=("static_balance",)))
+        self.assertEqual([e.kind for e in events], [EventKind.SWITCHED])
+        self.assertTrue(self.pair().on_reserve)
+
+    def test_node_refusal_leaves_the_server_disabled(self):
+        self.hold(way())
+        events = self.answer(node_answer(reserve_skipped=("static_balance",)))
+        self.assertEqual([e.kind for e in events], [EventKind.DISABLED])
+        self.assertEqual((self.pair().exit, self.pair().exit_refused), (None, "static_balance"))
+        self.step(snap(silent(way())))                              # отсюда запасной отвечает подряд
+        self.step(snap(silent(way())), advance=POLICY.calm_sec - 60)
+        self.assertIsNone(self.pair().exit)                         # тот же адрес раньше затишья не пробуется
+        self.step(snap(silent(way())), advance=60)
+        self.assertEqual(self.pair().exit, EXIT)
+
+    def test_reserve_found_later_switches_within_the_same_episode(self):
+        self.hold()
+        self.answer(node_answer())
+        until = self.pair().until
+        self.step(snap(silent(way())))
+        self.assertEqual(self.pair().exit, EXIT)
+        events = self.answer(node_answer(reserve=(EXIT,)))
+        self.assertEqual([e.kind for e in events], [EventKind.SWITCHED])
+        self.assertEqual((len(self.pair().strikes), self.pair().until), (1, until))
+
+    def test_dead_reserve_moves_to_the_next_one(self):
+        self.switch()
+        self.step(snap(silent(way(answers=False), way("10.0.0.114"))))
+        self.assertEqual(self.pair().exit, "10.0.0.114")
+        events = self.answer(node_answer(reserve=("10.0.0.114",)))
+        self.assertEqual([(e.kind, e.exit, e.prev_exit) for e in events], [(EventKind.SWITCHED, "10.0.0.114", EXIT)])
+        self.assertEqual(len(self.pair().strikes), 1)
+
+    def test_dead_reserve_without_another_disables_the_server(self):
+        self.switch()
+        events = self.step(snap(silent(way(answers=False))))
+        self.assertEqual([(e.kind, e.prev_exit) for e in events], [(EventKind.EXIT_LOST, EXIT)])
+        self.assertEqual((self.state(), self.pair().exit, self.pair().on_reserve), (PairState.DISABLED, None, False))
+
+    def test_reserve_that_stopped_serving_clients_is_dead(self):
+        self.switch()
+        events = self.step(snap(silent(way(active=True, stalled=True))))
+        self.assertEqual([e.kind for e in events], [EventKind.EXIT_LOST])
+
+    def test_dead_reserve_waits_for_the_calm_time_before_reuse(self):
+        self.switch()
+        self.step(snap(silent(way(answers=False))))
+        self.step(snap(silent(way())))                              # отсюда запасной отвечает подряд
+        self.step(snap(silent(way())), advance=POLICY.calm_sec - 60)
+        self.assertIsNone(self.pair().exit)
+        self.step(snap(silent(way())), advance=60)
+        self.assertEqual(self.pair().exit, EXIT)
+
+    def test_working_reserve_is_kept_when_another_gets_better(self):
+        self.switch()
+        self.step(snap(silent(way(loss=10.0, active=True), way("10.0.0.114"))))
+        self.assertEqual(self.pair().exit, EXIT)
+
+    def test_reading_without_the_reserve_list_changes_nothing(self):
+        self.switch()
+        self.assertEqual(self.step(snap(silent())), [])
+        self.assertTrue(self.pair().on_reserve)
+
+    def test_reserve_gone_while_main_answers_returns_at_once(self):
+        self.switch()
+        events = self.step(snap(reading(answers=True, reserve=(way("10.0.0.114"),))))
+        self.assertEqual([(e.kind, e.cause, e.exit) for e in events], [(EventKind.RESTORED, RestoreCause.CALM, EXIT)])
+        self.assertEqual(self.state(), PairState.IDLE)
+
+    def test_return_to_the_main_address_follows_the_calm_rules(self):
+        self.switch()
+        back = snap(reading(answers=True, reserve=(way(active=True),)))
+        self.step(back)                                             # отсюда основной отвечает подряд
+        self.assertEqual(self.step(back, advance=POLICY.calm_sec - 60), [])
+        events = self.step(back, advance=60)
+        self.assertEqual([(e.kind, e.cause, e.exit) for e in events], [(EventKind.RESTORED, RestoreCause.CALM, EXIT)])
+        self.assertIsNone(self.pair().exit)
+
+    def test_one_silence_restarts_the_calm_count(self):
+        self.switch()
+        back = snap(reading(answers=True, reserve=(way(active=True),)))
+        self.step(back)
+        self.step(back, advance=POLICY.calm_sec - 60)
+        self.step(snap(silent(way(active=True))))
+        self.step(back)
+        self.assertEqual(self.step(back, advance=POLICY.calm_sec - 60), [])
+        self.assertTrue(self.pair().on_reserve)
+
+    def test_exempt_server_leaves_the_reserve(self):
+        self.switch()
+        events = self.step(snap(silent(way(active=True))), exempt=Exemptions(ips=frozenset({IP})))
+        self.assertEqual([(e.cause, e.exit) for e in events], [(RestoreCause.EXEMPT, EXIT)])
+
+    def test_manual_release_returns_to_the_main_address(self):
+        self.switch()
+        events = self.tracker.release(RELAY, TARGET, self.now)
+        self.assertEqual([(e.cause, e.exit) for e in events], [(RestoreCause.MANUAL, EXIT)])
+        self.assertIsNone(self.tracker.exit_for(RELAY, TARGET))
+
+    def test_switched_off_makes_no_new_switch_and_keeps_the_current_one(self):
+        self.switch()
+        off = snap(silent(way(active=True)), silent(way(), ip="10.0.0.6"))
+        self.step(off, policy=POLICY)
+        self.step(off, advance=POLICY.sustained_sec, policy=POLICY)
+        self.assertEqual(self.pair().exit, EXIT)
+        self.assertIsNone(self.tracker.pairs[(RELAY, "10.0.0.6:443")].exit)
+
+    def test_stored_pair_keeps_its_exit_and_an_older_one_still_loads(self):
+        self.switch()
+        self.assertEqual(Pair.from_dict(self.pair().to_dict()), self.pair())
+        old = {k: v for k, v in self.pair().to_dict().items() if not k.startswith("exit")}
+        self.assertIsNone(Pair.from_dict(old).exit)
+
+    def test_healthy_fleet_of_two_thousand_relays_creates_no_work(self):
+        fleet = [snap(*(reading(ip=f"10.1.{n // 250}.{n % 250}") for n in range(30)), relay_id=r) for r in range(2000)]
+        self.assertEqual(self.step(*fleet), [])
+        self.assertEqual(self.tracker.pairs, {})
+
+    def test_older_node_silent_about_the_reserve_counts_as_a_refusal(self):
+        self.hold(way())
+        older = [{k: v for k, v in row.items() if not k.startswith("reserve")} for row in node_answer()]
+        self.assertEqual(kinds(self.answer(older)), [EventKind.DISABLED])
+        self.assertEqual((self.pair().exit, self.pair().exit_refused), (None, "unsupported"))
+
+    def test_refused_replacement_reports_the_lost_reserve(self):
+        # Пользователь знает о переводе на первый запасной: сервер теперь просто отключён
+        self.switch()
+        self.step(snap(silent(way(answers=False), way("10.0.0.114"))))
+        events = self.answer(node_answer(reserve_skipped=("no_address",)))
+        self.assertEqual([(e.kind, e.prev_exit) for e in events], [(EventKind.EXIT_LOST, EXIT)])
+        self.assertEqual((self.pair().exit, self.pair().exit_refused), (None, "no_address"))
+
+    def test_reserve_lost_before_the_node_confirmed_it_is_not_reported(self):
+        self.hold(way())
+        self.assertEqual(self.step(snap(silent(way(answers=False)))), [])
+        self.assertIsNone(self.pair().exit)
+        self.assertEqual(kinds(self.answer(node_answer())), [EventKind.DISABLED])
+
+    def test_full_placement_clears_an_earlier_partial_refusal(self):
+        self.hold(way())
+        self.answer(node_answer(reserve=(EXIT,), reserve_skipped=("static_balance",)))
+        self.assertEqual(self.pair().exit_refused, "static_balance")
+        self.assertEqual(self.answer(node_answer(reserve=(EXIT,)), advance=60), [])
+        self.assertIsNone(self.pair().exit_refused)
+
+    def test_return_forgets_everything_about_the_reserve(self):
+        self.switch()
+        self.step(snap(silent(way(answers=False), way("10.0.0.114"))))
+        self.answer(node_answer(reserve=("10.0.0.114",), reserve_skipped=("static_balance",)))
+        self.tracker.release(RELAY, TARGET, self.now)
+        pair = self.pair()
+        self.assertEqual((pair.exit, pair.exit_active, pair.exit_reported, pair.exit_dead, pair.exit_refused),
+                         (None, False, None, {}, None))
+
+    def test_gap_in_data_restarts_the_wait_of_a_dead_reserve(self):
+        self.switch()
+        self.step(snap(silent(way(answers=False))))
+        self.step(snap(silent(way())))
+        self.step(snap(silent(way())), advance=POLICY.calm_sec - 120)
+        self.step(advance=120)
+        self.step(snap(silent(way())))
+        self.assertEqual(self.pair().exit_dead, {EXIT: self.now})
+
+
+class ReserveExitRelayTroubleTests(TrackerTestCase):
+    IPS = [f"10.0.0.{n}" for n in range(5, 9)]
+
+    def step(self, *snapshots, **kwargs):
+        return super().step(*snapshots, **{"policy": RESERVE_POLICY, **kwargs})
+
+    def relay(self, *ways, checks=3):
+        return snap(*(silent(*ways, checks=checks, ip=ip) for ip in self.IPS))
+
+    def test_blocked_exit_address_moves_every_server_while_the_relay_is_paused(self):
+        events = self.step(self.relay(way(checks=1)))             # запасной ещё не подтверждён
+        self.assertEqual([e.kind for e in events], [EventKind.RELAY_PAUSED])
+        self.step(self.relay(way()), advance=POLICY.sustained_sec)
+        self.assertIn(RELAY, self.tracker.paused_relays())
+        self.assertEqual({self.tracker.exit_for(RELAY, f"{ip}:443") for ip in self.IPS}, {EXIT})
+        self.step(self.relay(way()))                              # пауза не закрывает пару, ждущую ноду
+        self.assertEqual(self.state(RELAY, f"{self.IPS[0]}:443"), PairState.PENDING)
+
+    def test_pause_still_holds_servers_that_have_no_reserve(self):
+        self.step(self.relay())
+        self.step(self.relay(), advance=POLICY.sustained_sec)
+        self.assertEqual(self.tracker.pairs, {})
+
+    def test_servers_on_the_reserve_do_not_pause_the_relay(self):
+        self.step(self.relay(way()))
+        self.step(self.relay(way()), advance=POLICY.sustained_sec)
+        for ip in self.IPS:
+            self.answer(node_answer(target=f"{ip}:443", reserve=(EXIT,)))
+        self.step(self.relay(way(active=True)), advance=POLICY.sustained_sec)
+        self.assertEqual(self.tracker.paused_relays(), {})
+
+    def test_pause_keeps_a_pair_waiting_for_the_node_with_its_exit(self):
+        target = f"{self.IPS[0]}:443"
+        self.step(self.relay(way(checks=1)))
+        self.step(self.relay(way()), advance=POLICY.sustained_sec)
+        self.answer(NodeFailure.OFFLINE)
+        self.step(self.relay(), advance=60)                       # в замере нет списка запасных
+        self.assertIn(RELAY, self.tracker.paused_relays())
+        self.assertEqual((self.state(RELAY, target), self.tracker.exit_for(RELAY, target)), (PairState.BLOCKED, EXIT))
+
+    def test_reserve_data_after_switching_off_does_not_hide_relay_trouble(self):
+        # Нода ещё досылает запасные по прежней просьбе, а переводить уже нельзя: беда — как раньше
+        self.assertEqual(kinds(self.step(self.relay(way()), policy=POLICY)), [EventKind.RELAY_PAUSED])
+
+
+class ReserveExitObserveTests(TrackerTestCase):
+    mode = Mode.OBSERVE
+
+    def test_observe_only_says_it_would_switch(self):
+        self.step(snap(silent(way())), policy=RESERVE_POLICY)
+        events = self.step(snap(silent(way())), advance=POLICY.sustained_sec, policy=RESERVE_POLICY)
+        self.assertEqual([(e.kind, e.exit, e.observe) for e in events], [(EventKind.SWITCHED, EXIT, True)])
+        self.assertEqual(self.state(), PairState.WOULD_DISABLE)
 
 
 class RegistryDownsTests(unittest.TestCase):

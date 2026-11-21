@@ -31,6 +31,10 @@
 - Беда релея — он теряет больше половины своих адресов разом: дело в его
   сети, отключать нечего. Проверяется до удержания, а после выхода таймеры
   идут с нуля — иначе оставшиеся плохие адреса отключились бы залпом.
+- Запасной адрес (`exit`) — другой свой адрес релея, с которого молчащий сервер
+  отвечает. Мёртвая наверняка пара переводится на него, а не просто отключается:
+  тот же эпизод, те же сроки и возврат на основной по ответу сервера. Перевод
+  решается и на паузе релея — с основного у него может быть заблокировано всё.
 
 Модуль чистый: без базы и сети, время приходит снаружи.
 """
@@ -45,6 +49,7 @@ from app.services.loss_registry import (
     TOTAL_LOSS_PCT,
     LossReading,
     RelaySnapshot,
+    ReserveWay,
     TargetMode,
     TargetRules,
 )
@@ -60,6 +65,10 @@ DOWNS_WINDOW_SEC = 1800
 RELAY_TROUBLE_MIN_PAIRS = 3
 RELAY_TROUBLE_ENTER_SHARE = 0.5
 RELAY_TROUBLE_EXIT_SHARE = 0.25
+# Столько проверок подряд подтверждают и молчание сервера с выходных адресов правила, и ответ с запасного
+CONFIRM_CHECKS = 3
+# Справочное окно пути — 30 попыток и набирается медленно: MIN_SAMPLES ждал бы его целиком
+RESERVE_MIN_SAMPLES = 10
 
 PairKey = tuple[int, str]
 
@@ -88,6 +97,10 @@ class ReasonKind(str, Enum):
 
 class EventKind(str, Enum):
     DISABLED = "disabled"
+    # Вместо отключения — на запасной адрес; в эпизоде и смена запасного, и перевод отключённого
+    SWITCHED = "switched"
+    # Запасной умер, другого годного нет — сервер просто отключён
+    EXIT_LOST = "exit_lost"
     RESTORED = "restored"
     CHRONIC = "chronic"
     RELAY_PAUSED = "relay_paused"
@@ -170,6 +183,20 @@ class Pair:
     chronic_notified: bool = False
     # Нода уже снимала отключение в этом эпизоде (сосед упал) — второй раз об этом не пишется
     guard_reported: bool = False
+    # Запасной адрес, на который пара переведена или переводится
+    exit: Optional[str] = None
+    # Нода подтвердила запасную строку хотя бы в одном правиле
+    exit_active: bool = False
+    # О каком адресе уже ушло сообщение «переведён»
+    exit_reported: Optional[str] = None
+    # Запасной, негодный для пары → с какого момента он снова отвечает (None — не отвечает)
+    exit_dead: dict[str, Optional[float]] = field(default_factory=dict)
+    # Почему нода не поставила запасную строку
+    exit_refused: Optional[str] = None
+
+    @property
+    def on_reserve(self) -> bool:
+        return self.state is PairState.DISABLED and self.exit is not None and self.exit_active
 
     def to_dict(self) -> dict:
         return {**asdict(self), "state": self.state.value, "reason_kind": self.reason_kind.value}
@@ -204,6 +231,10 @@ class Event:
     owner: Optional[str] = None
     # Больше нуля — после события у ноды-владельца не работают (снова работают) все столько адресов
     node_total: int = 0
+    # Запасной адрес пары: куда переведена (SWITCHED), с какого возвращена (RESTORED)
+    exit: Optional[str] = None
+    # Запасной, о котором сообщалось раньше: SWITCHED со сменой запасного, EXIT_LOST
+    prev_exit: Optional[str] = None
 
 
 @dataclass
@@ -242,6 +273,39 @@ def _is_bad(reading: LossReading, mode: TargetMode, policy: QuarantinePolicy) ->
     return _counts_downs(mode) and (reading.downs or 0) >= policy.downs_threshold
 
 
+def _way_fits(way: ReserveWay, bound: float) -> bool:
+    return (
+        way.answers is True and way.checks >= CONFIRM_CHECKS and way.samples >= RESERVE_MIN_SAMPLES
+        and way.loss_pct < bound and way.stalled is not True
+    )
+
+
+def fit_exits(reading: LossReading, pair: Optional[Pair], mode: TargetMode, policy: QuarantinePolicy) -> list[str]:
+    """Годные запасные адреса, лучший первым: меньше потерь, при равных — меньше задержка,
+    дальше — порядок в замере. Признанный для пары мёртвым не годен, пока не ответит всё затишье."""
+    bound = _recovery_bound(mode, policy)
+    dead = pair.exit_dead if pair is not None else {}
+    fit = [way for way in reading.reserve if way.ip not in dead and _way_fits(way, bound)]
+    fit.sort(key=lambda way: (way.loss_pct, way.rtt_ms is None, way.rtt_ms or 0.0))
+    return [way.ip for way in fit]
+
+
+def _find_way(reading: LossReading, exit_ip: str) -> Optional[ReserveWay]:
+    return next((way for way in reading.reserve if way.ip == exit_ip), None)
+
+
+def _exit_failed(reading: LossReading, exit_ip: str) -> bool:
+    """Запасной умер: молчит на проверку, клиенты через его строку ответов не получают
+    или его больше нет среди запасных. Замер без списка запасных вовсе — не смерть:
+    список просто не пришёл (перерыв в просьбах панели, сбой чтения)."""
+    if not reading.reserve:
+        return False
+    way = _find_way(reading, exit_ip)
+    if way is None:
+        return True
+    return (way.answers is False and way.checks >= CONFIRM_CHECKS) or way.stalled is True
+
+
 @dataclass
 class _Observed:
     key: PairKey
@@ -257,6 +321,9 @@ class QuarantineTracker:
     # Пара → с какого момента сервер не отвечает клиентам (по проверке или по счётчикам);
     # у уже решённой пары — с какого момента молчит проверка «как клиент» (_note_dead)
     _stalled: dict[PairKey, float] = field(default_factory=dict)
+    # Пара → с какого момента молчит проверка «как клиент». Свой счёт перевода на запасной:
+    # беда релея его не сбрасывает, иначе на паузе перевод не набрал бы удержания никогда
+    _silent_since: dict[PairKey, float] = field(default_factory=dict)
     _pauses: dict[int, RelayPause] = field(default_factory=dict)
     # Релей → до какого момента его падения не повод отключать: пока у релея не было
     # сети, HAProxy ронял все серверы, и эти падения лежат в окне ноды ещё полчаса
@@ -329,6 +396,16 @@ class QuarantineTracker:
         pair = self.pairs.get((relay_id, target))
         return pair is not None and pair.state in WANTED_STATES and pair.reason_kind is ReasonKind.NO_REPLY
 
+    def exit_for(self, relay_id: int, target: str) -> Optional[str]:
+        """Запасной адрес, через который нода должна вести мёртвый сервер вместо отключения."""
+        pair = self.pairs.get((relay_id, target))
+        return pair.exit if pair is not None and pair.state in WANTED_STATES else None
+
+    def reserve_pairs(self) -> frozenset[PairKey]:
+        """Пары, которые сейчас работают через запасной адрес: потерей они не считаются."""
+        # Снимок списком: алерт читает, пока расчёт цикла идёт в другом потоке
+        return frozenset(key for key, pair in list(self.pairs.items()) if pair.on_reserve)
+
     def apply_node_results(self, relay_id: int, results: list[dict] | NodeFailure,
                            policy: QuarantinePolicy, now: float) -> list[Event]:
         wanted = [pair for pair in self.pairs.values() if pair.relay_id == relay_id and pair.state in WANTED_STATES]
@@ -365,6 +442,7 @@ class QuarantineTracker:
             events += [event for event in self._release(key, cause) if not event.observe]
         self._above.clear()
         self._stalled.clear()
+        self._silent_since.clear()
         self._pauses.clear()
         self._downs_ignored_until.clear()
         self._forget_old(now)
@@ -413,9 +491,14 @@ class QuarantineTracker:
         self._stalled.pop(key, None)
 
     def _counts_as_bad(self, item: _Observed, policy: QuarantinePolicy) -> bool:
-        if _is_bad(item.reading, item.mode, policy):
-            return True
         pair = self.pairs.get(item.key)
+        # Сервер на запасном работает, а молчащий с годным запасным туда уйдёт: релей до него
+        # доходит, и с заблокированного основного адреса переводить и нужно на паузе
+        if pair is not None and pair.on_reserve:
+            return False
+        if _is_bad(item.reading, item.mode, policy):
+            reserved = policy.reserve_exit and item.reading.answers is False
+            return not (reserved and fit_exits(item.reading, pair, item.mode, policy))
         if pair is None or pair.state is not PairState.DISABLED:
             return False
         # Отключённый за молчание трафика не получает, и вердикта о нём больше нет:
@@ -425,14 +508,20 @@ class QuarantineTracker:
     def _step(self, item: _Observed, relay_name: str, policy: QuarantinePolicy, mode: Mode,
               paused: bool, now: float) -> list[Event]:
         pair = self.pairs.get(item.key)
+        if item.reading.answers is False:
+            self._silent_since.setdefault(item.key, now)
+        else:
+            self._silent_since.pop(item.key, None)
         if pair is not None:
             if now - pair.last_data_at > STALE_AFTER_SEC:
                 # Что было, пока данных не было, неизвестно: затишье считается заново
                 pair.calm_since = None
+                pair.exit_dead = dict.fromkeys(pair.exit_dead)
             pair.last_data_at = now
             pair.relay_name = relay_name
-            if paused and pair.state in (PairState.PENDING, PairState.BLOCKED):
-                # Ещё не отключённое при беде релея не отключается: решение примется заново после неё
+            if paused and pair.state in (PairState.PENDING, PairState.BLOCKED) and pair.exit is None:
+                # Ещё не отключённое при беде релея не отключается: решение примется заново после неё.
+                # Переводимое на запасной остаётся — перевод на паузе и нужен
                 self._idle(pair)
         if pair is None or pair.state is PairState.IDLE:
             return self._step_idle(item, pair, relay_name, policy, mode, paused, now)
@@ -440,14 +529,23 @@ class QuarantineTracker:
 
     def _step_idle(self, item: _Observed, pair: Optional[Pair], relay_name: str, policy: QuarantinePolicy,
                    mode: Mode, paused: bool, now: float) -> list[Event]:
-        held = pair is not None and pair.hold_until is not None and now < pair.hold_until
-        if paused or held:
+        if pair is not None and pair.hold_until is not None and now < pair.hold_until:
             self._forget_timers(item.key)
+            self._silent_since.pop(item.key, None)
             return []
-        reason = self._reason(item, policy, now)
-        if reason is None:
-            return []
-        self._forget_timers(item.key)
+        if paused:
+            # На паузе решается только перевод: обычное отключение отложено до её конца
+            self._forget_timers(item.key)
+            exits = self._switch_exits(item, pair, policy, now)
+            if not exits:
+                return []
+            reason = ReasonKind.NO_REPLY
+        else:
+            reason = self._reason(item, policy, now)
+            if reason is None:
+                return []
+            self._forget_timers(item.key)
+            exits = self._switch_exits(item, pair, policy, now) if reason is ReasonKind.NO_REPLY else []
         if pair is None:
             pair = Pair(
                 relay_id=item.key[0], relay_name=relay_name, target=item.key[1], state=PairState.PENDING,
@@ -459,11 +557,26 @@ class QuarantineTracker:
             pair.state, pair.reason_kind = PairState.PENDING, reason
             pair.loss_pct, pair.downs, pair.decided_at = item.reading.loss_pct, item.reading.downs or 0, now
             pair.calm_since, pair.node, pair.missing = None, {}, 0
+        pair.exit = exits[0] if exits else None
         if mode is not Mode.OBSERVE:
             return []
         pair.state, pair.disabled_at = PairState.WOULD_DISABLE, now
         self._strike(pair, now)
-        return [self._event(EventKind.DISABLED, pair, observe=True)]
+        pair.exit_reported = pair.exit
+        kind = EventKind.DISABLED if pair.exit is None else EventKind.SWITCHED
+        return [self._event(kind, pair, observe=True, exit_ip=pair.exit)]
+
+    def _switch_exits(self, item: _Observed, pair: Optional[Pair], policy: QuarantinePolicy,
+                      now: float) -> list[str]:
+        """Куда перевести мёртвый сервер: он молчит с выходных адресов правила всё удержание и
+        не меньше CONFIRM_CHECKS проверок подряд. Обычное отключение этих условий не ждёт."""
+        reading = item.reading
+        if not policy.reserve_exit or reading.answers is not False or reading.silent_checks < CONFIRM_CHECKS:
+            return []
+        since = self._silent_since.get(item.key)
+        if since is None or now - since < policy.sustained_sec:
+            return []
+        return fit_exits(reading, pair, item.mode, policy)
 
     def _reason(self, item: _Observed, policy: QuarantinePolicy, now: float) -> Optional[ReasonKind]:
         reading = item.reading
@@ -502,29 +615,86 @@ class QuarantineTracker:
 
     def _step_active(self, item: _Observed, pair: Pair, policy: QuarantinePolicy, now: float) -> list[Event]:
         self._note_dead(item, pair, policy, now)
+        reading = item.reading
+        exit_gone = pair.exit is not None and bool(reading.reserve) and _find_way(reading, pair.exit) is None
+        if exit_gone and reading.answers is True:
+            # Запасной ушёл из замера (адрес убрали с релея или он стал выходным адресом правила),
+            # а с выходных адресов сервер отвечает: держать отвечающий сервер отключённым нельзя
+            return self._restore(pair, RestoreCause.CALM, now)
+        self._watch_dead_exits(reading, pair, policy, now)
+        events = self._follow_exit(item, pair, policy, now)
         # Молчащий сервер затишья не начинает: по счётчикам — пока он в работе (нода
         # отказала, режим наблюдения), по проверке «как клиент» — и отключённый
-        quiet = item.reading.loss_pct < _recovery_bound(item.mode, policy) and not _silent(item.reading)
+        quiet = reading.loss_pct < _recovery_bound(item.mode, policy) and not _silent(reading)
         if pair.state is PairState.WOULD_DISABLE and _counts_downs(item.mode):
             # В наблюдении сервер не в обслуживании — его падения видны и держат пару в списке
-            quiet = quiet and (item.reading.downs or 0) < policy.downs_threshold
+            quiet = quiet and (reading.downs or 0) < policy.downs_threshold
         if not quiet:
             pair.calm_since = None
-            return []
+            return events
         if pair.calm_since is None:
             pair.calm_since = now
         if now - pair.calm_since < policy.calm_sec:
-            return []
+            return events
         if pair.state is PairState.DISABLED and pair.until is not None and now < pair.until:
-            return []
+            return events
         # Отключённая за молчание на проверку возвращается по её ответу. Пропала сама
         # проверка (её выключили) — возврат по сроку, и сообщение говорит об этом
-        verified = pair.reason_kind is not ReasonKind.NO_REPLY or item.reading.answers is True
-        events = self._release(item.key, RestoreCause.CALM if verified else RestoreCause.BLIND)
+        verified = pair.reason_kind is not ReasonKind.NO_REPLY or reading.answers is True
+        return events + self._restore(pair, RestoreCause.CALM if verified else RestoreCause.BLIND, now)
+
+    def _restore(self, pair: Pair, cause: RestoreCause, now: float) -> list[Event]:
+        events = self._release((pair.relay_id, pair.target), cause)
         # Нода обнуляет падения адреса при возврате, но замер, снятый до него, реестр
         # считает свежим ещё STALE_AFTER_SEC: по нему пара отключилась бы заново
         pair.hold_until = now + STALE_AFTER_SEC
         return events
+
+    @staticmethod
+    def _watch_dead_exits(reading: LossReading, pair: Pair, policy: QuarantinePolicy, now: float) -> None:
+        """Негодный запасной снова годен, когда отвечал всё затишье подряд: мигающий
+        запасной не переключает пару чаще раза за затишье."""
+        for exit_ip, since in list(pair.exit_dead.items()):
+            way = _find_way(reading, exit_ip)
+            if way is None or way.answers is not True or way.stalled is True:
+                pair.exit_dead[exit_ip] = None
+            elif since is None:
+                pair.exit_dead[exit_ip] = now
+            elif now - since >= policy.calm_sec:
+                del pair.exit_dead[exit_ip]
+
+    def _follow_exit(self, item: _Observed, pair: Pair, policy: QuarantinePolicy, now: float) -> list[Event]:
+        """Запасной умер — следующий годный (выключатель выключен — никакой) или обычное
+        отключение. Пока текущий работает, на другой пара не переходит, даже на лучший:
+        переключение — это обрыв соединений. Пара без запасного переводится, когда
+        условия перевода выполнились позже решения."""
+        if pair.exit is not None and _exit_failed(item.reading, pair.exit):
+            pair.exit_dead[pair.exit] = None
+            fit = fit_exits(item.reading, pair, item.mode, policy) if policy.reserve_exit else []
+            pair.exit, pair.exit_active = (fit[0] if fit else None), False
+        elif pair.exit is None and pair.reason_kind is ReasonKind.NO_REPLY:
+            fit = self._switch_exits(item, pair, policy, now)
+            if fit:
+                pair.exit, pair.exit_active = fit[0], False
+        return self._exit_news(pair, now)
+
+    def _exit_news(self, pair: Pair, now: float) -> list[Event]:
+        """Перевод и потеря запасного внутри эпизода: счёт и срок не меняются, сообщение —
+        одно на каждый переход. О переводе — когда его подтвердила нода, в наблюдении — сразу."""
+        observe = pair.state is PairState.WOULD_DISABLE
+        shown = pair.exit if pair.on_reserve or observe else None
+        left = max(0.0, pair.until - now) if pair.until is not None else 0.0
+        if shown is not None and shown != pair.exit_reported:
+            event = self._event(EventKind.SWITCHED, pair, term_sec=left, observe=observe, exit_ip=shown,
+                                prev_exit=pair.exit_reported, sessions=0)
+            pair.exit_reported = shown
+            return [event]
+        if pair.exit is None and pair.exit_reported is not None:
+            event = self._event(EventKind.EXIT_LOST, pair, term_sec=left, observe=observe,
+                                prev_exit=pair.exit_reported, sessions=0)
+            pair.exit_reported = None
+            return [event]
+        return []
 
     def _apply_answer(self, pair: Pair, answer: dict, now: float) -> list[Event]:
         applied = answer.get("applied") or []
@@ -533,15 +703,19 @@ class QuarantineTracker:
             pair.missing = 0
             pair.node = {"partial": str(skipped[0].get("reason"))} if skipped else {}
             pair.state = PairState.DISABLED
+            self._confirm_exit(pair, answer)
             if pair.disabled_at is not None:
                 # Тот же эпизод: нода сняла отключение (сосед упал) и поставила снова —
-                # мигающий сосед не должен слать сообщение и растить счёт каждую минуту
-                return []
+                # мигающий сосед не должен слать сообщение и растить счёт каждую минуту.
+                # Сообщается только переход на запасной и с него
+                return self._exit_news(pair, now)
             pair.disabled_at = now
             self._strike(pair, now)
             pair.until = now + TERMS_SEC[min(len(pair.strikes), len(TERMS_SEC)) - 1]
             pair.sessions = sum(int(row.get("sessions") or 0) for row in applied)
-            return [self._event(EventKind.DISABLED, pair, term_sec=pair.until - now)]
+            pair.exit_reported = pair.exit if pair.on_reserve else None
+            kind = EventKind.DISABLED if pair.exit_reported is None else EventKind.SWITCHED
+            return [self._event(kind, pair, term_sec=pair.until - now, exit_ip=pair.exit_reported)]
         if not answer.get("found"):
             pair.missing += 1
             if pair.missing >= MISSING_ANSWERS_TO_CLOSE:
@@ -559,12 +733,30 @@ class QuarantineTracker:
         pair.state, pair.node = PairState.BLOCKED, {"error": reason}
         return events
 
+    @staticmethod
+    def _confirm_exit(pair: Pair, answer: dict) -> None:
+        """Нода поставила запасную строку хотя бы в одном правиле — пара на запасном. Ни в
+        одном — адрес для пары негоден на тех же условиях, что умерший: повтор не раньше,
+        чем он ответит всё затишье; сервер тем временем просто отключён."""
+        if pair.exit is None:
+            return
+        refused = answer.get("reserve_skipped") or []
+        reason = str(refused[0].get("reason")) if refused else None
+        if answer.get("reserve"):
+            pair.exit_active, pair.exit_refused = True, reason
+            return
+        pair.exit_dead[pair.exit] = None
+        pair.exit, pair.exit_active = None, False
+        # Нода старой версии о запасной строке не знает и ничего о ней не отвечает
+        pair.exit_refused = reason or NodeFailure.UNSUPPORTED.value
+
     def _release(self, key: PairKey, cause: RestoreCause) -> list[Event]:
         pair = self.pairs.get(key)
         if pair is None or pair.state is PairState.IDLE:
             return []
         reported = pair.state in (PairState.DISABLED, PairState.WOULD_DISABLE)
-        event = self._event(EventKind.RESTORED, pair, cause=cause, observe=pair.state is PairState.WOULD_DISABLE)
+        event = self._event(EventKind.RESTORED, pair, cause=cause, observe=pair.state is PairState.WOULD_DISABLE,
+                            exit_ip=pair.exit_reported)
         self._idle(pair)
         return [event] if reported else []
 
@@ -572,6 +764,8 @@ class QuarantineTracker:
         pair.state = PairState.IDLE
         pair.disabled_at = pair.until = pair.calm_since = None
         pair.node, pair.missing, pair.guard_reported = {}, 0, False
+        pair.exit = pair.exit_reported = pair.exit_refused = None
+        pair.exit_active, pair.exit_dead = False, {}
         # Молчание проверки, замеченное у закрытой записи, новому решению удержание не сокращает
         self._forget_timers((pair.relay_id, pair.target))
 
@@ -583,6 +777,7 @@ class QuarantineTracker:
                 self._idle(pair)
         self._above = {key: since for key, since in self._above.items() if key in seen}
         self._stalled = {key: since for key, since in self._stalled.items() if key in seen}
+        self._silent_since = {key: since for key, since in self._silent_since.items() if key in seen}
         self._pauses = {
             relay_id: pause for relay_id, pause in self._pauses.items()
             if now - pause.last_seen <= NO_DATA_CLOSE_SEC
@@ -628,8 +823,10 @@ class QuarantineTracker:
 
     @staticmethod
     def _event(kind: EventKind, pair: Pair, term_sec: float = 0, cause: Optional[RestoreCause] = None,
-               observe: bool = False) -> Event:
+               observe: bool = False, exit_ip: Optional[str] = None, prev_exit: Optional[str] = None,
+               sessions: Optional[int] = None) -> Event:
         return Event(
             kind, pair.relay_id, pair.relay_name, pair.target, pair.reason_kind, pair.loss_pct, pair.downs,
-            term_sec=term_sec, sessions=pair.sessions, strikes=len(pair.strikes), cause=cause, observe=observe,
+            term_sec=term_sec, sessions=pair.sessions if sessions is None else sessions, strikes=len(pair.strikes),
+            cause=cause, observe=observe, exit=exit_ip, prev_exit=prev_exit,
         )
