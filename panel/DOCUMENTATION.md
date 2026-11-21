@@ -3108,7 +3108,7 @@ Bulk-эндпоинты правил и серверов существуют н
 | Подсистема | Что проверяется | Источник ожидаемого | Действие при drift |
 |-----------|----------------|---------------------|--------------------|
 | **Firewall (UFW)** | `GET /api/firewall/profile/state` → `rules_hash` + флаг `active` | `compute_rules_hash` профиля | `firewall_profile_sync.sync_profile_to_servers` |
-| **HAProxy конфиг** | `GET /api/haproxy/config` → хэш конфига (после нормализации CRLF/трейлинга) | `compute_config_hash` профиля, собранного с адресами сервера | `haproxy_profile_sync.sync_profile_to_servers` (graceful reload) |
+| **HAProxy конфиг** | `GET /api/haproxy/config` → хэш конфига (после нормализации CRLF/трейлинга) | `compute_config_hash` профиля, собранного с адресами сервера | `haproxy_profile_sync.sync_profile_to_servers` (reload или правка на лету — решает нода) |
 | **HAProxy автозапуск** | `GET /api/haproxy/status` → `running` | `ServerCache.last_haproxy_data` (состояние до падения) | `POST /api/haproxy/start` если был запущен и конфиг валиден |
 | **IP Blocklist** | — | — | Всегда переотправляет permanent-списки обоих направлений через `blocklist_manager.sync_single_node_by_id` |
 | **Remnawave Nginx** | `GET /api/remnawave/nginx/config` с ноды → sha256 нормализованного контента | ожидаемый hash отрендеренного (per-domain) конфига профиля, привязанного к серверу | `remnawave_nginx_sync.sync_profile_to_servers` на один сервер, только если сервер привязан к профилю и есть домен |
@@ -3137,6 +3137,8 @@ Bulk-эндпоинты правил и серверов существуют н
 3. `POST /{id}/sync` запускает фоновое задание (см. «Раскатка профиля фоновым заданием»), которое раскатывает конфиг на все привязанные серверы параллельно — каждому свой, собранный с его адресами (см. «Адреса сервера» ниже); офлайн-ноды не опрашиваются — им выставляется статус `pending`, досинхронизация происходит автоматически когда нода ожила
 4. Для одиночного сервера — `POST /{id}/sync/{server_id}` — точечная синхронизация
 5. Статус синхронизации (synced/pending/failed) хранится в модели `Server`, история — в `haproxy_sync_log` (строки старше 30 дней удаляются, см. «База данных»)
+
+Панель всегда шлёт конфиг целиком, а как его применить, решает нода: правку, которая сводится к строкам `server` существующих правил (добавить, убрать, сменить адрес), она проводит через сокет HAProxy без reload, конфиг без изменений по смыслу (комментарии, порядок серверов) — без reload вовсе, остальное — reload (подробно — «Применение конфига без лишних reload» в [node/DOCUMENTATION.md](../node/DOCUMENTATION.md#haproxy)). В журнал синхронизации попадает сообщение ноды как есть: `Config applied without reload: +1 server`, `Config applied without reload: no functional changes`, `Config unchanged, reload skipped`, `Config applied and reloaded`.
 
 **Режимы правил:**
 - **Одиночный** (`use_balancer: false`) — одно target-адрес:порт; поддерживает `send_proxy`, `accept_proxy`, `target_ssl`, wildcard-сертификат

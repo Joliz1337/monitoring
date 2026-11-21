@@ -4,7 +4,6 @@ from app.services.haproxy_config_lines import (
     ServerLine,
     parse_sections,
     server_lines,
-    template_lines,
     template_member,
 )
 
@@ -99,8 +98,9 @@ class ParseSectionsTests(unittest.TestCase):
 
     def test_opaque_server_template_appears_once_in_the_skeleton(self):
         config = 'backend b\n    server-template t 2 h:1 cookie "a  b"\n'
-        self.assertEqual(parse_sections(config)[-1].skeleton, ("backend b", 'server-template t 2 h:1 cookie "a  b"'))
-        self.assertIn(("b", "t"), template_lines(config))
+        section = parse_sections(config)[-1]
+        self.assertEqual(section.skeleton, ("backend b", 'server-template t 2 h:1 cookie "a  b"'))
+        self.assertEqual([template.prefix for template in section.templates], ["t"])
 
 
 class ServerLinesTests(unittest.TestCase):
@@ -114,10 +114,6 @@ class ServerLinesTests(unittest.TestCase):
     def test_options_put_inherited_before_own(self):
         self.assertEqual(server_lines(CONFIG)[("backend_tcp_lb", "srv1")].options,
                          ("inter", "3s", "check", "weight", "5"))
-
-    def test_template_lines(self):
-        self.assertEqual(template_lines(CONFIG),
-                         {("backend_tcp_lb", "tpl"): ServerLine("example.org:443", ("check",), ("inter", "3s", "check"))})
 
     def test_template_member_checks_the_range(self):
         self.assertEqual(template_member(CONFIG, "backend_tcp_lb", "tpl3"),

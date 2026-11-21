@@ -11,8 +11,8 @@ from .haproxy_down_counter import RowKey
 from .haproxy_traffic_watch import CONFIG_SECTIONS
 
 __all__ = [
-    "RowKey", "ServerLine", "Section", "Template", "parse_sections", "server_lines", "template_lines",
-    "template_member", "template_has_server",
+    "RowKey", "ServerLine", "Section", "Template", "parse_sections", "server_lines", "template_member",
+    "template_has_server",
 ]
 
 SERVER_SECTIONS = ("backend", "listen")
@@ -132,14 +132,6 @@ def server_lines(config: str) -> dict[RowKey, ServerLine]:
     for section in parse_sections(config):
         for name, line in section.servers.items():
             lines.setdefault((section.name, name), line)
-    return lines
-
-
-def template_lines(config: str) -> dict[RowKey, ServerLine]:
-    lines: dict[RowKey, ServerLine] = {}
-    for section in parse_sections(config):
-        for template in section.templates:
-            lines.setdefault((section.name, template.prefix), template.line)
     return lines
 
 
