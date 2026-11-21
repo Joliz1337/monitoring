@@ -25,6 +25,7 @@ import psutil
 
 from app.config import get_settings
 from app.services import cpu_affinity
+from app.services.haproxy_live_apply import LIVE_MIN_HAPROXY, LivePlan, apply_live, plan_live_change
 from app.services.host_executor import get_host_executor
 
 logger = logging.getLogger(__name__)
@@ -65,7 +66,7 @@ CERTBOT_RENEW_TIMEOUT_SEC = 300
 
 STATS_SOCKET_TIMEOUT_SEC = 3.0
 LOADED_MARK_NAME = "haproxy_loaded.json"
-CONFIG_UNCHANGED_MESSAGE ="Config unchanged, reload skipped"
+CONFIG_UNCHANGED_MESSAGE = "Config unchanged, reload skipped"
 STATS_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
@@ -169,7 +170,7 @@ class HAProxyManager:
         self._stats_cache_time: float = 0
         self._stats_cache_ttl: float = 2.0
         self._cert_info_cache: dict[str, tuple[float, dict]] = {}
-        # Конфиг, который агент сам загрузил в HAProxy последним reload
+        # Конфиг, к которому агент сам привёл HAProxy последним reload или правкой через сокет
         self._loaded_config: Optional[str] = None
         self._loaded_mark_path = Path(self.settings.traffic_db_path).parent / LOADED_MARK_NAME
         self._recall_loaded()
@@ -179,14 +180,14 @@ class HAProxyManager:
         try:
             self._replace_mark(json.dumps({"sha256": self._sha256(content)}).encode('utf-8'))
         except OSError as e:
-            logger.warning("Не удалось записать отметку загруженного конфига: %s", e)
+            logger.warning("Failed to write the loaded HAProxy config mark: %s", e)
 
     def _forget_loaded(self) -> None:
         self._loaded_config = None
         try:
             self._loaded_mark_path.unlink(missing_ok=True)
         except OSError as e:
-            logger.warning("Не удалось удалить отметку загруженного конфига: %s", e)
+            logger.warning("Failed to delete the loaded HAProxy config mark: %s", e)
 
     def _recall_loaded(self) -> None:
         """После рестарта агента HAProxy продолжает работать с конфигом, который
@@ -1500,6 +1501,9 @@ backend {backend_name}
             self._sync_silent_drop_guard(config_content)
             return True, CONFIG_UNCHANGED_MESSAGE, False
 
+        # До записи: запись стирает знание о загруженном конфиге, а план считается от него
+        live_plan = self._live_plan(config_content) if reload_after and not ensure_started else None
+
         with self._config_rollback() as rollback:
             try:
                 self._write_config(config_content)
@@ -1518,6 +1522,10 @@ backend {backend_name}
 
             if not reload_after:
                 return True, "Config applied (reload skipped)", False
+
+            if live_plan is not None and self._applied_live(live_plan):
+                self._remember_loaded(config_content)
+                return True, f"Config applied without reload: {live_plan.summary()}", False
 
             # ensure_started=True поднимает остановленный сервис (start + enable),
             # иначе только reload работающего, а остановленный остаётся лежать
@@ -1542,13 +1550,35 @@ backend {backend_name}
 
     def _is_loaded(self, content: str) -> bool:
         """С этим конфигом HAProxy уже работает: его загрузил сам агент, файл с тех
-        пор никто не трогал, сервис запущен. После рестарта агента это неизвестно —
-        первое применение всегда идёт через reload."""
+        пор никто не трогал, сервис запущен. После рестарта агента это подтверждает
+        отметка на диске; её нет или файл менялся — первое применение идёт через reload."""
         return (
             content == self._loaded_config
             and content == self._read_config()
             and self.is_running()
         )
+
+    def _live_plan(self, content: str) -> Optional[LivePlan]:
+        """План правки через сокет; None — нужен reload. План есть, только когда HAProxy
+        работает ровно с файлом на диске: от другого конфига разница считалась бы неверно."""
+        loaded = self._loaded_config
+        if loaded is None or loaded != self._read_config():
+            return None
+        plan = plan_live_change(loaded, content)
+        if plan is None or not self.is_running():
+            return None
+        version = self._haproxy_version()
+        if version is None or version < LIVE_MIN_HAPROXY:
+            return None
+        return plan
+
+    def _applied_live(self, plan: LivePlan) -> bool:
+        reason = apply_live(plan, self.runtime_command, self.read_live_proxies)
+        if reason is not None:
+            logger.warning("HAProxy live apply refused, falling back to reload: %s", reason)
+            return False
+        logger.info("HAProxy config applied without reload: %s", plan.summary())
+        return True
     
     def get_available_certs(self) -> list[str]:
         """Get list of available certificates from /etc/letsencrypt/live/"""

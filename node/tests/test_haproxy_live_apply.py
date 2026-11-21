@@ -1,8 +1,10 @@
+import ipaddress
 import unittest
 from typing import Optional
 
-from app.services.haproxy_config_lines import ServerLine
-from app.services.haproxy_live_apply import LivePlan, NewRow, Readdress, plan_live_change
+from app.services.haproxy_config_lines import ServerLine, server_lines
+from app.services.haproxy_live_apply import LivePlan, NewRow, Readdress, apply_live, plan_live_change
+from app.services.haproxy_reserve_rows import REGISTERED_REPLY
 
 BASE = """global
     stats socket /var/run/haproxy.sock mode 660 level admin
@@ -21,10 +23,75 @@ SRV2 = "    server srv2 10.0.0.2:443 check inter 5s fall 3 rise 2\n"
 SRV3 = "    server srv3 10.0.0.3:443 check\n"
 HEAD = "global\n    stats socket /run/h.sock level admin\ndefaults\n    mode tcp\n"
 CHECK = ("check", "inter", "5s", "fall", "3", "rise", "2")
+NEW_SRV3 = NewRow(LB, "srv3", ServerLine("10.0.0.3:443", CHECK, ()))
+ADD_SRV3 = f"add server {LB}/srv3 10.0.0.3:443 check inter 5s fall 3 rise 2"
+REFUSED_ADD = "Backend must use a dynamic load balancing to support dynamic servers."
+PERMISSION_DENIED = "Permission denied\n"
+STATES = {"ready": "UP", "maint": "MAINT"}
 
 
 def edited(old: str, new: str) -> Optional[LivePlan]:
     return plan_live_change(BASE, BASE.replace(old, new))
+
+
+def shown_address(ip: str, port: int) -> str:
+    """Колонка addr в show stat: HAProxy печатает IPv6 в каноническом виде и в скобках."""
+    parsed = ipaddress.ip_address(ip)
+    return f"[{parsed}]:{port}" if parsed.version == 6 else f"{parsed}:{port}"
+
+
+class FakeHAProxy:
+    """Строки правил за админ-сокетом: выполняет команды apply_live, срез отдаёт как read_live_proxies()."""
+
+    def __init__(self, config: str):
+        self.rows = {key: {"name": key[1], "status": "UP", "addr": line.address}
+                     for key, line in server_lines(config).items()}
+        self.commands: list[str] = []
+        self.reads = 0
+        # Ответ на любую add server; строка при этом не регистрируется
+        self.add_reply: Optional[str] = None
+        # Команда → ответ HAProxy, который её не выполнил
+        self.answers: dict[str, str] = {}
+        self.socket_down = False
+
+    def run(self, command: str) -> str:
+        self.commands.append(command)
+        if self.socket_down:
+            raise OSError("Connection refused")
+        if command in self.answers:
+            return self.answers[command]
+        words = command.split()
+        backend, name = words[2].split("/", 1)
+        if words[0] == "add":
+            return self._add(backend, name, words[3])
+        row = self.rows.get((backend, name))
+        if row is None:
+            return "No such server.\n"
+        if words[0] == "enable":
+            return ""
+        if words[3] == "state":
+            row["status"] = STATES[words[4]]
+            return ""
+        previous = row["addr"]
+        row["addr"] = shown_address(words[4], int(words[6]))
+        return f"IP changed from '{previous}' to '{row['addr']}' by 'stats socket command'\n"
+
+    def _add(self, backend: str, name: str, address: str) -> str:
+        if self.add_reply is not None:
+            return self.add_reply
+        if (backend, name) in self.rows:
+            return "Already exists a server with the same name in backend.\n"
+        self.rows[(backend, name)] = {"name": name, "status": "MAINT", "addr": address}
+        return f"{REGISTERED_REPLY}\n"
+
+    def read(self) -> list[dict]:
+        self.reads += 1
+        if self.socket_down:
+            raise OSError("Connection refused")
+        proxies: dict[str, dict] = {}
+        for (backend, _name), row in self.rows.items():
+            proxies.setdefault(backend, {"name": backend, "servers": []})["servers"].append(dict(row))
+        return list(proxies.values())
 
 
 class PlanLiveChangeTests(unittest.TestCase):
@@ -210,6 +277,124 @@ class PlanLiveChangeTests(unittest.TestCase):
         plan = plan_live_change(old, new)
         self.assertEqual(plan.remove, (("first_rule", "b"), ("second", "c")))
         self.assertEqual([(r.backend, r.name) for r in plan.readdress], [("first_rule", "a"), ("second", "d")])
+
+
+class ApplyLiveTests(unittest.TestCase):
+    def setUp(self):
+        self.haproxy = FakeHAProxy(BASE)
+
+    def test_commands_for_each_kind_of_change(self):
+        plan = LivePlan(add=(NewRow(LB, "srv3", ServerLine("10.0.0.3:443", CHECK, ())),), remove=((LB, "srv1"),),
+                        readdress=(Readdress(LB, "srv2", "10.0.0.9", 8443),))
+        self.assertIsNone(apply_live(plan, self.haproxy.run, self.haproxy.read))
+        self.assertEqual(self.haproxy.commands, [
+            f"set server {LB}/srv2 addr 10.0.0.9 port 8443",
+            f"add server {LB}/srv3 10.0.0.3:443 check inter 5s fall 3 rise 2",
+            f"enable health {LB}/srv3",
+            f"set server {LB}/srv3 state ready",
+            f"set server {LB}/srv1 state maint",
+        ])
+        self.assertEqual(self.haproxy.reads, 1)
+
+    def test_server_without_check_gets_no_enable_health(self):
+        plan = LivePlan(add=(NewRow(LB, "srv3", ServerLine("10.0.0.3:443", ("weight", "5"), ())),))
+        self.assertIsNone(apply_live(plan, self.haproxy.run, self.haproxy.read))
+        self.assertEqual(self.haproxy.commands,
+                         [f"add server {LB}/srv3 10.0.0.3:443 weight 5", f"set server {LB}/srv3 state ready"])
+
+    def test_options_of_default_server_go_into_the_command(self):
+        # default-server на строку, добавленную через сокет, не действует
+        plan = LivePlan(add=(NewRow(LB, "srv3", ServerLine("10.0.0.3:443", ("check",), ("maxconn", "5"))),))
+        self.assertIsNone(apply_live(plan, self.haproxy.run, self.haproxy.read))
+        self.assertEqual(self.haproxy.commands[0], f"add server {LB}/srv3 10.0.0.3:443 maxconn 5 check")
+
+    def test_readdressed_row_keeps_its_state(self):
+        self.haproxy.rows[(LB, "srv2")]["status"] = "MAINT"
+        plan = LivePlan(readdress=(Readdress(LB, "srv2", "10.0.0.9", 8443),))
+        self.assertIsNone(apply_live(plan, self.haproxy.run, self.haproxy.read))
+        self.assertEqual(self.haproxy.commands, [f"set server {LB}/srv2 addr 10.0.0.9 port 8443"])
+        self.assertEqual(self.haproxy.rows[(LB, "srv2")], {"name": "srv2", "status": "MAINT", "addr": "10.0.0.9:8443"})
+
+    def test_readdress_of_ipv6_row_is_verified(self):
+        plan = LivePlan(readdress=(Readdress(LB, "srv2", "2001:DB8:0::9", 443),))
+        self.assertIsNone(apply_live(plan, self.haproxy.run, self.haproxy.read))
+        self.assertEqual(self.haproxy.commands, [f"set server {LB}/srv2 addr 2001:DB8:0::9 port 443"])
+        self.assertEqual(self.haproxy.rows[(LB, "srv2")]["addr"], "[2001:db8::9]:443")
+
+    def test_refused_add_is_an_error(self):
+        self.haproxy.add_reply = REFUSED_ADD
+        reason = apply_live(LivePlan(add=(NEW_SRV3,), remove=((LB, "srv1"),)), self.haproxy.run, self.haproxy.read)
+        self.assertIn(ADD_SRV3, reason)
+        self.assertIn(REFUSED_ADD, reason)
+        self.assertEqual((self.haproxy.commands, self.haproxy.reads), ([ADD_SRV3], 0))
+
+    def test_failed_enable_health_is_an_error(self):
+        # Без enable health строка встала бы в работу без проверок, а сверка этого не видит
+        self.haproxy.answers[f"enable health {LB}/srv3"] = "Health checks are not configured on this server.\n"
+        reason = apply_live(LivePlan(add=(NEW_SRV3,)), self.haproxy.run, self.haproxy.read)
+        self.assertIn(f"enable health {LB}/srv3", reason)
+        self.assertNotIn(f"set server {LB}/srv3 state ready", self.haproxy.commands)
+
+    def test_error_reply_to_a_state_command_is_an_error(self):
+        self.haproxy.answers[f"set server {LB}/srv1 state maint"] = PERMISSION_DENIED
+        plan = LivePlan(remove=((LB, "srv1"), (LB, "srv2")))
+        reason = apply_live(plan, self.haproxy.run, self.haproxy.read)
+        self.assertIn(f"set server {LB}/srv1 state maint", reason)
+        self.assertIn("Permission denied", reason)
+        self.assertEqual((len(self.haproxy.commands), self.haproxy.reads), (1, 0))
+
+    def test_added_row_left_in_maint_is_an_error(self):
+        # HAProxy промолчал, но строку не включил — это видит только сверка
+        self.haproxy.answers[f"set server {LB}/srv3 state ready"] = ""
+        reason = apply_live(LivePlan(add=(NEW_SRV3,)), self.haproxy.run, self.haproxy.read)
+        self.assertIn(f"{LB}/srv3", reason)
+        self.assertIn("MAINT", reason)
+
+    def test_added_row_missing_from_show_stat_is_an_error(self):
+        row = NewRow(LB, "srv3", ServerLine("10.0.0.3:443", (), ()))
+        self.haproxy.answers[f"add server {LB}/srv3 10.0.0.3:443"] = REGISTERED_REPLY
+        self.haproxy.answers[f"set server {LB}/srv3 state ready"] = ""
+        reason = apply_live(LivePlan(add=(row,)), self.haproxy.run, self.haproxy.read)
+        self.assertIn(f"{LB}/srv3", reason)
+        self.assertIn("missing", reason)
+
+    def test_address_that_did_not_change_is_an_error(self):
+        self.haproxy.answers[f"set server {LB}/srv2 addr 10.0.0.9 port 8443"] = PERMISSION_DENIED
+        reason = apply_live(LivePlan(readdress=(Readdress(LB, "srv2", "10.0.0.9", 8443),)),
+                            self.haproxy.run, self.haproxy.read)
+        self.assertIn(f"{LB}/srv2", reason)
+        self.assertIn("10.0.0.2:443", reason)
+
+    def test_removed_row_still_in_work_is_an_error(self):
+        self.haproxy.answers[f"set server {LB}/srv1 state maint"] = ""
+        reason = apply_live(LivePlan(remove=((LB, "srv1"),)), self.haproxy.run, self.haproxy.read)
+        self.assertIn(f"removed {LB}/srv1 is still UP", reason)
+
+    def test_removed_row_deleted_before_the_check_is_fine(self):
+        # Строку в maint, которой нет в конфиге на диске, круг удаления может убрать ещё до сверки
+        self.haproxy.answers[f"set server {LB}/srv1 state maint"] = ""
+        del self.haproxy.rows[(LB, "srv1")]
+        self.assertIsNone(apply_live(LivePlan(remove=((LB, "srv1"),)), self.haproxy.run, self.haproxy.read))
+
+    def test_socket_failure_is_an_error(self):
+        self.haproxy.socket_down = True
+        plan = LivePlan(add=(NEW_SRV3,), readdress=(Readdress(LB, "srv2", "10.0.0.9", 8443),))
+        reason = apply_live(plan, self.haproxy.run, self.haproxy.read)
+        self.assertIn(f"set server {LB}/srv2 addr 10.0.0.9 port 8443", reason)
+        self.assertIn("Connection refused", reason)
+        self.assertEqual(len(self.haproxy.commands), 1)
+
+    def test_unreadable_show_stat_is_an_error(self):
+        def unreadable() -> list[dict]:
+            raise OSError("HAProxy did not answer 'show stat'")
+
+        reason = apply_live(LivePlan(remove=((LB, "srv1"),)), self.haproxy.run, unreadable)
+        self.assertIn("show stat", reason)
+        self.assertIn("did not answer", reason)
+
+    def test_empty_plan_touches_nothing(self):
+        self.assertIsNone(apply_live(LivePlan(), self.haproxy.run, self.haproxy.read))
+        self.assertEqual((self.haproxy.commands, self.haproxy.reads), ([], 0))
 
 
 if __name__ == "__main__":

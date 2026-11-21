@@ -1,17 +1,23 @@
-"""Что из правки конфига HAProxy можно применить через админ-сокет, без reload.
+"""Что из правки конфига HAProxy можно применить через админ-сокет, без reload, и само применение.
 
 Ошибиться можно только в одну сторону: вернуть план, когда конфиги различаются в том, что сокет
 выразить не умеет, — тогда HAProxy работал бы не по файлу на диске. `None` (нужен reload) всегда
-безопасен, поэтому любое сомнение решается им.
+безопасен, поэтому любое сомнение решается им. Так же и применение: не сошлось — причина отказа,
+и вызывающий делает reload по уже записанному и проверенному файлу.
 """
 
 import ipaddress
 import re
 from dataclasses import dataclass
-from typing import Mapping, Optional
+from typing import Callable, Mapping, Optional
 
 from .haproxy_config_lines import DEFAULTS_SECTION, RowKey, Section, ServerLine, parse_sections
+from .haproxy_quarantine_reserve import in_maintenance
+from .haproxy_reserve_rows import REGISTERED_REPLY, has_check
+from .loss_probe import parse_addr
 
+# Команды сокета проверены на стенде с HAProxy 2.8 и 3.0; более старые идут через reload
+LIVE_MIN_HAPROXY = (2, 8)
 # слово → сколько значений за ним идёт; только то, что `add server` принимает на лету
 ADDABLE_OPTIONS: Mapping[str, int] = {
     "weight": 1, "maxconn": 1, "check": 0, "inter": 1, "fall": 1, "rise": 1,
@@ -236,3 +242,85 @@ def plan_live_change(loaded: str, new: str) -> Optional[LivePlan]:
     if add and _has_named_defaults(new_sections):
         return None
     return LivePlan(tuple(add), tuple(remove), tuple(readdress))
+
+
+# Принят ли ответ на команду. None — у set server addr: он отвечает текстом и на успех, итог
+# проверит сверка по show stat. Остальные команды, кроме add server, на успех молчат
+ReplyCheck = Optional[Callable[[str], bool]]
+
+
+def _registered(reply: str) -> bool:
+    return REGISTERED_REPLY in reply
+
+
+def _silent(reply: str) -> bool:
+    return not reply.strip()
+
+
+def _target(backend: str, name: str) -> str:
+    return f"{backend}/{name}"
+
+
+def _steps(plan: LivePlan) -> list[tuple[str, ReplyCheck]]:
+    # Смена адреса не трогает состояние: строка в maint (автоотключение, человек) там и остаётся
+    steps: list[tuple[str, ReplyCheck]] = [
+        (f"set server {_target(move.backend, move.name)} addr {move.ip} port {move.port}", None)
+        for move in plan.readdress
+    ]
+    for row in plan.add:
+        target = _target(row.backend, row.name)
+        # default-server на добавленную строку не действует, поэтому унаследованные опции — в команде
+        steps.append((" ".join(["add server", target, row.line.address, *row.line.options]), _registered))
+        # Добавленная строка встаёт без проверок, даже если в команде есть check
+        if has_check(row.line.options):
+            steps.append((f"enable health {target}", _silent))
+        steps.append((f"set server {target} state ready", _silent))
+    steps.extend((f"set server {_target(*key)} state maint", _silent) for key in plan.remove)
+    return steps
+
+
+def _live_rows(proxies: list[dict]) -> dict[RowKey, dict]:
+    return {(proxy["name"], row["name"]): row for proxy in proxies for row in proxy["servers"]}
+
+
+def _mismatch(plan: LivePlan, live: Mapping[RowKey, dict]) -> Optional[str]:
+    for move in plan.readdress:
+        row = live.get((move.backend, move.name))
+        shown = row.get("addr") if row else None
+        # HAProxy печатает IPv6 по-своему ([2001:db8::1]:443), сравниваются адрес и порт, а не текст
+        if parse_addr(shown or "") != (str(ipaddress.ip_address(move.ip)), move.port):
+            return (f"show stat: {_target(move.backend, move.name)} is at {shown or 'no such row'}, "
+                    f"expected {move.ip} port {move.port}")
+    for new in plan.add:
+        row = live.get((new.backend, new.name))
+        if row is None:
+            return f"show stat: added {_target(new.backend, new.name)} is missing"
+        if in_maintenance(row):
+            return f"show stat: added {_target(new.backend, new.name)} is still {row['status']}"
+    for key in plan.remove:
+        row = live.get(key)
+        if row is not None and not in_maintenance(row):
+            return f"show stat: removed {_target(*key)} is still {row['status']}"
+    return None
+
+
+def apply_live(plan: LivePlan, run_command: Callable[[str], str],
+               read_proxies: Callable[[], list[dict]]) -> Optional[str]:
+    """Выполняет план через админ-сокет и сверяет итог по свежему show stat.
+
+    None — применено; иначе причина отказа с командой или строкой, на которой не сошлось. После
+    первого сбоя команды не идут: вызывающий всё равно делает reload, и тот приведёт HAProxy к файлу."""
+    if plan.is_empty:
+        return None
+    for command, accepted in _steps(plan):
+        try:
+            reply = run_command(command)
+        except OSError as e:
+            return f"{command}: stats socket failed: {e}"
+        if accepted is not None and not accepted(reply):
+            return f"{command}: HAProxy answered {reply.strip()!r}"
+    try:
+        proxies = read_proxies()
+    except OSError as e:
+        return f"show stat after the changes: stats socket failed: {e}"
+    return _mismatch(plan, _live_rows(proxies))

@@ -17,13 +17,18 @@ from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.services.haproxy_manager import HAProxyManager  # noqa: E402
+from tests.test_haproxy_live_apply import BASE, LB, REFUSED_ADD, SRV2, FakeHAProxy  # noqa: E402
 
 CONFIG_A = "global\n    no log\n\nfrontend a\n    bind *:443\n"
 CONFIG_B = "global\n    no log\n\nfrontend b\n    bind *:8443\n"
 RELOADED = (True, "HAProxy reloaded successfully")
+WITH_SRV3 = BASE.replace(SRV2, SRV2 + "    server srv3 10.0.0.3:443 check\n")
+WITH_SRV3_AND_SRV4 = WITH_SRV3.replace("srv3 10.0.0.3:443 check\n",
+                                       "srv3 10.0.0.3:443 check\n    server srv4 10.0.0.4:443 check\n")
+WITHOUT_SRV2 = BASE.replace(SRV2, "")
 
 
-class ApplyConfigTests(unittest.TestCase):
+class ManagerFixture:
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -43,6 +48,8 @@ class ApplyConfigTests(unittest.TestCase):
         manager._sync_silent_drop_guard = lambda content: None
         manager.check_config = lambda: (True, "")
         manager.is_running = lambda: self.running
+        # Без версии HAProxy правка через сокет не пробуется: эти проверки — про путь через reload
+        manager._haproxy_version = lambda: None
 
         def reload(auto_start: bool = True) -> tuple[bool, str]:
             self.reloads += 1
@@ -55,6 +62,8 @@ class ApplyConfigTests(unittest.TestCase):
         self.manager = self.make_manager()
         self.manager._recall_loaded()
 
+
+class ApplyConfigTests(ManagerFixture, unittest.TestCase):
     def test_same_config_is_not_reloaded_twice(self):
         self.assertEqual(self.manager.apply_config(CONFIG_A), (True, "Config applied and reloaded", True))
         success, message, reloaded = self.manager.apply_config(CONFIG_A)
@@ -142,6 +151,145 @@ class ApplyConfigTests(unittest.TestCase):
         self.restart_agent()
         self.manager.apply_config(CONFIG_A)
         self.assertEqual(self.reloads, 1)
+
+
+class LiveApplyConfigTests(ManagerFixture, unittest.TestCase):
+    """Правка строк server уходит в работающий HAProxy через сокет; любое сомнение — прежний reload."""
+
+    def setUp(self):
+        self.haproxy = FakeHAProxy(BASE)
+        self.version = (2, 8)
+        super().setUp()
+
+    def make_manager(self) -> HAProxyManager:
+        manager = super().make_manager()
+        manager.runtime_command = self.haproxy.run
+        manager.read_live_proxies = self.haproxy.read
+        manager._haproxy_version = lambda: self.version
+        return manager
+
+    def loaded(self, config: str = BASE):
+        self.assertEqual(self.manager.apply_config(config)[2], True)
+        self.reloads = 0
+
+    def assert_reloaded_without_commands(self, result: tuple[bool, str, bool]):
+        self.assertEqual(result, (True, "Config applied and reloaded", True))
+        self.assertEqual((self.reloads, self.haproxy.commands), (1, []))
+
+    def test_added_server_goes_in_without_reload(self):
+        self.loaded()
+        result = self.manager.apply_config(WITH_SRV3)
+        self.assertEqual(result, (True, "Config applied without reload: +1 server", False))
+        self.assertEqual((self.reloads, self.config_path.read_text()), (0, WITH_SRV3))
+        self.assertEqual(self.haproxy.commands, [f"add server {LB}/srv3 10.0.0.3:443 check",
+                                                 f"enable health {LB}/srv3", f"set server {LB}/srv3 state ready"])
+
+    def test_comment_only_change_writes_the_file_and_sends_nothing(self):
+        self.loaded()
+        result = self.manager.apply_config(BASE + "# заметка\n")
+        self.assertEqual(result, (True, "Config applied without reload: no functional changes", False))
+        self.assertEqual((self.reloads, self.haproxy.commands), (0, []))
+        self.assertEqual((self.haproxy.reads, self.config_path.read_text(encoding="utf-8")), (0, BASE + "# заметка\n"))
+
+    def test_live_change_is_remembered(self):
+        self.loaded()
+        self.manager.apply_config(WITH_SRV3)
+        self.assertIn("unchanged", self.manager.apply_config(WITH_SRV3)[1])
+        self.restart_agent()
+        self.assertEqual(self.manager.apply_config(WITH_SRV3), (True, "Config unchanged, reload skipped", False))
+        self.assertEqual(self.reloads, 0)
+
+    def test_second_change_is_planned_from_the_first(self):
+        self.loaded()
+        self.manager.apply_config(WITH_SRV3)
+        self.haproxy.commands.clear()
+        self.manager.apply_config(WITH_SRV3_AND_SRV4)
+        self.assertEqual([c for c in self.haproxy.commands if c.startswith("add server")],
+                         [f"add server {LB}/srv4 10.0.0.4:443 check"])
+
+    def test_removed_and_readdressed_servers_go_live(self):
+        self.loaded()
+        result = self.manager.apply_config(WITHOUT_SRV2.replace("10.0.0.1:443", "10.0.0.8:443"))
+        self.assertEqual(result, (True, "Config applied without reload: -1 server, 1 address changed", False))
+        self.assertEqual(self.haproxy.commands, [f"set server {LB}/srv1 addr 10.0.0.8 port 443",
+                                                 f"set server {LB}/srv2 state maint"])
+
+    def test_haproxy_refusal_falls_back_to_reload(self):
+        self.loaded()
+        self.haproxy.add_reply = REFUSED_ADD
+        with self.assertLogs("app.services.haproxy_manager", "WARNING") as logs:
+            self.assertEqual(self.manager.apply_config(WITH_SRV3), (True, "Config applied and reloaded", True))
+        self.assertEqual(self.reloads, 1)
+        self.assertIn(f"add server {LB}/srv3", logs.output[0])
+        self.assertIn(REFUSED_ADD, logs.output[0])
+
+    def test_reused_name_of_a_draining_row_falls_back_to_reload(self):
+        self.loaded()
+        self.manager.apply_config(WITHOUT_SRV2)
+        self.assertEqual(self.haproxy.rows[(LB, "srv2")]["status"], "MAINT")
+        self.haproxy.add_reply = "Already exists a server with the same name in backend."
+        self.assertEqual(self.manager.apply_config(BASE)[2], True)
+
+    def test_failed_reload_after_a_refused_live_apply_leaves_the_loaded_config_unknown(self):
+        self.loaded()
+        self.haproxy.add_reply = REFUSED_ADD
+        self.reload_result = (False, "boom")
+        self.assertEqual(self.manager.apply_config(WITH_SRV3), (False, "Reload failed: boom", False))
+        self.assertEqual(self.config_path.read_text(), BASE)
+        self.assertIsNone(self.manager._loaded_config)
+        self.assertFalse(self.mark_path.exists())
+        self.reload_result = RELOADED
+        self.haproxy.commands.clear()
+        self.assertEqual(self.manager.apply_config(BASE), (True, "Config applied and reloaded", True))
+        self.assertEqual(self.haproxy.commands, [])
+
+    def test_crash_between_the_file_and_the_socket_means_reload(self):
+        self.loaded()
+        self.config_path.write_text(WITH_SRV3)
+        self.restart_agent()
+        self.assert_reloaded_without_commands(self.manager.apply_config(WITH_SRV3))
+
+    def test_change_that_cannot_go_live_reloads(self):
+        self.loaded()
+        self.assert_reloaded_without_commands(self.manager.apply_config(BASE.replace("bind *:443", "bind *:8443")))
+
+    def test_old_haproxy_reloads(self):
+        self.loaded()
+        self.version = (2, 4)
+        self.assert_reloaded_without_commands(self.manager.apply_config(WITH_SRV3))
+
+    def test_unknown_haproxy_version_reloads(self):
+        self.loaded()
+        self.version = None
+        self.assert_reloaded_without_commands(self.manager.apply_config(WITH_SRV3))
+
+    def test_unknown_loaded_config_reloads(self):
+        self.loaded()
+        self.manager._write_config(BASE)
+        self.assert_reloaded_without_commands(self.manager.apply_config(WITH_SRV3))
+
+    def test_stopped_haproxy_reloads(self):
+        self.loaded()
+        self.running = False
+        self.manager.apply_config(WITH_SRV3)
+        self.assertEqual((self.reloads, self.haproxy.commands), (1, []))
+
+    def test_ensure_started_reloads(self):
+        self.loaded()
+        self.assert_reloaded_without_commands(self.manager.apply_config(WITH_SRV3, ensure_started=True))
+
+    def test_reload_after_false_sends_nothing(self):
+        self.loaded()
+        result = self.manager.apply_config(WITH_SRV3, reload_after=False)
+        self.assertEqual(result, (True, "Config applied (reload skipped)", False))
+        self.assertEqual((self.reloads, self.haproxy.commands), (0, []))
+        self.assertEqual(self.config_path.read_text(), WITH_SRV3)
+
+    def test_invalid_config_is_rolled_back_before_any_command(self):
+        self.loaded()
+        self.manager.check_config = lambda: (False, "bad")
+        self.assertEqual(self.manager.apply_config(WITH_SRV3), (False, "Config validation failed: bad", False))
+        self.assertEqual((self.config_path.read_text(), self.haproxy.commands), (BASE, []))
 
 
 if __name__ == "__main__":
