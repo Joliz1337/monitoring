@@ -12,6 +12,7 @@
 того же сервера с `source` этого адреса: клиенты идут к серверу другой дорогой,
 и правило ни на миг не остаётся без него. При возврате запасная строка уходит в
 обслуживание без закрытия соединений и удаляется (`del server`), когда они доживут.
+Команды запасных строк — в haproxy_quarantine_reserve.py.
 
 Список декларативный и со сроком: чего в нём нет или что панель перестала
 подтверждать, нода возвращает в работу сама. Состояние лежит на диске — после
@@ -30,7 +31,6 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import Enum
-from functools import cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Collection, Mapping, Optional, Sequence
@@ -38,15 +38,16 @@ from typing import Callable, Collection, Mapping, Optional, Sequence
 from app.config import get_settings
 from app.services.haproxy_down_counter import RowKey, Target, get_down_counter
 from app.services.haproxy_manager import get_haproxy_manager
-from app.services.haproxy_reserve_rows import (
-    AddFailure,
-    add_failure,
-    add_server_command,
-    effective_options,
-    has_check,
-    parse_reserve_row,
-    reserve_row_name,
+from app.services.haproxy_quarantine_reserve import (
+    Placement,
+    RefusalKey,
+    ReserveRow,
+    ReserveRows,
+    ReserveSkipped,
+    in_maintenance,
+    is_reserve,
 )
+from app.services.haproxy_reserve_rows import AddFailure
 from app.services.haproxy_runtime_weights import NO_CHECK_STATUS, PERMISSION_DENIED, SocketPermissionError
 from app.services.loss_probe import parse_addr
 
@@ -54,8 +55,6 @@ logger = logging.getLogger(__name__)
 
 RECONCILE_SECONDS = 5
 STATE_FILE_NAME = "haproxy_quarantine.json"
-MAINT_STATUS = "MAINT"
-DELETED_REPLY = "Server deleted."
 
 
 class SkipReason(str, Enum):
@@ -77,19 +76,6 @@ class AppliedRow:
 class SkippedBackend:
     backend: str
     reason: SkipReason
-
-
-@dataclass(frozen=True)
-class ReserveRow:
-    backend: str
-    server: str
-    exit_ip: str
-
-
-@dataclass(frozen=True)
-class ReserveSkipped:
-    backend: str
-    reason: AddFailure
 
 
 @dataclass
@@ -123,22 +109,6 @@ class _Plan:
         return {(backend, row["name"]) for rows in self.rows.values() for backend, row in rows}
 
 
-@dataclass
-class _Placement:
-    rows: dict[Target, list[ReserveRow]] = field(default_factory=dict)
-    skipped: dict[Target, list[ReserveSkipped]] = field(default_factory=dict)
-    # Зарегистрированы в этом проходе: в срезе show stat, прочитанном до команд, их нет
-    added: list[RowKey] = field(default_factory=list)
-
-
-def _in_maintenance(row: dict) -> bool:
-    return (row.get("status") or "").startswith(MAINT_STATUS)
-
-
-def _is_reserve(row: dict) -> bool:
-    return parse_reserve_row(row.get("name") or "") is not None
-
-
 def _serves(row: dict) -> bool:
     status = row.get("status") or ""
     alive = status.startswith("UP") or status == NO_CHECK_STATUS
@@ -147,7 +117,7 @@ def _serves(row: dict) -> bool:
 
 def _serving_left(servers: Sequence[dict], removed: set[Target]) -> bool:
     # Запасная строка ведёт к выведенному адресу другой дорогой — клиентов правила она обслуживает
-    return any(_serves(row) and (_is_reserve(row) or parse_addr(row.get("addr") or "") not in removed)
+    return any(_serves(row) and (is_reserve(row) or parse_addr(row.get("addr") or "") not in removed)
                for row in servers)
 
 
@@ -161,7 +131,8 @@ def _refusal(servers: Sequence[dict], accepted: set[Target], target: Target, lim
 
 
 def plan_quarantine(proxies: Sequence[dict], targets: Sequence[Target], max_share_pct: int,
-                    dead: Collection[Target] = frozenset()) -> _Plan:
+                    dead: Collection[Target] = frozenset(),
+                    withdrawn: Collection[RowKey] = frozenset()) -> _Plan:
     """Какие адреса можно вывести в каждом backend. Адреса идут в порядке
     панели (худшие первыми): слотов меньше, чем желающих, — достаются первым.
 
@@ -174,15 +145,17 @@ def plan_quarantine(proxies: Sequence[dict], targets: Sequence[Target], max_shar
     меньше остаётся на адреса с потерями, которые могут оказаться рабочими.
 
     Запасные строки адресу не принадлежат: с основными они не выводятся и в доле
-    не считаются."""
+    не считаются, а живым сервером правила считаются — кроме тех, что этот проход
+    уберёт (`withdrawn`): иначе правило осталось бы без серверов от наших же команд."""
     plan = _Plan()
     targets = sorted(targets, key=lambda target: target not in dead)
     for proxy in proxies:
         servers = proxy.get("servers") or []
+        cover = [row for row in servers if (proxy["name"], row["name"]) not in withdrawn]
         rows_by_target: dict[Target, list[dict]] = {}
         for row in servers:
             target = parse_addr(row.get("addr") or "")
-            if target is not None and not _is_reserve(row):
+            if target is not None and not is_reserve(row):
                 rows_by_target.setdefault(target, []).append(row)
         limit = len(rows_by_target) * max_share_pct // 100
         accepted: set[Target] = set()
@@ -190,7 +163,7 @@ def plan_quarantine(proxies: Sequence[dict], targets: Sequence[Target], max_shar
             if target not in rows_by_target:
                 continue
             plan.found.add(target)
-            reason = None if target in dead else _refusal(servers, accepted, target, limit)
+            reason = None if target in dead else _refusal(cover, accepted, target, limit)
             if reason is not None:
                 plan.skipped.setdefault(target, []).append(SkippedBackend(proxy["name"], reason))
                 continue
@@ -219,8 +192,7 @@ class Quarantine:
     ):
         self._run_command = run_command
         self._read_proxies = read_proxies
-        self._read_config = read_config
-        self._local_ips = local_ips
+        self._reserve_rows = ReserveRows(self._reply, self._command, read_config, local_ips)
         self._state_path = state_path
         self._clock = clock
         self._on_maint = on_maint
@@ -235,6 +207,8 @@ class Quarantine:
         self._reserve_view: Mapping[Target, str] = MappingProxyType({})
         # Запасные строки в обслуживании, на которых ещё живут соединения: del server — каждый круг
         self._retired: set[RowKey] = set()
+        # Отказы в запасной строке: повторяет их только apply(), не круг
+        self._refused: dict[RefusalKey, AddFailure] = {}
         self._max_share_pct = 0
         self._drop_sessions = False
         self._saved: Optional[str] = None
@@ -256,7 +230,7 @@ class Quarantine:
                             for target in dict.fromkeys(targets)}
             self._max_share_pct = max_share_pct
             self._drop_sessions = drop_sessions
-            return self._enforce(proxies, now)
+            return self._enforce(proxies, now, retry_refused=True)
 
     def reconcile(self) -> None:
         """Истёкшие сроки — вернуть; действующие — привести HAProxy к ним: после
@@ -264,7 +238,7 @@ class Quarantine:
         with self._lock:
             if not (self._leases or self._owned or self._reserve or self._retired):
                 return
-            self._enforce(self._read_proxies(), self._clock())
+            self._enforce(self._read_proxies(), self._clock(), retry_refused=False)
 
     def quarantined_rows(self) -> frozenset[RowKey]:
         """Снимок без замка: зовётся из цикла событий на каждый запрос статистики,
@@ -275,16 +249,20 @@ class Quarantine:
         """Адрес → запасной адрес релея, чья строка сейчас в работе; снимок без замка, как quarantined_rows()."""
         return self._reserve_view
 
-    def _enforce(self, proxies: Sequence[dict], now: float) -> list[TargetResult]:
+    def _enforce(self, proxies: Sequence[dict], now: float, retry_refused: bool) -> list[TargetResult]:
         self._leases = {target: lease for target, lease in self._leases.items() if lease.deadline > now}
         dead = {target for target, lease in self._leases.items() if lease.dead}
+        exits = {target: lease.exit_ip for target, lease in self._leases.items() if lease.dead and lease.exit_ip}
         live = {(proxy["name"], row["name"]): row for proxy in proxies for row in proxy.get("servers") or []}
         try:
-            plan = plan_quarantine(proxies, list(self._leases), self._max_share_pct, dead)
+            wanted = self._reserve_rows.wanted(live, exits, self._owned)
+            plan = plan_quarantine(proxies, list(self._leases), self._max_share_pct, dead, wanted.withdrawn)
             self._return_rows(live, plan.row_keys())
-            placement = self._place_reserve_rows(live, plan)
+            placement = self._reserve_rows.place(live, wanted, self._refused, retry_refused)
+            self._reserve, self._refused = placement.in_work, placement.refused
             results = self._disable_rows(plan, placement)
-            self._retire_reserve_rows(live, placement.added)
+            self._retired = self._reserve_rows.retire(live, self._reserve, placement.added, self._leases,
+                                                      self._drop_sessions)
             return results
         finally:
             self._publish()
@@ -302,69 +280,7 @@ class Quarantine:
             if target not in self._leases and target not in still_out:
                 self._on_release(target)
 
-    def _place_reserve_rows(self, live: Mapping[RowKey, dict], plan: _Plan) -> _Placement:
-        """Запасная строка на каждое правило мёртвого адреса с выходным адресом —
-        до того, как основные уйдут в обслуживание."""
-        placement = _Placement()
-        wanted = {target: lease.exit_ip for target, lease in self._leases.items() if lease.dead and lease.exit_ip}
-        local_ips = set(self._local_ips()) if wanted else set()
-        # Конфиг с диска нужен только для add server — после reload, а не каждый круг
-        config = cache(self._read_config)
-        for target, exit_ip in wanted.items():
-            for backend, main in self._main_rows(plan.rows.get(target, [])):
-                key = (backend, reserve_row_name(main["name"], exit_ip))
-                failure = (self._place_reserve_row(key, main, exit_ip, live.get(key), config, placement.added)
-                           if exit_ip in local_ips else AddFailure.NO_ADDRESS)
-                if failure is None:
-                    placement.rows.setdefault(target, []).append(ReserveRow(backend, key[1], exit_ip))
-                else:
-                    placement.skipped.setdefault(target, []).append(ReserveSkipped(backend, failure))
-        self._reserve = {(row.backend, row.server): (target, row.exit_ip)
-                         for target, rows in placement.rows.items() for row in rows}
-        return placement
-
-    def _main_rows(self, rows: Sequence[tuple[str, dict]]) -> list[tuple[str, dict]]:
-        """По строке адреса на правило — первая, которую не выключил человек: её повторяет запасная."""
-        mains: dict[str, dict] = {}
-        for backend, row in rows:
-            if not _in_maintenance(row) or (backend, row["name"]) in self._owned:
-                mains.setdefault(backend, row)
-        return list(mains.items())
-
-    def _place_reserve_row(self, key: RowKey, main: dict, exit_ip: str, row: Optional[dict],
-                           config: Callable[[], str], added: list[RowKey]) -> Optional[AddFailure]:
-        """None — запасная строка в работе."""
-        backend, server = key
-        if row is not None and not _in_maintenance(row):
-            return None
-        if row is None:
-            failure = self._add_reserve_row(key, main, exit_ip, config(), added)
-            if failure is not None:
-                return failure
-        # Вес — как у основной сейчас, а не из конфига: веса по нагрузке ставятся ей через сокет
-        if self._command(f"set server {backend}/{server} weight {main.get('weight') or 0}") is not None:
-            return AddFailure.ERROR
-        if self._command(f"set server {backend}/{server} state ready") is not None:
-            return AddFailure.ERROR
-        return None
-
-    def _add_reserve_row(self, key: RowKey, main: dict, exit_ip: str, config: str,
-                         added: list[RowKey]) -> Optional[AddFailure]:
-        backend, server = key
-        options = effective_options(config, backend, main["name"])
-        if options is None:
-            logger.warning("Quarantine: %s/%s is not in the config on disk, no reserve row", backend, main["name"])
-            return AddFailure.ERROR
-        failure = add_failure(self._reply(add_server_command(backend, main["name"], main["addr"], options, exit_ip)))
-        if failure is not None:
-            return failure
-        added.append(key)
-        # Добавленная строка встаёт без проверок, даже если в команде есть check
-        if has_check(options) and self._command(f"enable health {backend}/{server}") is not None:
-            return AddFailure.ERROR
-        return None
-
-    def _disable_rows(self, plan: _Plan, placement: _Placement) -> list[TargetResult]:
+    def _disable_rows(self, plan: _Plan, placement: Placement) -> list[TargetResult]:
         results = []
         for target in self._leases:
             result = TargetResult(target[0], target[1], target in plan.found,
@@ -383,7 +299,7 @@ class Quarantine:
 
     def _disable_row(self, key: RowKey, row: dict, target: Target) -> AppliedRow | SkipReason:
         backend, server = key
-        if _in_maintenance(row):
+        if in_maintenance(row):
             # Чужое обслуживание (disabled в конфиге, ручной disable server) не наше:
             # ни отключать повторно, ни возвращать его потом нельзя
             return AppliedRow(backend, server, 0) if key in self._owned else SkipReason.MANUAL_MAINT
@@ -394,31 +310,6 @@ class Quarantine:
         if self._drop_sessions:
             self._command(f"shutdown sessions server {backend}/{server}")
         return AppliedRow(backend, server, row.get("scur") or 0)
-
-    def _retire_reserve_rows(self, live: Mapping[RowKey, dict], added: Sequence[RowKey]) -> None:
-        """Запасные строки не в работе — в том числе чужие этому состоянию (файл потерян)
-        и те, чья основная пропала или ушла на другой адрес, — в обслуживание и del server."""
-        present = [key for key, row in live.items() if _is_reserve(row)] + list(added)
-        self._retired = set()
-        for key in present:
-            if key in self._reserve:
-                continue
-            row = live.get(key)
-            # Строка, добавленная в этом проходе, ещё в обслуживании
-            if row is not None and not _in_maintenance(row):
-                self._switch_off_reserve_row(key, row)
-            # Отказ — на строке ещё есть соединения: следующий круг попробует снова
-            if DELETED_REPLY not in self._reply(f"del server {key[0]}/{key[1]}"):
-                self._retired.add(key)
-
-    def _switch_off_reserve_row(self, key: RowKey, row: dict) -> None:
-        backend, server = key
-        if self._command(f"set server {backend}/{server} state maint") is not None:
-            return
-        # Сервер остаётся выведенным, а этот путь панель сменила или убрала — клиенты
-        # переподключатся по новому. У вернувшегося сервера соединения доживают сами
-        if self._drop_sessions and parse_addr(row.get("addr") or "") in self._leases:
-            self._command(f"shutdown sessions server {backend}/{server}")
 
     def _reply(self, command: str) -> str:
         """Ответ HAProxy как есть: add server и del server отвечают текстом и на успех."""
@@ -445,6 +336,7 @@ class Quarantine:
                       for (backend, server), (ip, port) in self._owned.items()],
             "reserve": [{"backend": backend, "server": server, "ip": ip, "port": port, "exit": exit_ip}
                         for (backend, server), ((ip, port), exit_ip) in self._reserve.items()],
+            "retired": [{"backend": backend, "server": server} for backend, server in sorted(self._retired)],
         })
 
     def _save(self) -> None:
@@ -468,15 +360,16 @@ class Quarantine:
             leases = {(str(item["ip"]), int(item["port"])): _stored_lease(item) for item in data["leases"]}
             owned = {(str(item["backend"]), str(item["server"])): (str(item["ip"]), int(item["port"]))
                      for item in data["owned"]}
-            # Файл агента до запасных строк их списка не знает
+            # Файл агента до запасных строк их списков не знает
             reserve = {(str(item["backend"]), str(item["server"])): ((str(item["ip"]), int(item["port"])),
                                                                       str(item["exit"]))
                        for item in data.get("reserve", [])}
+            retired = {(str(item["backend"]), str(item["server"])) for item in data.get("retired", [])}
             max_share_pct, drop_sessions = int(data["max_share_pct"]), bool(data["drop_sessions"])
         except (OSError, ValueError, KeyError, TypeError) as e:
             logger.error("Quarantine state %s is unreadable, starting clean: %s", self._state_path, e)
             return
-        self._leases, self._owned, self._reserve = leases, owned, reserve
+        self._leases, self._owned, self._reserve, self._retired = leases, owned, reserve, retired
         self._publish()
         self._max_share_pct, self._drop_sessions = max_share_pct, drop_sessions
         self._saved = self._serialized()

@@ -23,6 +23,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.services import haproxy_quarantine as quarantine_module  # noqa: E402
+from app.services import haproxy_quarantine_reserve as reserve_module  # noqa: E402
 from app.services.haproxy_quarantine import Quarantine, ReserveRow, ReserveSkipped, SkipReason  # noqa: E402
 from app.services.haproxy_reserve_rows import AddFailure  # noqa: E402
 from app.services.haproxy_runtime_weights import SocketPermissionError  # noqa: E402
@@ -36,6 +37,7 @@ TTL = 180
 EXIT = "10.0.0.113"
 RSV = f"srv1_rsv_{EXIT}"
 REGISTERED = "New server registered."
+STATIC_REFUSAL = "Backend must use a dynamic load balancing to support dynamic servers."
 
 
 def server(name: str, target: tuple[str, int], status: str = "UP", weight: int = 1,
@@ -643,21 +645,43 @@ class ReserveExitTests(QuarantineTestCase):
         self.assertEqual(self.status("srv1"), "MAINT")
 
     def test_haproxy_refusal_is_reported_and_the_server_is_still_disabled(self):
-        self.haproxy.add_reply = "Backend must use a dynamic load balancing to support dynamic servers."
-        result = self.switch()[0]
+        self.haproxy.add_reply = STATIC_REFUSAL
+        with self.assertLogs(reserve_module.logger, level="WARNING"):
+            result = self.switch()[0]
         self.assertEqual(result.reserve_skipped, [ReserveSkipped(LB, AddFailure.STATIC_BALANCE)])
         self.assertEqual((result.reserve, self.status("srv1")), ([], "MAINT"))
 
+    def test_refused_row_is_retried_by_the_panel_not_by_the_round(self):
+        self.haproxy.add_reply = STATIC_REFUSAL
+        with self.assertLogs(reserve_module.logger, level="WARNING"):
+            self.switch()
+        self.haproxy.commands.clear()
+        self.quarantine.reconcile()
+        self.assertEqual(self.haproxy.commands, [])
+        result = self.switch()[0]
+        self.assertTrue(any(c.startswith(f"add server {LB}/{RSV} ") for c in self.haproxy.commands))
+        self.assertEqual(result.reserve_skipped, [ReserveSkipped(LB, AddFailure.STATIC_BALANCE)])
+
+    def test_repeated_refusal_is_logged_once(self):
+        self.haproxy.add_reply = STATIC_REFUSAL
+        with self.assertLogs(reserve_module.logger, level="WARNING") as logs:
+            self.switch()
+        self.assertEqual(len(logs.records), 1)
+        with self.assertNoLogs(reserve_module.logger, level="WARNING"):
+            self.quarantine.reconcile()
+            self.switch()
+
     def test_server_missing_from_the_config_on_disk_is_an_error(self):
         self.config = f"backend {LB}\n    server srv2 10.0.0.2:443 check\n"
-        with self.assertLogs("app.services.haproxy_quarantine", level="WARNING"):
+        with self.assertLogs(reserve_module.logger, level="WARNING"):
             result = self.switch()[0]
         self.assertEqual(result.reserve_skipped, [ReserveSkipped(LB, AddFailure.ERROR)])
         self.assertEqual(self.status("srv1"), "MAINT")
 
     def test_reserve_row_that_did_not_come_up_is_removed(self):
         self.haproxy.replies[f"set server {LB}/{RSV} state ready"] = "No such server.\n"
-        result = self.switch()[0]
+        with self.assertLogs(reserve_module.logger, level="WARNING"):
+            result = self.switch()[0]
         self.assertEqual((result.reserve, result.reserve_skipped), ([], [ReserveSkipped(LB, AddFailure.ERROR)]))
         self.assertIsNone(self.haproxy.row(LB, RSV))
         self.assertEqual(self.quarantine.reserve_exits(), {})
@@ -686,6 +710,15 @@ class ReserveExitTests(QuarantineTestCase):
         self.quarantine.reconcile()
         self.assertIsNone(self.haproxy.row(LB, RSV))
         self.assertEqual(self.quarantine.reserve_exits(), {})
+
+    def test_row_waiting_for_deletion_survives_an_agent_restart(self):
+        self.switch()
+        self.haproxy.row(LB, RSV)["scur"] = 2
+        self.apply()
+        self.quarantine = self.make_quarantine()
+        self.haproxy.row(LB, RSV)["scur"] = 0
+        self.quarantine.reconcile()
+        self.assertIsNone(self.haproxy.row(LB, RSV))
 
     def test_changed_exit_closes_sessions_on_the_old_reserve_row(self):
         self.switch()
@@ -719,6 +752,13 @@ class ReserveExitTests(QuarantineTestCase):
         self.switch()
         result = self.apply(A, B, dead=(A,), exits={A: EXIT}, share=100)[1]
         self.assertEqual(result.skipped, [])                 # не last_server: запасная строка в работе
+
+    def test_reserve_row_leaving_in_this_pass_is_no_cover(self):
+        # Запасную строку A убирает этот же проход: вывод B оставил бы правило без серверов
+        self.switch()
+        result = self.apply(A, B, dead=(A,), share=100)[1]
+        self.assertEqual([(s.backend, s.reason) for s in result.skipped], [(LB, SkipReason.LAST_SERVER)])
+        self.assertEqual(self.status("srv2"), "UP")
 
     def test_reserve_row_is_not_disabled_as_a_row_of_its_address(self):
         self.switch()
@@ -776,8 +816,9 @@ class ReserveExitTwoRulesTests(QuarantineTestCase):
     make_haproxy = ApplyTests.make_haproxy
 
     def test_reserve_row_in_one_rule_and_refusal_in_another(self):
-        self.haproxy.add_replies = {OTHER: "Backend must use a dynamic load balancing to support dynamic servers."}
-        result = self.apply(A, dead=(A,), exits={A: EXIT})[0]
+        self.haproxy.add_replies = {OTHER: STATIC_REFUSAL}
+        with self.assertLogs(reserve_module.logger, level="WARNING"):
+            result = self.apply(A, dead=(A,), exits={A: EXIT})[0]
         self.assertEqual(result.reserve, [ReserveRow(LB, RSV, EXIT)])
         self.assertEqual(result.reserve_skipped, [ReserveSkipped(OTHER, AddFailure.STATIC_BALANCE)])
         self.assertEqual((self.status("srv1", OTHER), self.status(RSV)), ("MAINT", "UP"))
