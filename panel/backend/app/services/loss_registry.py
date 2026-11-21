@@ -28,6 +28,21 @@ class TargetMode(str, Enum):
 
 
 @dataclass(frozen=True)
+class ReserveWay:
+    """Запасной адрес релея и то, что сервер отвечает с него."""
+    ip: str
+    # None — проверка с этого адреса не идёт
+    answers: Optional[bool]
+    checks: int
+    loss_pct: float
+    rtt_ms: Optional[float]
+    samples: int
+    # Правило сейчас выходит именно с этого адреса
+    active: bool = False
+    stalled: Optional[bool] = None
+
+
+@dataclass(frozen=True)
 class LossReading:
     ip: str
     port: int
@@ -41,6 +56,9 @@ class LossReading:
     # Ответил ли сервер релею на проверку «как клиент»; None — проверка не идёт.
     # При False loss_pct — NO_REPLY_LOSS_PCT, сколько бы подключений ни доходило
     answers: Optional[bool] = None
+    # Сколько проверок «как клиент» подряд сервер молчит со своих выходных адресов правила
+    silent_checks: int = 0
+    reserve: tuple[ReserveWay, ...] = ()
 
     @property
     def key(self) -> str:
@@ -82,6 +100,36 @@ class RelaySnapshot:
     updated_at: float
 
 
+def _optional_bool(value: object) -> Optional[bool]:
+    return value if isinstance(value, bool) else None
+
+
+def _parse_reserve_way(item: object) -> Optional[ReserveWay]:
+    if not isinstance(item, dict):
+        return None
+    try:
+        rtt = item.get("rtt_ms")
+        return ReserveWay(
+            ip=str(item["ip"]),
+            answers=_optional_bool(item.get("answers")),
+            checks=int(item["checks"]),
+            loss_pct=float(item["loss_pct"]),
+            rtt_ms=None if rtt is None else float(rtt),
+            samples=int(item["samples"]),
+            active=item.get("active") is True,
+            stalled=_optional_bool(item.get("stalled")),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _parse_reserve(raw: object) -> tuple[ReserveWay, ...]:
+    if not isinstance(raw, list):
+        return ()
+    ways = (_parse_reserve_way(item) for item in raw)
+    return tuple(way for way in ways if way is not None)
+
+
 def parse_readings(metrics: dict) -> tuple[LossReading, ...]:
     """Блок `loss_probe` метрик ноды; битые записи пропускаются."""
     readings = []
@@ -101,6 +149,8 @@ def parse_readings(metrics: dict) -> tuple[LossReading, ...]:
                 downs=None if downs is None else int(downs),
                 stalled=stalled if isinstance(stalled, bool) else None,
                 answers=answers,
+                silent_checks=int(entry.get("silent_checks") or 0),
+                reserve=_parse_reserve(entry.get("reserve")),
             ))
         except (AttributeError, KeyError, TypeError, ValueError):
             continue

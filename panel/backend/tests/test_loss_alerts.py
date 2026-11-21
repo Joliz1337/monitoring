@@ -65,6 +65,7 @@ from app.services.loss_registry import (  # noqa: E402
     TargetRules,
     LossRegistry,
     RelaySnapshot,
+    ReserveWay,
     parse_addresses,
     parse_readings,
 )
@@ -104,6 +105,19 @@ class RegistryTests(unittest.TestCase):
         }
         self.assertEqual(parse_readings(metrics), (LossReading("10.0.0.5", 443, 40.0, None, 12),))
         self.assertEqual(parse_addresses(metrics), frozenset({"62.50.146.225"}))
+
+    def test_reserve_ways_are_read(self):
+        entry = {"ip": "10.0.0.5", "port": 443, "loss_pct": 0.0, "samples": 60, "answers": False, "silent_checks": 3,
+                 "reserve": [{"ip": "10.0.0.113", "answers": True, "checks": 3, "loss_pct": 0.0, "rtt_ms": 40.0,
+                              "samples": 10, "active": True, "stalled": False},
+                             {"ip": "10.0.0.114"}, "мусор"]}
+        reading = parse_readings({"loss_probe": [entry]})[0]
+        self.assertEqual(reading.silent_checks, 3)
+        self.assertEqual(reading.reserve, (ReserveWay("10.0.0.113", True, 3, 0.0, 40.0, 10, True, False),))
+
+    def test_entry_of_an_older_node_reads_as_before(self):
+        reading = parse_readings({"loss_probe": [{"ip": "10.0.0.5", "port": 443, "loss_pct": 1.0, "samples": 60}]})[0]
+        self.assertEqual((reading.silent_checks, reading.reserve), (0, ()))
 
     def test_stale_nodes_drop_out(self):
         now = [1000.0]
