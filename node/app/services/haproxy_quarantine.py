@@ -290,10 +290,18 @@ class Quarantine:
     def reconcile(self) -> None:
         """Истёкшие сроки — вернуть; действующие — привести HAProxy к ним: после
         reload отключить заново, при упавшем соседе вернуть последний сервер."""
+        # Пустой круг не ждёт применения конфига: оно держит замок до своих таймаутов, а круг занимал бы
+        # поток пула. Свой замок здесь отпускается до замка менеджера — порядок всюду «менеджер, потом свой»
+        with self._lock:
+            if self._idle():
+                return
         with self._config_settled(), self._lock:
-            if not (self._leases or self._owned or self._reserve or self._retired):
+            if self._idle():
                 return
             self._enforce(self._read_proxies(), self._clock(), retry_refused=False)
+
+    def _idle(self) -> bool:
+        return not (self._leases or self._owned or self._reserve or self._retired)
 
     def quarantined_rows(self) -> frozenset[RowKey]:
         """Снимок без замка: зовётся из цикла событий на каждый запрос статистики,

@@ -40,6 +40,8 @@ EXIT = "10.0.0.113"
 RSV = f"srv1_rsv_{EXIT}"
 REGISTERED = "New server registered."
 STATIC_REFUSAL = "Backend must use a dynamic load balancing to support dynamic servers."
+# Сколько тест ждёт круг, прежде чем счесть его вставшим на замке
+ROUND_WAIT_SEC = 0.2
 
 
 def server(name: str, target: tuple[str, int], status: str = "UP", weight: int = 1,
@@ -637,6 +639,33 @@ class SettledConfigTests(QuarantineTestCase):
         self.assertEqual(self.haproxy.commands[-1], f"set server {LB}/srv1 state ready")
         # Порядок замков один на всех: сначала менеджера, потом свой — встречный порядок сцепил бы потоки
         self.assertEqual(self.own_lock_held_on_enter, [False, False])
+
+    def test_idle_round_does_not_enter_it(self):
+        self.quarantine.reconcile()
+        self.apply(A)
+        self.apply()
+        self.settled.clear()
+        self.quarantine.reconcile()
+        self.assertEqual(self.settled, [])
+
+    def test_idle_round_does_not_wait_for_a_config_change(self):
+        # Применение держит замок до конца своих таймаутов, а пустой круг занимал бы поток пула
+        change = threading.RLock()
+
+        @contextmanager
+        def config_settled() -> Iterator[None]:
+            with change:
+                yield
+
+        idle = Quarantine(self.haproxy.run, self.haproxy.read, self.state_path, clock=self.clock,
+                          config_settled=config_settled)
+        with change:
+            round_ = threading.Thread(target=idle.reconcile, daemon=True)
+            round_.start()
+            round_.join(ROUND_WAIT_SEC)
+            waiting = round_.is_alive()
+        round_.join(5)
+        self.assertFalse(waiting)
 
     def test_failed_pass_leaves_it(self):
         self.apply(A)

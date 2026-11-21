@@ -75,7 +75,8 @@ class ManagerFixture:
             run_round()
             events.append("round")
 
-        thread = threading.Thread(target=background)
+        # daemon: если регрессия оставит замок занятым, тест упадёт, а не повесит выход интерпретатора
+        thread = threading.Thread(target=background, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 5)
         thread.join(ROUND_WAIT_SEC)
