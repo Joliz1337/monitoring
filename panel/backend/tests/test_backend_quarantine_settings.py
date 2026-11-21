@@ -30,6 +30,7 @@ DEFAULTS = {
     "notify_scope": "all",
     "notify_dead_share_pct": 70,
     "client_probe": False,
+    "reserve_exit": False,
     "exempt_server_ids": [],
     "exempt_targets": [],
 }
@@ -106,6 +107,12 @@ class DamagedRecordTests(unittest.TestCase):
         self.assertIs(parse_settings(stored()).client_probe, False)
         self.assertIs(parse_settings(stored(client_probe=True)).client_probe, True)
         self.assertIs(parse_settings(stored(client_probe="yes")).client_probe, False)
+
+    def test_reserve_exit_is_off_until_switched_on(self):
+        self.assertIs(parse_settings(stored()).policy.reserve_exit, False)
+        self.assertIs(parse_settings(stored(reserve_exit=True)).policy.reserve_exit, True)
+        self.assertIs(parse_settings(stored(reserve_exit="yes")).policy.reserve_exit, False)
+        self.assertIs(parse_settings(stored(reserve_exit=True)).to_dict()["reserve_exit"], True)
 
     def test_unknown_mode_is_off(self):
         self.assertIs(parse_settings(stored(mode="wipe")).mode, Mode.OFF)

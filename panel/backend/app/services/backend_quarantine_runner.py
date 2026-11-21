@@ -48,6 +48,8 @@ from app.services.telegram_bot import get_telegram_bot_service
 logger = logging.getLogger(__name__)
 
 MIN_NODE_VERSION_QUARANTINE = "10.36.0"
+# Нода, которая присылает запасные адреса релея (`reserve=1` в запросе метрик)
+MIN_NODE_VERSION_RESERVE_EXIT = "10.36.2"
 QUARANTINE_PATH = "/api/haproxy/runtime/quarantine"
 RESEND_SECONDS = 60
 # Срок на ноде: три пропущенные отправки — и она возвращает серверы сама
@@ -212,6 +214,12 @@ class QuarantineRunner:
         """Сборщик метрик передаёт это релеям с каждым опросом: проверка «как клиент»
         идёт на ноде, только пока панель о ней просит."""
         return self._settings.client_probe
+
+    def reserve_wanted(self) -> bool:
+        """Запасные адреса релея нода присылает только тем, кто их использует: выключатель
+        включён, режим не OFF и идёт проверка «как клиент»."""
+        settings = self._settings
+        return settings.mode is not Mode.OFF and settings.client_probe and settings.policy.reserve_exit
 
     async def restore(self) -> None:
         self._settings = await self._storage.load_settings()

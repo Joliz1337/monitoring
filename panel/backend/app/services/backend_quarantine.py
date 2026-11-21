@@ -127,6 +127,8 @@ class QuarantinePolicy:
     chronic_strikes: int = 4
     max_share_pct: int = 50
     drop_sessions: bool = True
+    # Вместо отключения переводить сервер на другой адрес того же релея
+    reserve_exit: bool = False
 
 
 @dataclass(frozen=True)

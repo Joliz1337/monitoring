@@ -21,6 +21,7 @@ from pydantic import ValidationError  # noqa: E402
 
 from app.routers import loss as loss_router  # noqa: E402
 from app.services import backend_quarantine_runner as runner_module  # noqa: E402
+from app.services.backend_quarantine_runner import MIN_NODE_VERSION_RESERVE_EXIT  # noqa: E402
 from app.services.backend_quarantine import Event, EventKind, Mode, ReasonKind  # noqa: E402
 from app.services.backend_quarantine_settings import QuarantineSettings, parse_settings  # noqa: E402
 from app.services.loss_exclusions import LossExclusions  # noqa: E402
@@ -31,6 +32,7 @@ VALID = {
     "calm_seconds": 900, "chronic_strikes": 5, "max_share_pct": 40, "drop_sessions": False, "notify": True,
     "notify_scope": "dead", "notify_dead_share_pct": 80,
     "client_probe": True,
+    "reserve_exit": True,
     "exempt_server_ids": [3], "exempt_targets": ["1.2.3.4", "5.6.7.8:8443"],
 }
 NO_EXCLUSIONS = LossExclusions(server_ids=frozenset(), targets=())
@@ -114,6 +116,28 @@ class SettingsRouteTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual((response["quarantine"]["notify_scope"], response["quarantine"]["notify_dead_share_pct"]),
                          ("dead", 80))
+
+    async def test_saving_without_reserve_exit_keeps_the_stored_value(self):
+        self.stored = parse_settings(json.dumps({"mode": "observe", "reserve_exit": True}))
+        loss_router.load_quarantine_settings.return_value = self.stored
+        older = {key: value for key, value in VALID.items() if key != "reserve_exit"}
+
+        response = await loss_router.update_loss_settings(self.update(quarantine=older), self.db)
+
+        self.assertIs(response["quarantine"]["reserve_exit"], True)
+
+    async def test_saving_with_reserve_exit_switches_it_on(self):
+        response = await loss_router.update_loss_settings(
+            self.update(quarantine={**VALID, "reserve_exit": True}), self.db,
+        )
+        self.assertIs(self.save_quarantine.await_args.args[1].policy.reserve_exit, True)
+        self.assertIs(response["quarantine"]["reserve_exit"], True)
+
+    async def test_settings_name_the_node_version_that_can_do_it(self):
+        got = await loss_router.get_loss_settings(self.db)
+        put = await loss_router.update_loss_settings(self.update(quarantine=VALID), self.db)
+        for response in (got, put):
+            self.assertEqual(response["reserve_exit_min_node"], MIN_NODE_VERSION_RESERVE_EXIT)
 
     async def test_unreadable_exempt_address_is_a_400_and_saves_nothing(self):
         block = {**VALID, "exempt_targets": ["1.2.3.4", "not-an-address"]}

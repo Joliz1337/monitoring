@@ -228,6 +228,24 @@ class DirectRequestTest(LiveNodeCase):
 
         self.assertEqual(self.requests[0].query["client_probe"], "1")
 
+    async def test_node_is_asked_for_reserve_addresses_when_switched_on(self):
+        url = await self.start_node()
+        runner = mock.Mock(client_probe_wanted=mock.Mock(return_value=True), reserve_wanted=mock.Mock(return_value=True))
+
+        with mock.patch.object(metrics_collector, "get_quarantine_runner", return_value=runner):
+            await self.poll(node(url))
+
+        self.assertEqual((self.requests[0].query["client_probe"], self.requests[0].query["reserve"]), ("1", "1"))
+
+    async def test_reserve_is_not_asked_without_the_client_probe(self):
+        url = await self.start_node()
+        runner = mock.Mock(client_probe_wanted=mock.Mock(return_value=False), reserve_wanted=mock.Mock(return_value=True))
+
+        with mock.patch.object(metrics_collector, "get_quarantine_runner", return_value=runner):
+            await self.poll(node(url))
+
+        self.assertNotIn("reserve", self.requests[0].query)
+
     async def test_mtls_node_is_not_sent_the_api_key(self):
         url = await self.start_node()
         await self.poll(node(url))

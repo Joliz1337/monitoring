@@ -24,7 +24,7 @@ from app.services.backend_address import (
 )
 from app.services.backend_edit_jobs import get_edit_jobs
 from app.services.backend_quarantine import Mode
-from app.services.backend_quarantine_runner import get_quarantine_runner
+from app.services.backend_quarantine_runner import MIN_NODE_VERSION_RESERVE_EXIT, get_quarantine_runner
 from app.services.backend_quarantine_settings import (
     CALM_SECONDS_BOUNDS,
     CHRONIC_STRIKES_BOUNDS,
@@ -118,7 +118,7 @@ class ExcludedTargetIn(BaseModel):
 
 
 # Поля блока «Автоотключение», которых старая вкладка не знает: без них в запросе действуют сохранённые
-KEPT_UNLESS_SENT = ("notify_scope", "notify_dead_share_pct")
+KEPT_UNLESS_SENT = ("notify_scope", "notify_dead_share_pct", "reserve_exit")
 
 
 class QuarantineSettingsIn(BaseModel):
@@ -132,8 +132,9 @@ class QuarantineSettingsIn(BaseModel):
     max_share_pct: int = Field(ge=MAX_SHARE_PCT_BOUNDS[0], le=MAX_SHARE_PCT_BOUNDS[1])
     drop_sessions: bool = True
     notify: bool = True
-    # Вкладка, открытая до обновления, этих двух полей не шлёт — тогда остаётся сохранённое
+    # Вкладка, открытая до обновления, этих полей не шлёт — тогда остаётся сохранённое
     notify_scope: Optional[NotifyScope] = None
+    reserve_exit: Optional[bool] = None
     notify_dead_share_pct: Optional[int] = Field(
         None, ge=NOTIFY_DEAD_SHARE_BOUNDS[0], le=NOTIFY_DEAD_SHARE_BOUNDS[1],
     )
@@ -177,6 +178,7 @@ def _settings_response(exclusions: LossExclusions, quarantine: QuarantineSetting
         "excluded_server_ids": sorted(exclusions.server_ids),
         "excluded_targets": [target_entry(target) for target in exclusions.targets],
         "quarantine": quarantine.to_dict(),
+        "reserve_exit_min_node": MIN_NODE_VERSION_RESERVE_EXIT,
     }
 
 

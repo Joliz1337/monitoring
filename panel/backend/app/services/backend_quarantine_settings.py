@@ -74,6 +74,7 @@ class QuarantineSettings:
             "notify_scope": self.notify_scope.value,
             "notify_dead_share_pct": self.notify_dead_share_pct,
             "client_probe": self.client_probe,
+            "reserve_exit": self.policy.reserve_exit,
             "exempt_server_ids": sorted(self.exempt_server_ids),
             "exempt_targets": [format_endpoint(ip, port) for ip, port in self.exempt_targets],
         }
@@ -136,6 +137,7 @@ def settings_from_dict(data: dict) -> QuarantineSettings:
             chronic_strikes=int(_number(data.get("chronic_strikes"), CHRONIC_STRIKES_BOUNDS, defaults.chronic_strikes)),
             max_share_pct=int(_number(data.get("max_share_pct"), MAX_SHARE_PCT_BOUNDS, defaults.max_share_pct)),
             drop_sessions=_flag(data.get("drop_sessions"), defaults.drop_sessions),
+            reserve_exit=_flag(data.get("reserve_exit"), defaults.reserve_exit),
         ),
         notify=_flag(data.get("notify"), True),
         notify_scope=_scope(data.get("notify_scope")),

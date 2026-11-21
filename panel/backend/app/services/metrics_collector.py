@@ -803,7 +803,10 @@ class MetricsCollector:
         """Fetch current metrics from server API. Returns (metrics, error_info)"""
         try:
             # Параметр уходит, только когда проверка «как клиент» включена владельцем
-            probe = {"client_probe": True} if get_quarantine_runner().client_probe_wanted() is True else {}
+            runner = get_quarantine_runner()
+            probe = {"client_probe": True} if runner.client_probe_wanted() is True else {}
+            if probe and runner.reserve_wanted() is True:
+                probe["reserve"] = True
             status, data = await request_metrics(server, self._window_seconds(server.id), **probe)
             if status == 200:
                 self._last_success_mono[server.id] = time.monotonic()

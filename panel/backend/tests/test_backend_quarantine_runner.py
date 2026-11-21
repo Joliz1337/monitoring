@@ -663,6 +663,18 @@ class ClientProbeRequestTests(RunnerTestCase):
         self.runner.set_settings(settings(client_probe=True))
         self.assertIs(self.runner.client_probe_wanted(), True)
 
+    async def test_reserve_is_wanted_only_with_mode_probe_and_switch_all_on(self):
+        cases = (
+            (dict(mode="off", client_probe=True, reserve_exit=True), False),
+            (dict(client_probe=False, reserve_exit=True), False),
+            (dict(client_probe=True, reserve_exit=False), False),
+            (dict(client_probe=True, reserve_exit=True), True),
+        )
+        for fields, expected in cases:
+            with self.subTest(**fields):
+                self.runner.set_settings(settings(**fields))
+                self.assertIs(self.runner.reserve_wanted(), expected)
+
     async def test_silent_server_is_disabled_and_shown_with_its_reason(self):
         self.registry.update(RELAY_ID, "relay10", {"loss_probe": [
             {"ip": "10.0.0.5", "port": 443, "loss_pct": 2.0, "rtt_ms": 40.0, "samples": 60, "downs": 0,
