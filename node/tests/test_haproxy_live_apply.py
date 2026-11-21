@@ -3,7 +3,9 @@ import unittest
 from typing import Optional
 
 from app.services.haproxy_config_lines import ServerLine, server_lines
-from app.services.haproxy_live_apply import LivePlan, NewRow, Readdress, apply_live, plan_live_change
+from app.services.haproxy_live_apply import (
+    LivePlan, LiveRefusal, NewRow, Readdress, apply_live, live_plan_or_refusal, plan_live_change,
+)
 from app.services.haproxy_reserve_rows import REGISTERED_REPLY
 
 BASE = """global
@@ -333,6 +335,56 @@ class PlanLiveChangeTests(unittest.TestCase):
     def test_removal_of_a_name_that_only_looks_like_a_reserve_row_goes_live(self):
         named = BASE.replace("server srv2 ", "server edge_rsv_spare ")
         self.assertEqual(plan_live_change(named, BASE.replace(SRV2, "")).remove, ((LB, "edge_rsv_spare"),))
+
+
+def swapped(config: str) -> str:
+    return config.replace(SRV2, "").replace("    server srv1", SRV2 + "    server srv1")
+
+
+class ReloadReasonTests(unittest.TestCase):
+    """Причина reload — фраза из постоянного набора с именами правила и сервера: по ней оператор
+    объясняет массовые reload в журнале синхронизации панели."""
+
+    def test_each_kind_of_change_names_its_reason(self):
+        static = BASE.replace("balance leastconn", "balance source")
+        first = BASE.replace("balance leastconn", "balance first")
+        named = BASE.replace("\nbackend backend_tcp_lb\n", "\nbackend backend_tcp_lb from base\n")
+        reserve = BASE.replace("server srv2 ", f"server {RESERVE_NAMED} ")
+        ordered = HEAD + "backend b\n    balance first\n    server-template web 2 10.0.1.1:443\n"
+        ordered += "    server s1 10.0.0.1:443\n"
+        blocks = HEAD + "backend b\n    server s1 10.0.0.1:443\n.if defined(SPARE)\n"
+        blocks += "    server s2 10.0.0.2:443\n.endif\n"
+        domain = "    server srv3 example.org:443\n"
+        cases = {
+            "sections added or removed": (BASE, BASE + "backend extra\n    server x 10.9.9.9:443\n"),
+            "frontend tcp_lb changed outside server lines": (BASE, BASE.replace("bind *:443", "bind *:8443")),
+            "preprocessor directives in the config": (blocks, blocks.replace("10.0.0.2", "10.0.0.9")),
+            f"options of {LB}/srv2 changed": (BASE, BASE.replace(SRV2, SRV2.replace(" check", " weight 5 check"))),
+            f"{LB}/srv2: address is not numeric": (BASE, BASE.replace("10.0.0.2:443", "example.org:443")),
+            f"{LB}/srv3: address is not numeric": (BASE, BASE.replace(SRV2, SRV2 + domain)),
+            f"new {LB}/srv3 has options add server does not take": (
+                BASE, BASE.replace(SRV2, SRV2 + "    server srv3 10.0.0.3:443 ssl verify none\n")),
+            f"new {LB}/srv3 in a rule balanced statically or by first": (static, static.replace(SRV2, SRV2 + SRV3)),
+            f"new {LB}/srv3 under named defaults": (named, named.replace(SRV2, SRV2 + SRV3)),
+            f"order of servers changed in {LB}, where it matters": (first, swapped(first)),
+            "server-template in b, where server order matters": (ordered, ordered + "    server s2 10.0.0.2:443\n"),
+            f"server lines changed in {LB} with a range server-template": (RANGED, RANGED.replace(SRV2, "")),
+            f"removed {LB}/{RESERVE_NAMED} is named like a reserve row": (reserve, BASE.replace(SRV2, "")),
+        }
+        for reason, (old, new) in cases.items():
+            with self.subTest(reason):
+                self.assertEqual(live_plan_or_refusal(old, new), LiveRefusal(reason))
+                self.assertIsNone(plan_live_change(old, new))
+
+    def test_named_defaults_elsewhere_name_the_new_server(self):
+        # Правило выше берёт defaults как обычно, а `from` стоит у другого правила
+        old = "defaults base\n    mode tcp\n" + BASE + "backend other from base\n    server o1 10.2.0.1:443\n"
+        self.assertEqual(live_plan_or_refusal(old, old.replace(SRV2, SRV2 + SRV3)),
+                         LiveRefusal(f"new {LB}/srv3 under named defaults"))
+
+    def test_change_that_goes_live_is_a_plan(self):
+        self.assertEqual(live_plan_or_refusal(BASE, BASE.replace(SRV2, "")), LivePlan(remove=((LB, "srv2"),)))
+        self.assertEqual(live_plan_or_refusal(BASE, BASE), LivePlan())
 
 
 class ApplyLiveTests(unittest.TestCase):

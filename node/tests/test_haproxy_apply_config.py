@@ -15,6 +15,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from typing import Optional
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -36,6 +37,9 @@ WITH_SRV3_AND_SRV4 = WITH_SRV3.replace("srv3 10.0.0.3:443 check\n",
                                        "srv3 10.0.0.3:443 check\n    server srv4 10.0.0.4:443 check\n")
 WITHOUT_SRV2 = BASE.replace(SRV2, "")
 SWAPPED = WITH_SRV3.replace(SRV2, "")
+RELOADED_MESSAGE = "Config applied and reloaded"
+UNKNOWN_LOADED = "loaded config unknown"
+ADD_SRV3 = f"add server {LB}/srv3 10.0.0.3:443 check"
 # Сколько тест ждёт фоновый круг, прежде чем счесть его вставшим на замке
 ROUND_WAIT_SEC = 0.2
 
@@ -101,7 +105,7 @@ class ManagerFixture:
 
 class ApplyConfigTests(ManagerFixture, unittest.TestCase):
     def test_same_config_is_not_reloaded_twice(self):
-        self.assertEqual(self.manager.apply_config(CONFIG_A), (True, "Config applied and reloaded", True))
+        self.assertEqual(self.manager.apply_config(CONFIG_A), (True, f"{RELOADED_MESSAGE} ({UNKNOWN_LOADED})", True))
         success, message, reloaded = self.manager.apply_config(CONFIG_A)
         self.assertEqual((success, reloaded, self.reloads), (True, False, 1))
         self.assertIn("unchanged", message)
@@ -223,7 +227,7 @@ class ApplyConfigTests(ManagerFixture, unittest.TestCase):
             events.append("remembered")
 
         self.manager.reload, self.manager._remember_loaded = reload_with_a_round, remember_loaded
-        self.assertEqual(self.manager.apply_config(CONFIG_A), (True, "Config applied and reloaded", True))
+        self.assertEqual(self.manager.apply_config(CONFIG_A), (True, f"{RELOADED_MESSAGE} ({UNKNOWN_LOADED})", True))
         rounds[0].join(5)
         self.assertEqual(events, ["reloaded", "remembered", "round"])
 
@@ -267,8 +271,8 @@ class LiveApplyConfigTests(ManagerFixture, unittest.TestCase):
         self.assertEqual(self.manager.apply_config(config)[2], True)
         self.reloads = 0
 
-    def assert_reloaded_without_commands(self, result: tuple[bool, str, bool]):
-        self.assertEqual(result, (True, "Config applied and reloaded", True))
+    def assert_reloaded_without_commands(self, result: tuple[bool, str, bool], reason: Optional[str]):
+        self.assertEqual(result, (True, RELOADED_MESSAGE if reason is None else f"{RELOADED_MESSAGE} ({reason})", True))
         self.assertEqual((self.reloads, self.haproxy.commands), (1, []))
 
     def test_added_server_goes_in_without_reload(self):
@@ -313,7 +317,9 @@ class LiveApplyConfigTests(ManagerFixture, unittest.TestCase):
         self.loaded()
         self.haproxy.add_reply = REFUSED_ADD
         with self.assertLogs("app.services.haproxy_manager", "WARNING") as logs:
-            self.assertEqual(self.manager.apply_config(WITH_SRV3), (True, "Config applied and reloaded", True))
+            result = self.manager.apply_config(WITH_SRV3)
+        reason = f"live apply refused: {ADD_SRV3}: HAProxy answered {REFUSED_ADD!r}"
+        self.assertEqual(result, (True, f"{RELOADED_MESSAGE} ({reason})", True))
         self.assertEqual(self.reloads, 1)
         self.assertIn(f"add server {LB}/srv3", logs.output[0])
         self.assertIn(REFUSED_ADD, logs.output[0])
@@ -380,7 +386,7 @@ class LiveApplyConfigTests(ManagerFixture, unittest.TestCase):
         self.manager.apply_config(WITH_SRV3)
         self.assertEqual((self.manager.loaded_config(), self.mark_path.exists()), (None, False))
         self.manager.check_config = lambda: (True, "")
-        self.assert_reloaded_without_commands(self.manager.apply_config(BASE))
+        self.assert_reloaded_without_commands(self.manager.apply_config(BASE), UNKNOWN_LOADED)
 
     def test_failed_reload_after_a_refused_live_apply_leaves_the_loaded_config_unknown(self):
         self.loaded()
@@ -395,7 +401,7 @@ class LiveApplyConfigTests(ManagerFixture, unittest.TestCase):
         self.manager.settle_reload_debt()
         self.assertEqual(self.reloads, 1)
         self.haproxy.commands.clear()
-        self.assertEqual(self.manager.apply_config(BASE), (True, "Config applied and reloaded", True))
+        self.assertEqual(self.manager.apply_config(BASE), (True, f"{RELOADED_MESSAGE} ({UNKNOWN_LOADED})", True))
         self.assertEqual(self.haproxy.commands, [])
 
     def half_sent_change_with_a_failed_reload(self) -> tuple[tuple[bool, str, bool], list[logging.LogRecord]]:
@@ -477,26 +483,43 @@ class LiveApplyConfigTests(ManagerFixture, unittest.TestCase):
         self.loaded()
         self.config_path.write_text(WITH_SRV3)
         self.restart_agent()
-        self.assert_reloaded_without_commands(self.manager.apply_config(WITH_SRV3))
+        self.assert_reloaded_without_commands(self.manager.apply_config(WITH_SRV3), UNKNOWN_LOADED)
 
     def test_change_that_cannot_go_live_reloads(self):
         self.loaded()
-        self.assert_reloaded_without_commands(self.manager.apply_config(BASE.replace("bind *:443", "bind *:8443")))
+        self.assert_reloaded_without_commands(self.manager.apply_config(BASE.replace("bind *:443", "bind *:8443")),
+                                              "frontend tcp_lb changed outside server lines")
 
     def test_old_haproxy_reloads(self):
         self.loaded()
         self.version = (2, 4)
-        self.assert_reloaded_without_commands(self.manager.apply_config(WITH_SRV3))
+        self.assert_reloaded_without_commands(self.manager.apply_config(WITH_SRV3), "HAProxy older than 2.8")
+
+    def test_change_without_meaning_skips_the_version_check(self):
+        # Сокету слать нечего: на HAProxy старше 2.8 комментарий в конфиге reload не стоит
+        self.loaded()
+        self.version = (2, 4)
+        self.assertEqual(self.manager.apply_config(BASE + "# заметка\n"),
+                         (True, "Config applied without reload: no functional changes", False))
+        self.assertEqual((self.reloads, self.haproxy.commands), (0, []))
+
+    def test_reason_of_a_reload_goes_to_the_reply_and_to_the_log(self):
+        self.loaded()
+        with self.assertLogs("app.services.haproxy_manager", "INFO") as logs:
+            result = self.manager.apply_config(BASE.replace("bind *:443", "bind *:8443"))
+        self.assertEqual(result[1], f"{RELOADED_MESSAGE} (frontend tcp_lb changed outside server lines)")
+        self.assertEqual([(record.levelname, record.getMessage()) for record in logs.records],
+                         [("INFO", "HAProxy config needs a reload: frontend tcp_lb changed outside server lines")])
 
     def test_unknown_haproxy_version_reloads(self):
         self.loaded()
         self.version = None
-        self.assert_reloaded_without_commands(self.manager.apply_config(WITH_SRV3))
+        self.assert_reloaded_without_commands(self.manager.apply_config(WITH_SRV3), "HAProxy version unknown")
 
     def test_unknown_loaded_config_reloads(self):
         self.loaded()
         self.manager._write_config(BASE)
-        self.assert_reloaded_without_commands(self.manager.apply_config(WITH_SRV3))
+        self.assert_reloaded_without_commands(self.manager.apply_config(WITH_SRV3), UNKNOWN_LOADED)
 
     def test_stopped_haproxy_reloads(self):
         self.loaded()
@@ -506,7 +529,7 @@ class LiveApplyConfigTests(ManagerFixture, unittest.TestCase):
 
     def test_ensure_started_reloads(self):
         self.loaded()
-        self.assert_reloaded_without_commands(self.manager.apply_config(WITH_SRV3, ensure_started=True))
+        self.assert_reloaded_without_commands(self.manager.apply_config(WITH_SRV3, ensure_started=True), None)
 
     def test_reload_after_false_sends_nothing(self):
         self.loaded()

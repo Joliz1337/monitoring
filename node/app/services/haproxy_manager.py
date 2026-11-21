@@ -28,7 +28,14 @@ from cryptography.hazmat.primitives import hashes
 
 from app.config import get_settings
 from app.services import cpu_affinity
-from app.services.haproxy_live_apply import LIVE_MIN_HAPROXY, LivePlan, LiveRefusal, apply_live, plan_live_change
+from app.services.haproxy_live_apply import (
+    LIVE_MIN_HAPROXY,
+    LivePlan,
+    LiveRefusal,
+    ReloadReason,
+    apply_live,
+    live_plan_or_refusal,
+)
 from app.services.host_executor import get_host_executor
 
 logger = logging.getLogger(__name__)
@@ -70,6 +77,7 @@ CERTBOT_RENEW_TIMEOUT_SEC = 300
 STATS_SOCKET_TIMEOUT_SEC = 3.0
 LOADED_MARK_NAME = "haproxy_loaded.json"
 CONFIG_UNCHANGED_MESSAGE = "Config unchanged, reload skipped"
+CONFIG_RELOADED_MESSAGE = "Config applied and reloaded"
 STATS_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 # Ответ на set ssl cert: открыта новая транзакция или заменено содержимое незавершённой
 SSL_CERT_TRANSACTION_OPENED = ("Transaction created", "Transaction updated")
@@ -1688,12 +1696,15 @@ backend {backend_name}
             if not reload_after:
                 return True, "Config applied (reload skipped)", False
 
-            refusal: Optional[LiveRefusal] = None
-            if live_plan is not None:
+            if isinstance(live_plan, LivePlan):
                 refusal = self._apply_live(live_plan)
                 if refusal is None:
                     self._remember_loaded(config_content)
                     return True, f"Config applied without reload: {live_plan.summary()}", False
+            else:
+                refusal = live_plan
+                if refusal is not None:
+                    logger.info("HAProxy config needs a reload: %s", refusal.reason)
 
             # ensure_started=True поднимает остановленный сервис (start + enable),
             # иначе только reload работающего, а остановленный остаётся лежать
@@ -1708,7 +1719,10 @@ backend {backend_name}
         if self._left_stopped(reload_msg):
             return True, f"Config applied ({reload_msg})", False
         self._remember_loaded(config_content)
-        return True, "Config applied and reloaded", True
+        # Причина — в журнал синхронизации панели: без неё массовые reload на релеях нечем объяснить
+        if refusal is None:
+            return True, CONFIG_RELOADED_MESSAGE, True
+        return True, f"{CONFIG_RELOADED_MESSAGE} ({refusal.reason})", True
 
     def _prepare_config(self, content: str) -> str:
         """Конфиг панели с поправками под этот сервер — ровно то, что ляжет на диск."""
@@ -1739,24 +1753,31 @@ backend {backend_name}
         if loaded is not None and self._read_config() == loaded:
             self._remember_loaded(loaded)
 
-    def _live_plan(self, loaded: Optional[str], content: str) -> Optional[LivePlan]:
-        """План правки через сокет; None — нужен reload. План есть, только когда HAProxy
+    def _live_plan(self, loaded: Optional[str], content: str) -> LivePlan | LiveRefusal:
+        """План правки через сокет или причина reload. План есть, только когда HAProxy
         работает ровно с файлом на диске (`loaded`): от другого конфига разница считалась бы неверно."""
         if loaded is None:
-            return None
-        plan = plan_live_change(loaded, content)
-        if plan is None or not self.is_running():
-            return None
+            return ReloadReason.LOADED_UNKNOWN.refusal()
+        plan = live_plan_or_refusal(loaded, content)
+        if isinstance(plan, LiveRefusal):
+            return plan
+        if not self.is_running():
+            return ReloadReason.HAPROXY_STOPPED.refusal()
+        # Пустой план сокету ничего не шлёт: правка без смысла не стоит reload и на старом HAProxy
+        if plan.is_empty:
+            return plan
         version = self._haproxy_version()
-        if version is None or version < LIVE_MIN_HAPROXY:
-            return None
+        if version is None:
+            return ReloadReason.VERSION_UNKNOWN.refusal()
+        if version < LIVE_MIN_HAPROXY:
+            return ReloadReason.OLD_HAPROXY.refusal(version=".".join(map(str, LIVE_MIN_HAPROXY)))
         return plan
 
     def _apply_live(self, plan: LivePlan) -> Optional[LiveRefusal]:
         refusal = apply_live(plan, self.runtime_command, self.read_live_proxies)
         if refusal is not None:
             logger.warning("HAProxy live apply refused, falling back to reload: %s", refusal.reason)
-            return refusal
+            return LiveRefusal(ReloadReason.SOCKET_REFUSED.value.format(detail=refusal.reason), refusal.touched)
         logger.info("HAProxy config applied without reload: %s", plan.summary())
         return None
 

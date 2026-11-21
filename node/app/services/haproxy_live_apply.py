@@ -1,14 +1,16 @@
 """Что из правки конфига HAProxy можно применить через админ-сокет, без reload, и само применение.
 
 Ошибиться можно только в одну сторону: вернуть план, когда конфиги различаются в том, что сокет
-выразить не умеет, — тогда HAProxy работал бы не по файлу на диске. `None` (нужен reload) всегда
+выразить не умеет, — тогда HAProxy работал бы не по файлу на диске. Отказ (нужен reload) всегда
 безопасен, поэтому любое сомнение решается им. Так же и применение: не сошлось — причина отказа,
-и вызывающий делает reload по уже записанному и проверенному файлу.
+и вызывающий делает reload по уже записанному и проверенному файлу. Причина отказа — фраза из
+ReloadReason: нода называет её в ответе панели, чтобы массовые reload было чем объяснить.
 """
 
 import ipaddress
 import re
 from dataclasses import dataclass
+from enum import Enum
 from typing import Callable, Mapping, Optional
 
 from .haproxy_config_lines import DEFAULTS_SECTION, TEMPLATE_KEYWORD, RowKey, Section, ServerLine, parse_sections
@@ -83,6 +85,30 @@ class LiveRefusal:
     touched: bool = False
 
 
+class ReloadReason(str, Enum):
+    """Почему правка идёт через reload; {rule}, {server} и {section} — имена из конфига."""
+    SECTIONS = "sections added or removed"
+    OUTSIDE_SERVERS = "{section} changed outside server lines"
+    PREPROCESSOR = "preprocessor directives in the config"
+    SERVER_OPTIONS = "options of {rule}/{server} changed"
+    NOT_NUMERIC = "{rule}/{server}: address is not numeric"
+    NOT_ADDABLE = "new {rule}/{server} has options add server does not take"
+    STATIC_RULE = "new {rule}/{server} in a rule balanced statically or by first"
+    NAMED_DEFAULTS = "new {rule}/{server} under named defaults"
+    SERVER_ORDER = "order of servers changed in {rule}, where it matters"
+    ORDERED_TEMPLATE = "server-template in {rule}, where server order matters"
+    RANGE_TEMPLATE = "server lines changed in {rule} with a range server-template"
+    RESERVE_NAME = "removed {rule}/{server} is named like a reserve row"
+    LOADED_UNKNOWN = "loaded config unknown"
+    HAPROXY_STOPPED = "HAProxy not running"
+    VERSION_UNKNOWN = "HAProxy version unknown"
+    OLD_HAPROXY = "HAProxy older than {version}"
+    SOCKET_REFUSED = "live apply refused: {detail}"
+
+    def refusal(self, **names: str) -> LiveRefusal:
+        return LiveRefusal(self.value.format(**names))
+
+
 def _plural(count: int) -> str:
     return "" if count == 1 else "s"
 
@@ -126,12 +152,16 @@ def _has_named_defaults_header(section: Section) -> bool:
     return bool(section.skeleton) and NAMED_DEFAULTS_KEYWORD in section.skeleton[0].split()[2:]
 
 
+def _under_named_defaults(section: Section, defaults: Optional[Section]) -> bool:
+    return _has_named_defaults_header(section) or (defaults is not None and _has_named_defaults_header(defaults))
+
+
 def _is_order_sensitive(section: Section, defaults: Optional[Section]) -> bool:
     """HAProxy нумерует серверы по порядку строк: `first` и статические алгоритмы привязаны к нему,
     а строка, добавленная на лету, всегда получает последний номер. Цепочки именованных defaults
     не разбираем: алгоритм правила с `from` (своим или в ближайшем defaults) неизвестен,
     считаем его таким же."""
-    if _has_named_defaults_header(section) or (defaults is not None and _has_named_defaults_header(defaults)):
+    if _under_named_defaults(section, defaults):
         return True
     balance = _inherited_directive(BALANCE_KEYWORD, section, defaults)
     if not balance:
@@ -156,10 +186,17 @@ def _options_are_addable(options: tuple[str, ...]) -> bool:
     return True
 
 
-def _new_row(backend: str, name: str, line: ServerLine) -> Optional[NewRow]:
-    if _parse_numeric_address(line.address) is None or not _options_are_addable(line.options):
-        return None
-    return NewRow(backend, name, line)
+def _new_row(section: Section, name: str, line: ServerLine, defaults: Optional[Section],
+             order_sensitive: bool) -> NewRow | LiveRefusal:
+    names = {"rule": section.name, "server": name}
+    if order_sensitive:
+        reason = ReloadReason.NAMED_DEFAULTS if _under_named_defaults(section, defaults) else ReloadReason.STATIC_RULE
+        return reason.refusal(**names)
+    if _parse_numeric_address(line.address) is None:
+        return ReloadReason.NOT_NUMERIC.refusal(**names)
+    if not _options_are_addable(line.options):
+        return ReloadReason.NOT_ADDABLE.refusal(**names)
+    return NewRow(section.name, name, line)
 
 
 def _same_address(old: str, new: str) -> bool:
@@ -169,10 +206,10 @@ def _same_address(old: str, new: str) -> bool:
     return parsed is not None and parsed == _parse_numeric_address(new)
 
 
-def _readdress(backend: str, name: str, old: ServerLine, new: ServerLine) -> Optional[Readdress]:
+def _readdress(backend: str, name: str, old: ServerLine, new: ServerLine) -> Readdress | LiveRefusal:
     new_address = _parse_numeric_address(new.address)
     if _parse_numeric_address(old.address) is None or new_address is None:
-        return None
+        return ReloadReason.NOT_NUMERIC.refusal(rule=backend, server=name)
     return Readdress(backend, name, *new_address)
 
 
@@ -189,41 +226,46 @@ def _has_range_template(section: Section) -> bool:
     return any(not template.counted for template in section.templates)
 
 
-def _plan_section(old: Section, new: Section, defaults: Optional[Section]) -> Optional[LivePlan]:
+def _plan_section(old: Section, new: Section, defaults: Optional[Section]) -> LivePlan | LiveRefusal:
     part = _plan_servers(old, new, defaults)
-    if part is None or not (_has_range_template(old) or _has_range_template(new)):
+    if isinstance(part, LiveRefusal) or not (_has_range_template(old) or _has_range_template(new)):
         return part
     # Доживающую строку правила с шаблоном-диапазоном никто не отличит от слота шаблона: автоотключение
     # вернуло бы её в работу, поэтому любая правка строк server такого правила, даже порядка, — reload
-    return part if part.is_empty and list(old.servers) == list(new.servers) else None
+    if part.is_empty and list(old.servers) == list(new.servers):
+        return part
+    return ReloadReason.RANGE_TEMPLATE.refusal(rule=new.name)
 
 
-def _plan_servers(old: Section, new: Section, defaults: Optional[Section]) -> Optional[LivePlan]:
+def _plan_servers(old: Section, new: Section, defaults: Optional[Section]) -> LivePlan | LiveRefusal:
     order_sensitive = _is_order_sensitive(new, defaults)
+    if order_sensitive and not _keeps_relative_order(old, new):
+        return ReloadReason.SERVER_ORDER.refusal(rule=new.name)
     # server-template тоже занимает номера, а порядок строк относительно него здесь не отслеживается
-    if order_sensitive and (not _keeps_relative_order(old, new) or _has_template(old) or _has_template(new)):
-        return None
+    if order_sensitive and (_has_template(old) or _has_template(new)):
+        return ReloadReason.ORDERED_TEMPLATE.refusal(rule=new.name)
     add: list[NewRow] = []
     readdress: list[Readdress] = []
     for name, line in new.servers.items():
         previous = old.servers.get(name)
         if previous is None:
-            row = None if order_sensitive else _new_row(new.name, name, line)
-            if row is None:
-                return None
+            row = _new_row(new, name, line, defaults, order_sensitive)
+            if isinstance(row, LiveRefusal):
+                return row
             add.append(row)
         elif previous.options != line.options:
-            return None
+            return ReloadReason.SERVER_OPTIONS.refusal(rule=new.name, server=name)
         elif not _same_address(previous.address, line.address):
             moved = _readdress(new.name, name, previous, line)
-            if moved is None:
-                return None
+            if isinstance(moved, LiveRefusal):
+                return moved
             readdress.append(moved)
     remove = tuple((old.name, name) for name in old.servers if name not in new.servers)
     # Сервер конфига с именем по образцу запасной строки, убранный из файла, все части ноды сочли бы
     # запасной строкой автоотключения: доживать в HAProxy ему нельзя
-    if any(parse_reserve_row(name) is not None for _rule, name in remove):
-        return None
+    named = next((name for _rule, name in remove if parse_reserve_row(name) is not None), None)
+    if named is not None:
+        return ReloadReason.RESERVE_NAME.refusal(rule=old.name, server=named)
     return LivePlan(tuple(add), remove, tuple(readdress))
 
 
@@ -235,17 +277,22 @@ def _has_preprocessor_lines(sections: list[Section]) -> bool:
     return any(line.split()[0].startswith(PREPROCESSOR_PREFIX) for section in sections for line in section.skeleton)
 
 
-def plan_live_change(loaded: str, new: str) -> Optional[LivePlan]:
-    """План правки сокетом или None, если нужен reload."""
+def _section_label(section: Section) -> str:
+    # У строк до первого заголовка секции ни вида, ни имени нет
+    return " ".join(part for part in (section.kind, section.name) if part) or "the lines before the first section"
+
+
+def live_plan_or_refusal(loaded: str, new: str) -> LivePlan | LiveRefusal:
+    """План правки сокетом или причина, по которой нужен reload; конфиги разбираются один раз."""
     if loaded == new:
         return LivePlan()
     old_sections = parse_sections(loaded)
     new_sections = parse_sections(new)
     # Блоки .if/.elif/.else: сервер внутри блока может не попасть в конфиг, а разбор этого не видит
     if _has_preprocessor_lines(old_sections) or _has_preprocessor_lines(new_sections):
-        return None
+        return ReloadReason.PREPROCESSOR.refusal()
     if len(old_sections) != len(new_sections):
-        return None
+        return ReloadReason.SECTIONS.refusal()
     add: list[NewRow] = []
     remove: list[RowKey] = []
     readdress: list[Readdress] = []
@@ -253,19 +300,25 @@ def plan_live_change(loaded: str, new: str) -> Optional[LivePlan]:
     for old_section, new_section in zip(old_sections, new_sections):
         if (old_section.kind, old_section.name, old_section.skeleton) != (
                 new_section.kind, new_section.name, new_section.skeleton):
-            return None
+            return ReloadReason.OUTSIDE_SERVERS.refusal(section=_section_label(new_section))
         if new_section.kind == DEFAULTS_SECTION:
             defaults = new_section
         part = _plan_section(old_section, new_section, defaults)
-        if part is None:
-            return None
+        if isinstance(part, LiveRefusal):
+            return part
         add.extend(part.add)
         remove.extend(part.remove)
         readdress.extend(part.readdress)
     # Унаследованные опции нового сервера считаются от ближайшего defaults, а `from <имя>` выбирает другой
     if add and _has_named_defaults(new_sections):
-        return None
+        return ReloadReason.NAMED_DEFAULTS.refusal(rule=add[0].backend, server=add[0].name)
     return LivePlan(tuple(add), tuple(remove), tuple(readdress))
+
+
+def plan_live_change(loaded: str, new: str) -> Optional[LivePlan]:
+    """План правки сокетом или None, если нужен reload."""
+    plan = live_plan_or_refusal(loaded, new)
+    return plan if isinstance(plan, LivePlan) else None
 
 
 # Принят ли ответ на команду. None — у set server addr: он отвечает текстом и на успех, итог
