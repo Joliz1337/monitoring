@@ -17,10 +17,13 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from app.services.haproxy_config_lines import server_lines  # noqa: E402
 from app.services.haproxy_manager import HAProxyManager  # noqa: E402
 from app.services.haproxy_quarantine import Quarantine  # noqa: E402
 from app.services.haproxy_removed_rows import RemovedRows  # noqa: E402
-from tests.test_haproxy_live_apply import BASE, LB, REFUSED_ADD, SRV2, FakeHAProxy  # noqa: E402
+from tests.test_haproxy_live_apply import (  # noqa: E402
+    BASE, LB, RANGED, REFUSED_ADD, RESERVE_NAMED, SRV2, FakeHAProxy,
+)
 from tests.test_haproxy_quarantine import FakeHAProxy as QuarantineSocket, server  # noqa: E402
 
 CONFIG_A = "global\n    no log\n\nfrontend a\n    bind *:443\n"
@@ -32,6 +35,11 @@ WITH_SRV3_AND_SRV4 = WITH_SRV3.replace("srv3 10.0.0.3:443 check\n",
 WITHOUT_SRV2 = BASE.replace(SRV2, "")
 # Сколько тест ждёт фоновый круг, прежде чем счесть его вставшим на замке
 ROUND_WAIT_SEC = 0.2
+
+
+def server_free(config: str, name: str) -> str:
+    """Конфиг без строки server с этим именем."""
+    return "".join(line for line in config.splitlines(keepends=True) if f" server {name} " not in line)
 
 
 class ManagerFixture:
@@ -447,7 +455,39 @@ class LiveRemovalUnderQuarantineTests(ManagerFixture, unittest.TestCase):
         manager.runtime_command = self.socket.run
         manager.read_live_proxies = self.socket.read
         manager._haproxy_version = lambda: (2, 8)
+        manager.reload = self.reload_from_the_file
         return manager
+
+    def reload_from_the_file(self, auto_start: bool = True) -> tuple[bool, str]:
+        """Новый процесс HAProxy: строки ровно из файла и все в работе."""
+        self.reloads += 1
+        proxies: dict[str, list[dict]] = {}
+        for (backend, name), line in server_lines(self.config_path.read_text()).items():
+            ip, port = line.address.rsplit(":", 1)
+            proxies.setdefault(backend, []).append(server(name, (ip, int(port))))
+        self.socket.proxies = [{"name": backend, "servers": rows} for backend, rows in proxies.items()]
+        return self.reload_result
+
+    def assert_removal_reloads_haproxy(self, config: str, name: str):
+        """Сервер под автоотключением убран из конфига: строку уносит reload, и в работу ей вернуться некуда."""
+        self.manager.apply_config(config)
+        self.quarantine.apply([("10.0.0.2", 443)], 180, 50, True)
+        self.assertEqual(self.socket.row(LB, name)["status"], "MAINT")
+        without = server_free(config, name)
+        self.assertEqual(self.manager.apply_config(without)[::2], (True, True))
+        self.socket.commands.clear()
+        self.quarantine.apply([], 180, 50, True)
+        self.quarantine.reconcile()
+        self.assertNotIn(f"set server {LB}/{name} state ready", self.socket.commands)
+        self.assertIsNone(self.socket.row(LB, name))
+        self.assertEqual(self.quarantine.quarantined_rows(), frozenset())
+        self.assertEqual(self.manager.loaded_config(), without)
+
+    def test_server_of_a_rule_with_a_range_template_is_removed_through_a_reload(self):
+        self.assert_removal_reloads_haproxy(RANGED, "srv2")
+
+    def test_server_named_like_a_reserve_row_is_removed_through_a_reload(self):
+        self.assert_removal_reloads_haproxy(BASE.replace("server srv2 ", f"server {RESERVE_NAMED} "), RESERVE_NAMED)
 
     def test_server_removed_on_the_fly_is_not_returned_by_the_quarantine(self):
         self.manager.apply_config(BASE)

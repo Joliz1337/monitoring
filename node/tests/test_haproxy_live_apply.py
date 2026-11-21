@@ -28,6 +28,10 @@ ADD_SRV3 = f"add server {LB}/srv3 10.0.0.3:443 check inter 5s fall 3 rise 2"
 REFUSED_ADD = "Backend must use a dynamic load balancing to support dynamic servers."
 PERMISSION_DENIED = "Permission denied\n"
 STATES = {"ready": "UP", "maint": "MAINT"}
+# Правило с server-template, у которого вместо числа серверов диапазон номеров
+RANGED = BASE + "    server-template tpl 3-5 example.org:443 check\n"
+# Имя по образцу запасной строки автоотключения: <сервер>_rsv_<IPv4>
+RESERVE_NAMED = "edge_rsv_10.0.0.77"
 
 
 def edited(old: str, new: str) -> Optional[LivePlan]:
@@ -296,6 +300,39 @@ class PlanLiveChangeTests(unittest.TestCase):
         plan = plan_live_change(old, new)
         self.assertEqual(plan.remove, (("first_rule", "b"), ("second", "c")))
         self.assertEqual([(r.backend, r.name) for r in plan.readdress], [("first_rule", "a"), ("second", "d")])
+
+    def test_range_template_sends_any_server_change_of_its_rule_to_a_reload(self):
+        # Слот диапазона (`3-5`) не узнаётся разбором: доживающую строку такого правила автоотключение
+        # приняло бы за свой сервер и вернуло в работу
+        changes = {
+            "удаление": RANGED.replace(SRV2, ""),
+            "добавление": RANGED.replace(SRV2, SRV2 + SRV3),
+            "смена адреса": RANGED.replace("10.0.0.2:443", "10.0.0.9:443"),
+            "порядок": RANGED.replace(SRV2, "").replace("    server srv1", SRV2 + "    server srv1"),
+        }
+        for name, new in changes.items():
+            with self.subTest(name):
+                self.assertIsNone(plan_live_change(RANGED, new))
+                self.assertIsNone(plan_live_change(new, RANGED))
+
+    def test_range_template_leaves_a_change_without_meaning_and_other_rules_alone(self):
+        self.assertTrue(plan_live_change(RANGED, RANGED + "# заметка\n").is_empty)
+        two = RANGED + "backend second\n    balance leastconn\n    server a 10.1.0.1:443\n    server b 10.1.0.2:443\n"
+        self.assertEqual(plan_live_change(two, two.replace("    server b 10.1.0.2:443\n", "")).remove, (("second", "b"),))
+
+    def test_plain_template_count_keeps_the_removal_live(self):
+        counted = BASE + "    server-template tpl 3 10.0.0.50:443 check\n"
+        self.assertEqual(plan_live_change(counted, counted.replace(SRV2, "")).remove, ((LB, "srv2"),))
+
+    def test_removal_of_a_server_named_like_a_reserve_row_needs_a_reload(self):
+        # После удаления из файла такую строку все части ноды считали бы запасной строкой автоотключения
+        named = BASE.replace("server srv2 ", f"server {RESERVE_NAMED} ")
+        self.assertIsNone(plan_live_change(named, BASE.replace(SRV2, "")))
+        self.assertEqual(len(plan_live_change(named, named.replace("10.0.0.2:443", "10.0.0.9:443")).readdress), 1)
+
+    def test_removal_of_a_name_that_only_looks_like_a_reserve_row_goes_live(self):
+        named = BASE.replace("server srv2 ", "server edge_rsv_spare ")
+        self.assertEqual(plan_live_change(named, BASE.replace(SRV2, "")).remove, ((LB, "edge_rsv_spare"),))
 
 
 class ApplyLiveTests(unittest.TestCase):

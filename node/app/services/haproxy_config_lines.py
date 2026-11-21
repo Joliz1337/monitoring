@@ -52,6 +52,12 @@ class Template:
     def creates(self, server: str) -> bool:
         return template_has_server(self.prefix, self.count, server)
 
+    @property
+    def counted(self) -> bool:
+        """Число серверов записано простым десятичным числом. HAProxy принимает и диапазон
+        номеров (`3-5`), а его слоты разбор не узнаёт."""
+        return self.count.isascii() and self.count.isdecimal()
+
 
 @dataclass(frozen=True)
 class Section:

@@ -1182,5 +1182,39 @@ class ReserveExitTwoRulesTests(QuarantineTestCase):
         self.assertEqual((self.status("srv1", OTHER), self.status(RSV)), ("MAINT", "UP"))
 
 
+class SingletonTests(unittest.TestCase):
+    """Боевая сборка подключает автоотключение к менеджеру HAProxy: без его замка круг шёл бы по файлу,
+    который применение ещё может откатить, а без знания о загруженном конфиге — по файлу, а не по HAProxy."""
+
+    def test_round_runs_inside_the_config_lock_and_asks_what_haproxy_runs(self):
+        # srv3 убран из конфига и доживает: запасная строка srv1 ставится, только когда HAProxy работает с этим файлом
+        haproxy = FakeHAProxy((LB, [server("srv1", A), server("srv2", B), server("srv3", C, status="MAINT")]))
+        config = f"backend {LB}\n    server srv1 10.0.0.1:443 check\n    server srv2 10.0.0.2:443 check\n"
+        settled: list[tuple[str, int]] = []
+
+        @contextmanager
+        def config_settled() -> Iterator[None]:
+            settled.append(("enter", len(haproxy.commands)))
+            try:
+                yield
+            finally:
+                settled.append(("exit", len(haproxy.commands)))
+
+        manager = mock.Mock(runtime_command=haproxy.run, read_live_proxies=haproxy.read,
+                            get_config=mock.Mock(return_value=config), loaded_config=mock.Mock(return_value=config),
+                            config_settled=config_settled)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(quarantine_module, "_quarantine", None), \
+                mock.patch.object(quarantine_module, "get_haproxy_manager", return_value=manager), \
+                mock.patch.object(quarantine_module, "get_down_counter"), \
+                mock.patch.object(quarantine_module, "get_settings",
+                                  return_value=mock.Mock(traffic_db_path=str(Path(tmp) / "traffic.db"))), \
+                mock.patch.object(quarantine_module, "_local_addresses", return_value=(EXIT,)):
+            quarantine_module.get_quarantine().apply([A], TTL, 50, True, frozenset({A}), {A: EXIT})
+        self.assertIn(f"add server {LB}/{RSV} 10.0.0.1:443 check source {EXIT}", haproxy.commands)
+        self.assertEqual(settled, [("enter", 0), ("exit", len(haproxy.commands))])
+        manager.loaded_config.assert_called_with()
+
+
 if __name__ == "__main__":
     unittest.main()

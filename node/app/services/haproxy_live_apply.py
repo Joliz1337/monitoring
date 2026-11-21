@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Callable, Mapping, Optional
 
 from .haproxy_config_lines import DEFAULTS_SECTION, TEMPLATE_KEYWORD, RowKey, Section, ServerLine, parse_sections
-from .haproxy_reserve_rows import REGISTERED_REPLY, has_check
+from .haproxy_reserve_rows import REGISTERED_REPLY, has_check, parse_reserve_row
 from .haproxy_server_rows import in_maintenance
 from .loss_probe import parse_addr
 
@@ -177,7 +177,20 @@ def _has_template(section: Section) -> bool:
     return any(line.split()[0] == TEMPLATE_KEYWORD for line in section.skeleton[1:])
 
 
+def _has_range_template(section: Section) -> bool:
+    return any(not template.counted for template in section.templates)
+
+
 def _plan_section(old: Section, new: Section, defaults: Optional[Section]) -> Optional[LivePlan]:
+    part = _plan_servers(old, new, defaults)
+    if part is None or not (_has_range_template(old) or _has_range_template(new)):
+        return part
+    # Доживающую строку правила с шаблоном-диапазоном никто не отличит от слота шаблона: автоотключение
+    # вернуло бы её в работу, поэтому любая правка строк server такого правила, даже порядка, — reload
+    return part if part.is_empty and list(old.servers) == list(new.servers) else None
+
+
+def _plan_servers(old: Section, new: Section, defaults: Optional[Section]) -> Optional[LivePlan]:
     order_sensitive = _is_order_sensitive(new, defaults)
     # server-template тоже занимает номера, а порядок строк относительно него здесь не отслеживается
     if order_sensitive and (not _keeps_relative_order(old, new) or _has_template(old) or _has_template(new)):
@@ -199,6 +212,10 @@ def _plan_section(old: Section, new: Section, defaults: Optional[Section]) -> Op
                 return None
             readdress.append(moved)
     remove = tuple((old.name, name) for name in old.servers if name not in new.servers)
+    # Сервер конфига с именем по образцу запасной строки, убранный из файла, все части ноды сочли бы
+    # запасной строкой автоотключения: доживать в HAProxy ему нельзя
+    if any(parse_reserve_row(name) is not None for _rule, name in remove):
+        return None
     return LivePlan(tuple(add), remove, tuple(readdress))
 
 

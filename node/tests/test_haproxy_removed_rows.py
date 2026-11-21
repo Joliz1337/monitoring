@@ -13,7 +13,7 @@ import os
 import sys
 import unittest
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from typing import Optional
 from unittest import mock
 
@@ -385,15 +385,30 @@ class BackgroundLoopTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SingletonTests(unittest.TestCase):
-    def test_sweep_runs_against_the_config_haproxy_is_known_to_run(self):
-        haproxy = relay_rows()
-        manager = mock.Mock(runtime_command=haproxy.run, read_live_proxies=haproxy.read,
-                            loaded_config=mock.Mock(return_value=CONFIG), config_settled=nullcontext)
-        with mock.patch.object(removed_module, "_removed_rows", None), \
-                mock.patch.object(removed_module, "get_haproxy_manager", return_value=manager):
-            self.assertEqual(get_removed_rows().tick(), [(LB, "srv2")])
-        # В начале прохода и перед его единственной командой
-        self.assertEqual(manager.loaded_config.call_args_list, [mock.call(), mock.call()])
+    """Боевая сборка подключает круг к менеджеру HAProxy: к его замку и к конфигу, с которым HAProxy работает."""
+
+    def setUp(self):
+        self.haproxy = relay_rows()
+        self.settled: list[tuple[str, int]] = []
+        self.manager = mock.Mock(runtime_command=self.haproxy.run, read_live_proxies=self.haproxy.read,
+                                 loaded_config=mock.Mock(return_value=CONFIG), config_settled=self.config_settled)
+        for patch in (mock.patch.object(removed_module, "_removed_rows", None),
+                      mock.patch.object(removed_module, "get_haproxy_manager", return_value=self.manager)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    @contextmanager
+    def config_settled(self) -> Iterator[None]:
+        self.settled.append(("enter", len(self.haproxy.commands)))
+        try:
+            yield
+        finally:
+            self.settled.append(("exit", len(self.haproxy.commands)))
+
+    def test_sweep_runs_inside_the_config_lock_against_the_config_haproxy_is_known_to_run(self):
+        self.assertEqual(get_removed_rows().tick(), [(LB, "srv2")])
+        self.assertEqual(self.settled, [("enter", 0), ("exit", 1)])
+        self.manager.loaded_config.assert_called_with()
 
 
 class ApplyRouteTests(unittest.TestCase):

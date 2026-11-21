@@ -19,10 +19,6 @@ def in_maintenance(row: dict) -> bool:
     return (row.get("status") or "").startswith(MAINT_STATUS)
 
 
-def _plain_count(count: str) -> bool:
-    return count.isascii() and count.isdecimal()
-
-
 def _listed(sections: Sequence[Section], server: str) -> bool:
     return any(server in section.servers or section.template_of(server) for section in sections)
 
@@ -40,11 +36,12 @@ def draining_rows(proxies: Iterable[dict], config: str) -> frozenset[RowKey]:
     for section in parse_sections(config):
         if section.kind in SERVER_SECTIONS:
             rules.setdefault(section.name, []).append(section)
-    # HAProxy принимает и диапазон номеров (`server-template srv 3-5 …`), а разбор понимает только
-    # число: слот такого шаблона в обслуживании выглядел бы удалённым, поэтому правило не трогаем
+    # Слот шаблона с диапазоном номеров (`server-template srv 3-5 …`) в обслуживании выглядел бы удалённым,
+    # поэтому правило не трогаем. Удаление сервера в таком правиле и так идёт через reload — это вторая линия
     countable = {rule for rule, sections in rules.items()
-                 if all(_plain_count(template.count) for section in sections for template in section.templates)}
-    # Строки конфига сюда уже не доходят, поэтому имя запасной строки здесь — всегда запасная строка
+                 if all(template.counted for section in sections for template in section.templates)}
+    # Строки конфига сюда уже не доходят, а сервер конфига с таким именем из HAProxy убирает только reload,
+    # поэтому имя запасной строки здесь — всегда запасная строка
     return frozenset(
         (rule, server) for rule, server in stopped
         if rule in countable and not _listed(rules[rule], server) and parse_reserve_row(server) is None
