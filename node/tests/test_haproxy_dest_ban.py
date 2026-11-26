@@ -114,10 +114,27 @@ class ClientListTests(EnforcerFixture):
         self.assertEqual(added, clients)
         self.assertEqual(self.acl_file().split(), sorted(clients))
 
-    def test_empty_list_is_committed_too(self):
+    def test_last_client_gone_empties_the_file_and_the_live_list(self):
+        self.enforcer.clients_changed(frozenset({CLIENT}))
+        self.manager.commands.clear()
         self.enforcer.clients_changed(frozenset())
         self.assertEqual(self.manager.commands, [f"prepare acl {self.manager.acl}", f"commit acl @7 {self.manager.acl}"])
         self.assertEqual(self.acl_file(), "")
+
+    def test_node_without_the_ban_gets_no_empty_file(self):
+        self.manager.config = PLAIN
+        self.enforcer.clients_changed(frozenset())
+        self.assertFalse(self.manager.dest_ban_acl_path.exists())
+        self.assertEqual(self.manager.commands, [])
+
+    def test_node_without_the_haproxy_directory_is_left_alone(self):
+        self.manager.dest_ban_acl_path = self.manager.dest_ban_acl_path.parent / "absent" / "torrent-dest-ban.acl"
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.enforcer.clients_changed(frozenset({CLIENT}))
+        self.assertFalse(self.manager.dest_ban_acl_path.parent.exists())
+        self.manager.commands.clear()
+        self.enforcer.retry(frozenset({CLIENT}))
+        self.assertEqual(self.manager.commands, [])
 
     def test_file_is_written_even_when_haproxy_is_stopped(self):
         self.manager.socket_error = OSError("Connection refused")

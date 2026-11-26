@@ -72,6 +72,11 @@ class HAProxyDestBan:
         # новый процесс со старым списком
         with self._manager.config_settled():
             clients = sorted(active)
+            path = self._manager.dest_ban_acl_path
+            # Нет каталога конфига — на ноде нет HAProxy; а ноде без запрета не нужен и пустой файл
+            if not path.parent.is_dir() or (not clients and not path.exists()):
+                self._list_pending = False
+                return
             try:
                 self._write_file(clients)
             except OSError as e:
@@ -122,7 +127,6 @@ class HAProxyDestBan:
         path = self._manager.dest_ban_acl_path
         tmp_path = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
             with open(tmp_path, "wb") as tmp:
                 tmp.write("".join(f"{client}\n" for client in clients).encode("ascii"))
                 tmp.flush()

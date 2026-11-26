@@ -41,6 +41,7 @@ import os
 import re
 import subprocess
 import threading
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -468,7 +469,7 @@ class IpsetManager:
 
     def port_ban(self, ips: list[str], ports: list[str], timeout: int) -> tuple[int, int, list[str]]:
         """Временный бан IP только на портах `ports` (вывод normalize_port_specs), TCP и UDP."""
-        normalized, invalid, skipped_non_public = self._prepare_block_ips(ips)
+        normalized, invalid, skipped_non_public = self.prepare_block_ips(ips)
         errors = [f"{ip}: Invalid IP/CIDR" for ip in invalid]
         if skipped_non_public:
             errors.append(f"Refused to block {skipped_non_public} non-public range(s)")
@@ -600,7 +601,7 @@ class IpsetManager:
                 if not ips:
                     continue
                 set_name = self._resolve_set(permanent=True, direction=direction)
-                valid, _, skipped = self._prepare_block_ips(ips)
+                valid, _, skipped = self.prepare_block_ips(ips)
                 success, _, stderr = self._run_ipset_restore(
                     [f"add {set_name} {ip}" for ip in sorted(valid)]
                 )
@@ -771,7 +772,7 @@ class IpsetManager:
         logger.info(f"Changed temp timeout to {seconds}s")
         return True, f"Timeout changed to {seconds} seconds"
     
-    def _prepare_block_ips(self, ips: list[str]) -> tuple[set[str], list[str], int]:
+    def prepare_block_ips(self, ips: list[str]) -> tuple[set[str], list[str], int]:
         """Нормализовать входные записи для block-сета.
 
         Возвращает (валидные, невалидные, число отброшенных приватных)."""
@@ -788,9 +789,26 @@ class IpsetManager:
                 normalized.add(ip)
         return normalized, invalid, skipped_non_public
 
+    def allowlisted(self, ips: Collection[str]) -> set[str]:
+        """Записи из `ips`, целиком лежащие в белом списке входящих. Сет не прочитался — пусто:
+        отказать в бане из-за сбоя чтения хуже, чем один раз не отсеять доверенный адрес."""
+        members = self._list_members(self._get_allow_cfg("in")["set"])
+        if not members:
+            return set()
+        trusted = []
+        for member in members:
+            try:
+                trusted.append(ipaddress.ip_network(member, strict=False))
+            except ValueError:
+                continue
+        return {
+            ip for ip in ips
+            if any(ipaddress.ip_network(ip, strict=False).subnet_of(network) for network in trusted)
+        }
+
     def bulk_add(self, ips: list[str], permanent: bool = True, direction: str = "in", timeout: int | None = None) -> tuple[int, int, list[str]]:
         set_name = self._resolve_set(permanent, direction)
-        normalized, invalid, skipped_non_public = self._prepare_block_ips(ips)
+        normalized, invalid, skipped_non_public = self.prepare_block_ips(ips)
 
         errors = [f"{ip}: Invalid IP/CIDR" for ip in invalid]
         if skipped_non_public:
@@ -842,7 +860,7 @@ class IpsetManager:
 
     def sync(self, ips: list[str], permanent: bool = True, direction: str = "in") -> tuple[bool, str, dict]:
         set_name = self._resolve_set(permanent, direction)
-        new_ips, invalid_ips, skipped_non_public = self._prepare_block_ips(ips)
+        new_ips, invalid_ips, skipped_non_public = self.prepare_block_ips(ips)
 
         with self._mutate_lock:
             members = self._list_members(set_name)

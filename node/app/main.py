@@ -82,6 +82,13 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"Removed HAProxy rows sweep start failed, removed servers stay until a reload: {e}", exc_info=True)
 
+    from app.services.dest_ban import get_dest_ban
+    dest_ban = get_dest_ban()
+    try:
+        await dest_ban.start()
+    except Exception as e:
+        logger.error(f"Destination ban loop start failed, caught clients outlive their ban: {e}", exc_info=True)
+
     counter_sampler = get_traffic_counter_sampler()
     try:
         await counter_sampler.init(address_source=get_collector().accounted_ipv4_addresses)
@@ -193,6 +200,10 @@ async def lifespan(app: FastAPI):
         await removed_rows.stop()
     except Exception as e:
         logger.error(f"Removed HAProxy rows sweep stop failed: {e}", exc_info=True)
+    try:
+        await dest_ban.stop()
+    except Exception as e:
+        logger.error(f"Destination ban loop stop failed: {e}", exc_info=True)
     try:
         await affinity_sync.stop()
     except Exception as e:

@@ -1,12 +1,33 @@
 """IPSet blocklist management router"""
 
+import ipaddress
+import re
+from collections.abc import Iterable
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional
 
+from app.services.dest_ban import EnforcerStatus, get_dest_ban
+from app.services.haproxy_dest_ban_config import normalize_destination
 from app.services.ipset_manager import get_ipset_manager, normalize_port_specs
 
 router = APIRouter(prefix="/api/ipset", tags=["ipset"])
+
+MAX_DEST_BAN_DESTINATIONS = 20000
+MAX_REPORTED_INVALID = 10
+_HOSTNAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+
+
+def _destination(raw: str) -> str:
+    """Адрес сервера в виде, в котором нода сравнивает его с адресами строк server."""
+    host = normalize_destination(raw)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if not _HOSTNAME.fullmatch(host):
+            raise ValueError(f"Invalid destination: {raw!r}")
+    return host
 
 
 class IpAddRequest(BaseModel):
@@ -37,6 +58,20 @@ class PortBanRequest(BaseModel):
     @classmethod
     def _normalize_ports(cls, value: list[str]) -> list[str]:
         return normalize_port_specs(value)
+
+
+class DestBanRequest(BaseModel):
+    ips: list[str] = Field(default_factory=list, description="Caught client IPs or CIDR; empty — only the destination list is synced")
+    destinations: list[str] = Field(
+        ..., max_length=MAX_DEST_BAN_DESTINATIONS,
+        description="Full list of addresses of servers closed to caught clients; empty switches the ban off",
+    )
+    timeout: int = Field(..., ge=1, le=2592000, description="Ban duration in seconds")
+
+    @field_validator("destinations")
+    @classmethod
+    def _normalize_destinations(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(_destination(item) for item in value))
 
 
 class SyncRequest(BaseModel):
@@ -160,6 +195,40 @@ def port_ban(request: PortBanRequest):
         "failed": fail_count,
         "errors": errors[:10],
         "ports": request.ports,
+    }
+
+
+def _enforcers(statuses: Iterable[EnforcerStatus]) -> list[dict]:
+    return [
+        {"name": status.name, "active": status.active, "reason": status.reason, "rules": status.rules}
+        for status in statuses
+    ]
+
+
+@router.post("/dest-ban")
+def dest_ban(request: DestBanRequest):
+    """Keep caught clients away from the servers with the listed addresses; the list replaces the previous one."""
+    report = get_dest_ban().ban(request.ips, request.destinations, request.timeout)
+    return {
+        "success": True,
+        "added": report.added,
+        "skipped_allowlisted": report.skipped_allowlisted,
+        "invalid": list(report.invalid[:MAX_REPORTED_INVALID]),
+        "total_clients": report.total_clients,
+        "destinations": report.destinations,
+        "closed_connections": report.closed_connections,
+        "enforcers": _enforcers(report.enforcers),
+    }
+
+
+@router.get("/dest-ban")
+def dest_ban_state():
+    """Destination ban state without changing it."""
+    report = get_dest_ban().report()
+    return {
+        "total_clients": report.total_clients,
+        "destinations": report.destinations,
+        "enforcers": _enforcers(report.enforcers),
     }
 
 
