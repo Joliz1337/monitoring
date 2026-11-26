@@ -19,14 +19,12 @@ from typing import Optional, List, Dict, Any
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from urllib.parse import urlparse
 
-from app.services.ip_search import received_stats
+from app.services.ip_search import manual_http, received_stats
 
 RECEIVED_IPS = received_stats.ReceivedIpsStore("cloud_evo_received_ips")
 
@@ -1487,10 +1485,7 @@ def _cloud_evo_create_session(proxy_str: Optional[str] = None) -> requests.Sessi
         "Content-Type": "application/json",
     })
 
-    retry = Retry(total=2, backoff_factor=1, status_forcelist=[429, 500, 502, 503, 504])
-    adapter = HTTPAdapter(max_retries=retry)
-    session.mount("http://", adapter)
-    session.mount("https://", adapter)
+    manual_http.mount_fail_fast(session, [429, 500, 502, 503, 504])
 
     return session
 
@@ -1522,6 +1517,8 @@ def _cloud_evo_auth(
 
     except requests.exceptions.ProxyError as e:
         return None, f"PROXY_ERROR: {str(e)[:80]}"
+    except requests.exceptions.ConnectTimeout:
+        return None, f"TIMEOUT: {manual_http.connect_timeout_reason(session, 'Cloud.ru')}"
     except requests.exceptions.Timeout:
         return None, "TIMEOUT: таймаут подключения"
     except requests.exceptions.ConnectionError as e:

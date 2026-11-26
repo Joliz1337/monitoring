@@ -22,14 +22,12 @@ from typing import Optional, List, Dict, Any
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from urllib.parse import quote, unquote, urlparse
 
-from app.services.ip_search import received_stats
+from app.services.ip_search import manual_http, received_stats
 
 RECEIVED_IPS = received_stats.ReceivedIpsStore("cloud_adv_received_ips")
 
@@ -1602,9 +1600,11 @@ def _friendly_error(resp: requests.Response, ip_address: Optional[str] = None) -
     return f"Cloud.ru отказал ({tag}): {message}"
 
 
-def _request_error(e: requests.RequestException) -> str:
+def _request_error(e: requests.RequestException, session: requests.Session) -> str:
     if isinstance(e, requests.exceptions.ProxyError):
         return f"Прокси аккаунта недоступен: {str(e)[:80]}"
+    if isinstance(e, requests.exceptions.ConnectTimeout):
+        return manual_http.connect_timeout_reason(session, "Cloud.ru")
     if isinstance(e, requests.exceptions.Timeout):
         return "Cloud.ru не ответил вовремя — попробуйте ещё раз"
     if isinstance(e, requests.exceptions.ConnectionError):
@@ -1630,10 +1630,7 @@ class _CloudAdvClient:
                 self.session.proxies = {"http": proxy_url, "https": proxy_url}
         self.session.headers.update({"Accept": "application/json"})
 
-        retry = Retry(total=2, backoff_factor=1, status_forcelist=[500, 502, 503, 504])
-        adapter = HTTPAdapter(max_retries=retry)
-        self.session.mount("http://", adapter)
-        self.session.mount("https://", adapter)
+        manual_http.mount_fail_fast(self.session, [500, 502, 503, 504])
 
     def close(self) -> None:
         self.session.close()
@@ -1660,7 +1657,7 @@ class _CloudAdvClient:
         try:
             resp = self._req("POST", self.base, body=body)
         except requests.RequestException as e:
-            return None, _request_error(e)
+            return None, _request_error(e, self.session)
 
         if resp.status_code < 300:
             eip_id = (resp.json().get("publicip") or {}).get("id")
@@ -1675,7 +1672,7 @@ class _CloudAdvClient:
         try:
             resp = self._req("GET", f"{self.base}/{eip_id}")
         except requests.RequestException as e:
-            return None, _request_error(e)
+            return None, _request_error(e, self.session)
         if resp.status_code == 404:
             return None, "404"
         if resp.status_code == 200:

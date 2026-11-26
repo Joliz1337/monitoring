@@ -16,12 +16,10 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.services.ip_search import received_stats
+from app.services.ip_search import manual_http, received_stats
 
 RECEIVED_IPS = received_stats.ReceivedIpsStore("ext_received_ips")
 
@@ -1856,10 +1854,7 @@ def _manual_create_session(proxy_str: Optional[str] = None) -> requests.Session:
         "Content-Type": "application/json",
     })
 
-    retry = Retry(total=2, backoff_factor=1, status_forcelist=[429, 500, 502, 503, 504])
-    adapter = HTTPAdapter(max_retries=retry)
-    session.mount("http://", adapter)
-    session.mount("https://", adapter)
+    manual_http.mount_fail_fast(session, [429, 500, 502, 503, 504])
 
     return session
 
@@ -1901,6 +1896,8 @@ def _manual_authenticate(
 
     except requests.exceptions.ProxyError as e:
         return False, f"PROXY_ERROR: {str(e)[:80]}", None
+    except requests.exceptions.ConnectTimeout:
+        return False, f"TIMEOUT: {manual_http.connect_timeout_reason(session, 'VK Cloud')}", None
     except requests.exceptions.Timeout:
         return False, "TIMEOUT: таймаут подключения", None
     except requests.exceptions.ConnectionError as e:
