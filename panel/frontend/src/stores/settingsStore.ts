@@ -120,6 +120,7 @@ interface SettingsState {
   remnawaveNginxPath: string
   updateBranch: string
   cpuAffinityEnabled: boolean
+  reserveLinkEnabled: boolean
   hiddenModules: string[]
   chartMode: ChartMode
   chartPeaks: boolean
@@ -141,6 +142,7 @@ interface SettingsState {
   setRemnawaveNginxPath: (path: string) => Promise<void>
   setUpdateBranch: (branch: string) => Promise<void>
   setCpuAffinityEnabled: (enabled: boolean) => Promise<void>
+  setReserveLinkEnabled: (enabled: boolean) => Promise<void>
   setHiddenModules: (ids: string[]) => Promise<void>
   setChartMode: (mode: ChartMode) => Promise<void>
   setChartPeaks: (enabled: boolean) => Promise<void>
@@ -163,6 +165,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   remnawaveNginxPath: '/opt/remnawave',
   updateBranch: 'main',
   cpuAffinityEnabled: false,
+  reserveLinkEnabled: false,
   hiddenModules: readCachedHiddenModules(),
   chartMode: DEFAULT_CHART_MODE,
   chartPeaks: true,
@@ -189,6 +192,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         remnawaveNginxPath: data.settings.remnawave_nginx_path || '/opt/remnawave',
         updateBranch: data.settings.update_branch || 'main',
         cpuAffinityEnabled: data.settings.cpu_affinity_enabled === 'true',
+        reserveLinkEnabled: data.settings.reserve_link_enabled === 'true',
         hiddenModules,
         chartMode: parseChartMode(data.settings.chart_mode),
         chartPeaks: data.settings.chart_peaks !== 'false',
@@ -270,6 +274,12 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   setCpuAffinityEnabled: async (enabled: boolean) => {
     set({ cpuAffinityEnabled: enabled })
     await settingsApi.set('cpu_affinity_enabled', enabled.toString())
+    toast.success(i18n.t('common.saved'))
+  },
+
+  setReserveLinkEnabled: async (enabled: boolean) => {
+    set({ reserveLinkEnabled: enabled })
+    await settingsApi.set('reserve_link_enabled', enabled.toString())
     toast.success(i18n.t('common.saved'))
   },
 

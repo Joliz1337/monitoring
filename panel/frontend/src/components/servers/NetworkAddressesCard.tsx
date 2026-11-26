@@ -44,9 +44,12 @@ const LOCK_HINT_KEYS: Record<LockReason, string> = {
   node: 'server_details.network_locked_needs_node',
 }
 
-/** Почему адрес нельзя удалить; null — можно. Свои адреса нода убирает из конфига, адреса хостера снимает поверх него. */
-function lockReason(addr: NetworkAddress, accessAddress: string | null | undefined, hosterRemoval: boolean): LockReason | null {
-  if (addr.address === accessAddress) return 'access'
+/** Почему адрес нельзя удалить; null — можно. Свои адреса нода убирает из конфига, адреса хостера снимает поверх него.
+ *  Панель может ходить и на адрес за NAT: тогда трогать нельзя локальный адрес, который под ним выходит. */
+function lockReason(
+  addr: NetworkAddress, accessAddress: string | null | undefined, hosterRemoval: boolean, publicAddress?: string,
+): LockReason | null {
+  if (accessAddress && (addr.address === accessAddress || publicAddress === accessAddress)) return 'access'
   if (addr.primary) return 'primary'
   if (addr.managed) return null
   if (addr.dynamic) return 'dhcp'
@@ -58,6 +61,8 @@ interface Props {
   server?: Server | null
   /** Нода не отвечает: смена значения — повод перечитать данные, ответ панели станет копией или снова живым */
   nodeSilent?: boolean
+  /** Локальный адрес → адрес в интернете, под которым он выходит через NAT (из метрик ноды) */
+  publicAddresses?: Record<string, string>
 }
 
 type ApiError = { response?: { status?: number; data?: { detail?: string } } }
@@ -82,7 +87,7 @@ function secondsLeft(deadline: string | null | undefined, now: number): number |
 }
 
 /** Дополнительные IP-адреса интерфейсов ноды: транзакция с таймером отката, подтверждается панелью. */
-export default function NetworkAddressesCard({ serverId, server, nodeSilent }: Props) {
+export default function NetworkAddressesCard({ serverId, server, nodeSilent, publicAddresses }: Props) {
   const { t } = useTranslation()
   const writable = nodeAllows(server, 'system', 'write')
   const readable = nodeAllows(server, 'system', 'read')
@@ -328,7 +333,8 @@ export default function NetworkAddressesCard({ serverId, server, nodeSilent }: P
           iface={iface}
           suppressed={(state.suppressed ?? []).filter(entry => entry.interface === iface.name
             && !iface.addresses.some(addr => addr.address === entry.address))}
-          lockOf={addr => lockReason(addr, state.access_address, hosterRemoval)}
+          lockOf={addr => lockReason(addr, state.access_address, hosterRemoval, publicAddresses?.[addr.address])}
+          publicAddresses={publicAddresses}
           minHosterVersion={minHosterVersion}
           selectable={editable}
           canRemove={canAct}
@@ -400,11 +406,12 @@ export default function NetworkAddressesCard({ serverId, server, nodeSilent }: P
 }
 
 function InterfaceBlock({
-  iface, suppressed, lockOf, minHosterVersion, selectable, canRemove, selected, onSelect, onRemove, onRestore,
+  iface, suppressed, lockOf, publicAddresses, minHosterVersion, selectable, canRemove, selected, onSelect, onRemove, onRestore,
 }: {
   iface: NetworkInterface
   suppressed: NetworkAddressRef[]
   lockOf: (addr: NetworkAddress) => LockReason | null
+  publicAddresses?: Record<string, string>
   minHosterVersion: string
   selectable: boolean
   canRemove: boolean
@@ -465,6 +472,7 @@ function InterfaceBlock({
           <AddressRow
             key={cidr(addr)}
             addr={addr}
+            publicAddress={publicAddresses?.[addr.address]}
             lock={lockOf(addr)}
             minHosterVersion={minHosterVersion}
             withCheckbox={withCheckboxes}
@@ -581,8 +589,9 @@ function NicRoutingRow({ nic, enabled }: { nic: NicRoutingInterface; enabled: bo
 // Пустое место под галочку держит неудаляемые адреса в одной колонке с остальными
 const CheckboxSpacer = () => <span className="w-[18px] shrink-0" />
 
-function AddressRow({ addr, lock, minHosterVersion, withCheckbox, checked, canRemove, onToggle, onRemove }: {
+function AddressRow({ addr, publicAddress, lock, minHosterVersion, withCheckbox, checked, canRemove, onToggle, onRemove }: {
   addr: NetworkAddress
+  publicAddress?: string
   lock: LockReason | null
   minHosterVersion: string
   withCheckbox: boolean
@@ -600,6 +609,13 @@ function AddressRow({ addr, lock, minHosterVersion, withCheckbox, checked, canRe
       <span className="font-mono text-dark-100">
         <CopyableIp value={addr.address} display={`${addr.address}/${addr.prefix}`} />
       </span>
+      {publicAddress && (
+        <Tooltip label={t('server_details.network_public_address_hint')} maxWidth={320}>
+          <span className="font-mono text-dark-300">
+            (<CopyableIp value={publicAddress} />)
+          </span>
+        </Tooltip>
+      )}
       <Badge tone="muted">{addr.family === 'ipv6' ? 'v6' : 'v4'}</Badge>
       {addr.primary && <Badge tone="accent">{t('server_details.network_primary_badge')}</Badge>}
       {addr.dynamic && <Badge tone="muted">DHCP</Badge>}

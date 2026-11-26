@@ -52,9 +52,11 @@ import NetworkAddressesCard from '../components/servers/NetworkAddressesCard'
 import HosterAccessCard from '../components/servers/HosterAccessCard'
 import { formatMoment } from '../components/servers/SavedAnswerNote'
 import SilentNodeBanner from '../components/servers/SilentNodeBanner'
+import ReserveLinkBanner from '../components/servers/ReserveLinkBanner'
 import FrozenHistoryNote, { chartPeriodOf } from '../components/Charts/FrozenHistoryNote'
 import NumaMemoryWarning from '../components/servers/NumaMemoryWarning'
 import { nodeAllows } from '../utils/nodeCapabilities'
+import { publicAddressesOf } from '../utils/reserveLink'
 import { formatBytes, formatUptime, formatPercent, createBitsFormatter, formatTimeAgo } from '../utils/format'
 import { useCachedData, createServerCacheKey } from '../hooks/useCachedData'
 import CachedDataBanner from '../components/ui/CachedDataBanner'
@@ -385,6 +387,8 @@ export default function ServerDetails() {
   
   // Memoized localized bits formatter
   const bitsFormatter = useMemo(() => createBitsFormatter(t), [t])
+
+  const publicAddresses = useMemo(() => publicAddressesOf(metrics), [metrics])
   
   if (isLoading) {
     return (
@@ -623,6 +627,8 @@ export default function ServerDetails() {
                 {t('node_silent.last_data', { time: formatMoment(metrics.node_silent_since, i18n.language) })}
               </SilentNodeBanner>
             )}
+
+            {metrics.reserve_link && <ReserveLinkBanner link={metrics.reserve_link} />}
 
             <NumaMemoryWarning nodes={metrics.memory.numa_nodes} />
 
@@ -896,7 +902,12 @@ export default function ServerDetails() {
 
             {/* Дополнительные IP-адреса интерфейсов (транзакция с авто-откатом на ноде) */}
             <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.4 }} className="mt-6">
-              <NetworkAddressesCard serverId={Number(serverId)} server={server} nodeSilent={nodeSilent} />
+              <NetworkAddressesCard
+                serverId={Number(serverId)}
+                server={server}
+                nodeSilent={nodeSilent}
+                publicAddresses={publicAddresses}
+              />
             </motion.div>
 
             {/* Доступы хостера: разведка и вырезание (агенты, cloud-init, чужие ключи, репо) */}

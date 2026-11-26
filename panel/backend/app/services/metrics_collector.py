@@ -22,6 +22,13 @@ from sqlalchemy import select, delete, update, bindparam, func, ColumnElement
 from app.services.http_client import get_node_client, node_auth_headers
 from app.services.loss_registry import get_loss_registry
 from app.services.metrics_request import MetricsBodyRejected, request_metrics
+from app.services.node_link import (
+    ANSWER_TIME_KEY,
+    ANSWER_URL_KEY,
+    RESERVE_LINK_SETTING,
+    NodeAnswer,
+    get_node_links,
+)
 from app.services.node_capabilities import (
     Capability,
     normalize_map as normalize_capabilities_map,
@@ -324,6 +331,10 @@ class MetricsCollector:
     # а пока опрос ноды не завершён, новый ей не уходит — нода осталась бы offline
     # до перезапуска панели.
     FETCH_HARD_TIMEOUT = 20
+    # Срок одного запроса метрик: выше таймаутов клиентов и ниже жёсткого потолка.
+    # Запрос, зависший на рукопожатии SOCKS5, кончается обычным «не отвечает» —
+    # только так нода за прокси доходит до поиска запасного адреса (services/node_link)
+    ASK_TIMEOUT = 17
 
     def __init__(self, clock: Callable[[], float] = time.monotonic):
         self._running = False
@@ -388,12 +399,14 @@ class MetricsCollector:
                 result = await db.execute(
                     select(PanelSettings).where(
                         PanelSettings.key.in_([
-                            'metrics_collect_interval', 'haproxy_collect_interval'
+                            'metrics_collect_interval', 'haproxy_collect_interval', RESERVE_LINK_SETTING,
                         ])
                     )
                 )
                 settings = {s.key: s.value for s in result.scalars().all()}
-                
+
+                get_node_links().set_enabled(settings.get(RESERVE_LINK_SETTING) == "true")
+
                 if 'metrics_collect_interval' in settings:
                     new_interval = int(settings['metrics_collect_interval'])
                     if 5 <= new_interval <= 300:
@@ -466,6 +479,7 @@ class MetricsCollector:
         for poll_task in polls:
             poll_task.cancel()
         await asyncio.gather(*polls, return_exceptions=True)
+        await get_node_links().stop()
         await get_load_weights_runner().stop()
         await get_quarantine_runner().stop()
         # Финальный flush уже после остановки цикла сбора — иначе он гнался бы с observe().
@@ -771,7 +785,10 @@ class MetricsCollector:
         """Fetch metrics from a single server with HTTP semaphore + circuit breaker."""
         # Circuit breaker: пропускаем нескольких циклов для сбоящих нод
         skip_left = self._node_skip_cycles.get(server.id, 0)
-        if skip_left > 0:
+        if skip_left > 0 and get_node_links().has_link(server.id):
+            # Пока нода пропускала циклы, ей нашёлся запасной адрес: ждать незачем
+            del self._node_skip_cycles[server.id]
+        elif skip_left > 0:
             self._node_skip_cycles[server.id] = skip_left - 1
             return None, {"message": ErrorTypes.TIMEOUT, "code": 504}
 
@@ -801,53 +818,84 @@ class MetricsCollector:
 
     async def _fetch_metrics(self, server: Server) -> tuple[Optional[dict], Optional[dict]]:
         """Fetch current metrics from server API. Returns (metrics, error_info)"""
+        answer = await get_node_links().poll(
+            server,
+            known=get_latest_metrics().get(server.id),
+            failed_polls=self._node_failures.get(server.id, 0),
+            ask=lambda base_url: self._ask_node(server, base_url),
+        )
+        if answer.metrics is not None:
+            self._last_success_mono[server.id] = time.monotonic()
+            # Момент ответа ноды — база времени для расчёта скоростей.
+            # Сборка снапшотов идёт после gather по всем нодам, и её момент
+            # плавает вместе с самой медленной нодой (см. _build_snapshot).
+            answer.metrics[ANSWER_TIME_KEY] = time.time()
+            # При каком URL сервера получен ответ: по ответу, принятому до смены
+            # URL, запасные адреса не ищутся — за новым URL может быть другая машина
+            answer.metrics[ANSWER_URL_KEY] = server.url
+        return answer.metrics, answer.error
+
+    async def _ask_node(self, server: Server, base_url: Optional[str] = None) -> NodeAnswer:
+        """Запрос метрик по текущему адресу связи с нодой или, если назван, ровно по `base_url`.
+
+        Состояние сборщика не меняет: этим же запросом в фоне проверяются запасные
+        адреса и основной адрес ноды, а их ответы в цикл сбора не попадают."""
+        def unreachable(message: str, code: int) -> NodeAnswer:
+            return NodeAnswer(error={"message": message, "code": code}, unreachable=True)
+
         try:
             # Параметр уходит, только когда проверка «как клиент» включена владельцем
             runner = get_quarantine_runner()
-            probe = {"client_probe": True} if runner.client_probe_wanted() is True else {}
-            if probe and runner.reserve_wanted() is True:
-                probe["reserve"] = True
-            status, data = await request_metrics(server, self._window_seconds(server.id), **probe)
+            options: dict = {"client_probe": True} if runner.client_probe_wanted() is True else {}
+            if options and runner.reserve_wanted() is True:
+                options["reserve"] = True
+            if base_url is not None:
+                options["base_url"] = base_url
+            status, data = await asyncio.wait_for(
+                request_metrics(server, self._window_seconds(server.id), **options), self.ASK_TIMEOUT,
+            )
             if status == 200:
-                self._last_success_mono[server.id] = time.monotonic()
-                # Момент ответа ноды — база времени для расчёта скоростей.
-                # Сборка снапшотов идёт после gather по всем нодам, и её момент
-                # плавает вместе с самой медленной нодой (см. _build_snapshot).
-                data["collected_at"] = time.time()
-                return data, None
+                return NodeAnswer(metrics=data)
             elif status == 401 or status == 403:
-                return None, {"message": ErrorTypes.AUTH_ERROR, "code": status}
+                return NodeAnswer(error={"message": ErrorTypes.AUTH_ERROR, "code": status})
             else:
-                return None, {"message": f"{ErrorTypes.SERVER_ERROR}: HTTP {status}", "code": status}
+                return NodeAnswer(error={"message": f"{ErrorTypes.SERVER_ERROR}: HTTP {status}", "code": status})
         # Напрямую к ноде ходит aiohttp, через SOCKS5-прокси — httpx: у каждого свои исключения
         except (httpx.TimeoutException, asyncio.TimeoutError):
             logger.debug(f"Timeout connecting to {server.name}")
-            return None, {"message": ErrorTypes.TIMEOUT, "code": 504}
+            return unreachable(ErrorTypes.TIMEOUT, 504)
         except httpx.ProxyError:
             # Отдельный тип: оператор должен отличать мёртвый прокси от мёртвой ноды.
             # str(e) не пишем — текст SOCKS-ошибки бесполезен, а прокси-креды секретны.
+            # Живой прокси отвечает так же, когда сам не дозвался ноды: по запасному
+            # адресу он её может достать, а мёртвому прокси поиск ничем не навредит
             logger.debug(f"Proxy error connecting to {server.name}")
-            return None, {"message": ErrorTypes.PROXY_ERROR, "code": 502}
+            return unreachable(ErrorTypes.PROXY_ERROR, 502)
         except MetricsBodyRejected as e:
             logger.warning(f"Metrics answer of {server.name} rejected: {e}")
-            return None, {"message": ErrorTypes.INVALID_RESPONSE, "code": 502}
+            return NodeAnswer(error={"message": ErrorTypes.INVALID_RESPONSE, "code": 502})
         except aiohttp.ClientSSLError:
-            return None, {"message": ErrorTypes.SSL_ERROR, "code": 495}
+            return unreachable(ErrorTypes.SSL_ERROR, 495)
         except aiohttp.ClientConnectorError as e:
             if isinstance(e.os_error, ConnectionRefusedError):
-                return None, {"message": ErrorTypes.CONNECTION_REFUSED, "code": 502}
-            return None, {"message": f"{ErrorTypes.CONNECTION_REFUSED}: {str(e.os_error)[:100]}", "code": 502}
+                return unreachable(ErrorTypes.CONNECTION_REFUSED, 502)
+            return unreachable(f"{ErrorTypes.CONNECTION_REFUSED}: {str(e.os_error)[:100]}", 502)
         except httpx.ConnectError as e:
             error_str = str(e).lower()
             if "refused" in error_str:
-                return None, {"message": ErrorTypes.CONNECTION_REFUSED, "code": 502}
+                return unreachable(ErrorTypes.CONNECTION_REFUSED, 502)
             elif "ssl" in error_str or "certificate" in error_str:
-                return None, {"message": ErrorTypes.SSL_ERROR, "code": 495}
-            return None, {"message": f"{ErrorTypes.CONNECTION_REFUSED}: {str(e)[:100]}", "code": 502}
+                return unreachable(ErrorTypes.SSL_ERROR, 495)
+            return unreachable(f"{ErrorTypes.CONNECTION_REFUSED}: {str(e)[:100]}", 502)
         except Exception as e:
             logger.debug(f"Request to {server.name} failed: {e}")
-            return None, {"message": f"{ErrorTypes.UNKNOWN}: {str(e)[:100]}", "code": 500}
-    
+            # Оборванное соединение приходит сюда же: адрес не отвечает, хотя и не по таймауту
+            link_broken = isinstance(e, (aiohttp.ClientConnectionError, httpx.TransportError))
+            return NodeAnswer(
+                error={"message": f"{ErrorTypes.UNKNOWN}: {str(e)[:100]}", "code": 500},
+                unreachable=link_broken,
+            )
+
     @staticmethod
     def _to_naive_utc(value: datetime) -> datetime:
         """Колонки timestamptz приходят из PostgreSQL tz-aware, а весь коллектор считает

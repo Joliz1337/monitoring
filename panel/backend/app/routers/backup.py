@@ -30,6 +30,7 @@ from app.database import async_session, async_session_maker, database_maintenanc
 from app.services import backup_telegram
 from app.services.fleet_history import forget_fleet_history
 from app.services.http_client import close_http_clients, init_http_clients
+from app.services.node_link import get_node_links
 from app.services.pki import load_or_create_keygen
 
 router = APIRouter(prefix="/backup", tags=["backup"])
@@ -418,6 +419,8 @@ async def _reload_pki(app) -> None:
     """Перечитать PKI из восстановленной БД и пересоздать HTTP-клиенты."""
     try:
         await close_http_clients()
+        # Запасные адреса связи найдены по прежней базе: у серверов теперь другие адреса и номера
+        get_node_links().reset()
         keygen = await load_or_create_keygen(async_session)
         await init_http_clients(keygen)
         app.state.pki = keygen

@@ -19,6 +19,7 @@ from app.auth import verify_auth
 from app.services import node_answer_copy, node_update_watcher, server_status, update_channel, upstream_commit
 from app.services.node_answer_copy import AnswerCopy, AnswerKind
 from app.services.latest_metrics import get_latest_metrics
+from app.services.node_link import get_node_links
 from app.services.metrics_history import HistoryPeriod, load_history
 from app.services.metrics_rates import enrich_metrics_with_speeds
 from app.services.node_capabilities import (
@@ -286,6 +287,15 @@ def _marked_silent(metrics: dict, since: Optional[datetime]) -> dict:
     return {**metrics, "node_silent_since": to_iso_utc(since)}
 
 
+def _marked_reserve_link(metrics: dict, server_id: int) -> dict:
+    """Пометка странице сервера: основной адрес молчит, связь идёт через запасной.
+    Кладётся в копию — словарь метрик общий для всех читателей хранилища."""
+    link = get_node_links().state_of(server_id)
+    if link is None:
+        return metrics
+    return {**metrics, "reserve_link": {"address": link.address, "since": to_iso_utc(link.since)}}
+
+
 @router.get("/{server_id}/metrics")
 async def get_metrics(
     server_id: int,
@@ -302,7 +312,7 @@ async def get_metrics(
     if metrics is None:
         # No cached data
         raise HTTPException(status_code=503)
-    return _marked_silent(metrics, await _silent_since(server, db))
+    return _marked_reserve_link(_marked_silent(metrics, await _silent_since(server, db)), server_id)
 
 
 @router.get("/{server_id}/metrics/live")
@@ -326,7 +336,7 @@ async def get_live_metrics(
         proxy_request(server, "/api/metrics"),
         get_latest_snapshot(server_id, db),
     )
-    return enrich_metrics_with_speeds(metrics, snapshot)
+    return _marked_reserve_link(enrich_metrics_with_speeds(metrics, snapshot), server_id)
 
 
 @router.get("/{server_id}/metrics/history")

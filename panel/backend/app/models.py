@@ -84,6 +84,9 @@ class Server(Base):
     api_key = Column(EncryptedString, nullable=True)
     # SOCKS5-прокси панель→нода: "ip:port" или "ip:port@login:pass"
     proxy_url = Column(String(255), nullable=True)
+    # Запасные адреса связи, вписанные оператором: "ip" или "ip:port" через запятую
+    # (services/node_link). Остальные запасные адреса нода называет сама
+    reserve_link_addresses = Column(String(255), nullable=True)
     position = Column(Integer, default=0)
     is_active = Column(Boolean, default=True)
     folder = Column(String(200), nullable=True)

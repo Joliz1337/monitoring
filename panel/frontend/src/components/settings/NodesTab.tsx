@@ -1,6 +1,6 @@
 import { useEffect, useId, useState } from 'react'
 import { motion } from 'framer-motion'
-import { Activity, Waypoints, Zap, Save } from 'lucide-react'
+import { Activity, Split, Waypoints, Zap, Save } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import {
@@ -9,6 +9,7 @@ import {
 import { SettingsSection, TAB_MOTION, TAB_GRID } from './SettingsSection'
 import { SettingRow } from './SettingRow'
 import { SegmentedControl, type SegmentedOption } from './SegmentedControl'
+import { Switch } from './Switch'
 import { TimeSyncSection } from './TimeSyncSection'
 
 const toIntervalOptions = (options: CollectorIntervalOption[]): SegmentedOption<number>[] =>
@@ -23,8 +24,8 @@ const HAPROXY_OPTIONS = toIntervalOptions(HAPROXY_INTERVAL_OPTIONS)
 export function NodesTab() {
   const { t } = useTranslation()
   const {
-    metricsCollectInterval, haproxyCollectInterval, remnawaveNginxPath,
-    setMetricsCollectInterval, setHaproxyCollectInterval, setRemnawaveNginxPath,
+    metricsCollectInterval, haproxyCollectInterval, remnawaveNginxPath, reserveLinkEnabled,
+    setMetricsCollectInterval, setHaproxyCollectInterval, setRemnawaveNginxPath, setReserveLinkEnabled,
   } = useSettingsStore()
   const pathInputId = useId()
 
@@ -54,6 +55,12 @@ export function NodesTab() {
           <Zap className="w-3.5 h-3.5 text-accent-500" />
           {t('settings.recommended_values')}
         </p>
+      </SettingsSection>
+
+      <SettingsSection icon={Split} title={t('settings.reserve_link_title')} description={t('settings.reserve_link_desc')}>
+        <SettingRow label={t('settings.reserve_link_enabled')} hint={t('settings.reserve_link_hint')}>
+          <Switch checked={reserveLinkEnabled} onChange={setReserveLinkEnabled} />
+        </SettingRow>
       </SettingsSection>
 
       <TimeSyncSection />

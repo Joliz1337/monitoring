@@ -66,6 +66,7 @@ import DeployTargetFields, { DEPLOY_DEFAULTS, NGINX_DOMAIN_PLACEHOLDER, type Dep
 import ExtraServerCard, { type ExtraTarget, type DeployStatus } from '../components/servers/ExtraServerCard'
 import InstallKeysPanel from '../components/servers/InstallKeysPanel'
 import ManualInstallBlock from '../components/servers/ManualInstallBlock'
+import ReserveLinkField from '../components/servers/ReserveLinkField'
 import { FolderStatusCounts } from '../components/Dashboard/FolderStats'
 import {
   LAZY_CARDS_MIN_SERVERS,
@@ -83,16 +84,18 @@ import { collectFolders, groupByFolder } from '../utils/folders'
 import { matchesServerSearch } from '../utils/serverSearch'
 import { cleanInstallLogLine } from '../utils/installLog'
 import { isValidProxyInput } from '../utils/proxy'
+import { isValidLinkAddresses, MAX_LINK_ADDRESSES } from '../utils/reserveLink'
 
 interface ServerFormData {
   name: string
   host: string
   port: string
   proxy: string
+  reserveLink: string
   folder: string | null
 }
 
-const EMPTY_SERVER_FORM: ServerFormData = { name: '', host: '', port: '9100', proxy: '', folder: null }
+const EMPTY_SERVER_FORM: ServerFormData = { name: '', host: '', port: '9100', proxy: '', reserveLink: '', folder: null }
 
 const makeExtraTarget = (seed: DeployFormData, folder: string | null): ExtraTarget => ({
   id: typeof crypto !== 'undefined' && 'randomUUID' in crypto
@@ -758,11 +761,19 @@ export default function Servers() {
       return
     }
 
+    const reserveLink = formData.reserveLink.trim()
+    if (editingId && !isValidLinkAddresses(reserveLink)) {
+      setError(t('servers.reserve_link_invalid', { max: MAX_LINK_ADDRESSES }))
+      setIsSubmitting(false)
+      return
+    }
+
     if (editingId) {
-      const updateData: { name: string; url: string; proxy_url: string | null } = {
+      const updateData = {
         name: formData.name,
         url: buildServerUrl(formData.host, formData.port),
         proxy_url: proxyTrim || null,
+        reserve_link_addresses: reserveLink || null,
       }
 
       try {
@@ -831,7 +842,7 @@ export default function Servers() {
     return null
   }
 
-  const buildDeployBody = (target: ServerFormData, d: DeployFormData) => ({
+  const buildDeployBody = (target: Omit<ServerFormData, 'reserveLink'>, d: DeployFormData) => ({
     name: target.name,
     host: target.host,
     folder: target.folder,
@@ -1204,6 +1215,7 @@ export default function Servers() {
       host,
       port,
       proxy: server.proxy_url ?? '',
+      reserveLink: server.reserve_link_addresses ?? '',
       folder: server.folder ?? null,
     })
     setError('')
@@ -1367,6 +1379,14 @@ export default function Servers() {
             {t('servers.proxy_hint')}
           </p>
         </div>
+
+        {editingId !== null && (
+          <ReserveLinkField
+            serverId={editingId}
+            value={formData.reserveLink}
+            onChange={value => setFormData(d => ({ ...d, reserveLink: value }))}
+          />
+        )}
 
         <div className="flex gap-3 pt-2">
           <motion.button
