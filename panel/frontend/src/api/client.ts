@@ -4111,6 +4111,11 @@ export interface TorrentBlockerSettings {
   webhook_delay_seconds: number
   port_ban_min_node_version: string
   port_ban_unsupported_server_ids: number[]
+  /** В смешанном балансере релея пойманный клиент попадает только на серверы без запрета торрентов */
+  dest_ban_enabled: boolean
+  dest_ban_min_node_version: string
+  /** Активные релеи с HAProxy-профилем, чья нода запрет назначений ещё не умеет */
+  dest_ban_unsupported_server_ids: number[]
 }
 
 export interface TorrentBlockerStatus {

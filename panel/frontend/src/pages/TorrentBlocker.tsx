@@ -13,6 +13,7 @@ import type {
 import { SecretInput } from '../components/ui/SecretInput'
 import { FAQIcon } from '../components/FAQ'
 import { BanTargetList, type BanList } from '../components/torrentBlocker/BanTargetList'
+import { DestBanSwitch } from '../components/torrentBlocker/DestBanSwitch'
 
 function formatRelative(iso: string | null): string {
   if (!iso) return '—'
@@ -66,6 +67,7 @@ export default function TorrentBlocker() {
     included_servers: [] as TorrentBlockerServerRule[],
     excluded_folders: [] as TorrentBlockerFolderRule[],
     included_folders: [] as TorrentBlockerFolderRule[],
+    dest_ban_enabled: false,
     webhook_enabled: false,
     webhook_url: '',
     webhook_secret: '',
@@ -105,6 +107,7 @@ export default function TorrentBlocker() {
         included_servers: store.settings.included_servers ?? [],
         excluded_folders: store.settings.excluded_folders ?? [],
         included_folders: store.settings.included_folders ?? [],
+        dest_ban_enabled: store.settings.dest_ban_enabled ?? false,
         webhook_enabled: store.settings.webhook_enabled ?? false,
         webhook_url: store.settings.webhook_url ?? '',
         webhook_secret: store.settings.webhook_secret ?? '',
@@ -138,6 +141,11 @@ export default function TorrentBlocker() {
       ? { ...prev, excluded_servers: list.servers, excluded_folders: list.folders }
       : { ...prev, included_servers: list.servers, included_folders: list.folders }))
   }
+
+  const outdatedRelays = useMemo(() => {
+    const outdated = new Set(store.settings?.dest_ban_unsupported_server_ids ?? [])
+    return store.servers.filter(server => outdated.has(server.id)).map(server => server.name)
+  }, [store.settings, store.servers])
 
   const status = store.status
   const stats = store.internalStats
@@ -294,6 +302,13 @@ export default function TorrentBlocker() {
             minNodeVersion={store.settings?.port_ban_min_node_version ?? ''}
             onModeChange={mode => setLocalSettings(prev => ({ ...prev, server_mode: mode }))}
             onListChange={setBanList}
+          />
+
+          <DestBanSwitch
+            enabled={localSettings.dest_ban_enabled}
+            outdatedRelays={outdatedRelays}
+            minNodeVersion={store.settings?.dest_ban_min_node_version ?? ''}
+            onChange={enabled => setLocalSettings(prev => ({ ...prev, dest_ban_enabled: enabled }))}
           />
 
           <div className="border-t border-dark-800 pt-4 space-y-3">

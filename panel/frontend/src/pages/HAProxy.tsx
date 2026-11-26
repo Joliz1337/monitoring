@@ -35,6 +35,7 @@ import { useServersStore } from '../stores/serversStore'
 import NodeRestrictedNotice from '../components/servers/NodeRestrictedNotice'
 import SilentNodeBanner from '../components/servers/SilentNodeBanner'
 import { NoSavedAnswerNote, SavedAnswerNote, formatMoment, isAnswerCopyMissing } from '../components/servers/SavedAnswerNote'
+import { destBanRuleName } from '../utils/destBanGroup'
 import { nodeAllows } from '../utils/nodeCapabilities'
 import { formatBytes, formatUptime } from '../utils/format'
 import { useAutoRefresh } from '../hooks/useAutoRefresh'
@@ -500,6 +501,11 @@ export default function HAProxy() {
     }
     return groups
   }, [stats])
+
+  const statsGroupTitle = (name: string) => {
+    const rule = destBanRuleName(name)
+    return rule === null ? name : t('haproxy.stats_dest_ban_group', { rule })
+  }
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -1317,7 +1323,7 @@ export default function HAProxy() {
                   {statsGroups.map(group => (
                     <div key={group.name} className="bg-dark-800/50 rounded-xl border border-dark-700/30 overflow-hidden">
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3">
-                        <span className="font-medium text-dark-100">{group.name}</span>
+                        <span className="font-medium text-dark-100">{statsGroupTitle(group.name)}</span>
                         {group.mode && (
                           <span className="px-2 py-0.5 rounded text-xs font-medium bg-accent-500/10 text-accent-400 border border-accent-500/20 uppercase">
                             {group.mode}
