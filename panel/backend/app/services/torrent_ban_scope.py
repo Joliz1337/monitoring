@@ -11,6 +11,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional
 
@@ -191,6 +192,16 @@ def dump_server_rules(rules: ServerRules) -> str:
 
 def dump_folder_rules(rules: FolderRules) -> str:
     return json.dumps(folder_rules_to_list(rules))
+
+
+def is_node_live(server, cutoff: datetime) -> bool:
+    """Сборщик метрик видел ноду не раньше `cutoff`."""
+    last_seen = server.last_seen
+    if not last_seen:
+        return False
+    if last_seen.tzinfo is None:
+        last_seen = last_seen.replace(tzinfo=timezone.utc)
+    return last_seen >= cutoff
 
 
 def node_supports_port_ban(node_version: Optional[str]) -> bool:
