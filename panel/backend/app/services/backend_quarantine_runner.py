@@ -37,7 +37,7 @@ from app.services.backend_quarantine import (
 )
 from app.services.backend_quarantine_dead import DeadTracker, revive_hold
 from app.services.backend_quarantine_messages import format_digest, history_records, telegram_events
-from app.services.backend_quarantine_settings import QuarantineSettings, load_quarantine_settings
+from app.services.backend_quarantine_settings import NotifyScope, QuarantineSettings, load_quarantine_settings
 from app.services.haproxy_profile_sync import is_server_online
 from app.services.http_client import get_node_client, node_auth_headers
 from app.services.loss_registry import LossRegistry, get_loss_registry
@@ -76,6 +76,8 @@ DEAD_STATE_KEY = "state.loss_quarantine_dead"
 # Сразу после запуска реестр замеров пуст, пока сборщик не обошёл релеи, а в режиме
 # наблюдения пары собираются заново: до этого срока об умерших адресах не судят
 WARMUP_SEC = 180.0
+# Пары, о которых сводка «все события» уже написала: «отключён» и «отключил бы»
+SPOKEN_STATES = (PairState.DISABLED, PairState.WOULD_DISABLE)
 
 Notifier = Callable[[list[Event], QuarantineSettings], Awaitable[None]]
 
@@ -425,6 +427,23 @@ class QuarantineRunner:
             if pair.on_reserve:
                 relays.setdefault(pair.target, {})[pair.relay_id] = pair.exit
         return relays
+
+    def spoken_targets(self) -> dict[str, Optional[frozenset[int]]]:
+        """Адреса, о которых сейчас пишет сводка автоотключения: алерт о потерях в Telegram
+        о них молчит — иначе одна авария приходит двумя сообщениями. None — адрес объявлен
+        неработающим целиком, набор — релеи, названные в сводке."""
+        settings = self._settings
+        if settings.mode is Mode.OFF or not settings.notify:
+            return {}
+        if settings.notify_scope is NotifyScope.DEAD:
+            return self.dead.spoken()
+        relays: dict[str, set[int]] = {}
+        # Снимок списком: алерт читает, пока расчёт цикла идёт в другом потоке
+        for pair in list(self.tracker.pairs.values()):
+            # Замер пары на запасном адресе алерт о потерях и так не считает
+            if pair.state in SPOKEN_STATES and not pair.on_reserve:
+                relays.setdefault(pair.target, set()).add(pair.relay_id)
+        return {target: frozenset(relay_ids) for target, relay_ids in relays.items()}
 
     async def _decide(self, settings: QuarantineSettings, now: float) -> list[Event]:
         events: list[Event] = []

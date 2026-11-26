@@ -41,6 +41,14 @@
 после возвращения сервера (OutageWatch) — окна замеров релеев помнят простой;
 замеры самого вернувшегося сервера это время не учитываются.
 
+Автоотключение. Об адресе, о котором пишет сводка автоотключения (`spoken`), в
+Telegram не пишется: иначе одна авария приходит двумя сообщениями, и о начале, и
+о конце. Эпизод при этом ведётся и идёт в историю. Адрес, объявленный сводкой
+неработающим, отдан ей целиком — уже объявленный эпизод тоже, о возврате скажет
+она. Адрес, отключённый на части релеев, молчит, пока каждый релей, теряющий его
+всё удержание, в сводке назван; появился неназванный либо сводка замолчала, а
+потери остались — приходят «новые потери» с нынешним уровнем.
+
 Эпизоды и проблемы релеев хранятся в базе, поэтому перезапуск панели уже
 известные потери повторно не присылает.
 """
@@ -49,7 +57,7 @@ import html
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Callable, Optional
+from typing import Callable, Mapping, Optional
 
 from app.services.loss_registry import TOTAL_LOSS_PCT, LossReading, RelaySnapshot, TargetMode, TargetRules
 
@@ -103,6 +111,9 @@ OUTAGE_SETTLE_SEC = 300
 # настроенная на редкий опрос, не задерживала алерт о потерях
 VERDICT_WAIT_FROM_SEC = 45
 VERDICT_WAIT_UNTIL_SEC = 300
+
+# Адрес → релеи, названные сводкой автоотключения; None — адрес объявлен неработающим целиком
+Spoken = Mapping[str, Optional[frozenset[int]]]
 
 
 @dataclass(frozen=True)
@@ -263,6 +274,8 @@ class LossTracker:
     incidents: dict[int, RelayIncident] = field(default_factory=dict)
     # адрес → (релей, уровень) → с какого момента потери держатся на уровне
     _above: dict[str, dict[tuple[int, int], float]] = field(default_factory=dict)
+    # О чём пишет автоотключение — на время одного evaluate()
+    _spoken: Spoken = field(default_factory=dict)
 
     def reset(self) -> None:
         self.episodes.clear()
@@ -271,9 +284,11 @@ class LossTracker:
 
     def evaluate(self, observations: dict[str, list[RelayReading]], policy: LossPolicy,
                  now: float, total_only: frozenset[str] = frozenset(),
-                 held: frozenset[str] = frozenset()) -> list[AlertEvent]:
+                 held: frozenset[str] = frozenset(), spoken: Optional[Spoken] = None) -> list[AlertEvent]:
         """total_only — адреса с галочкой «только полные потери» (total_only_targets),
-        held — адреса серверов, о недоступности которых уже сказано (held_targets)."""
+        held — адреса серверов, о недоступности которых уже сказано (held_targets),
+        spoken — адреса, о которых пишет сводка автоотключения (QuarantineRunner.spoken_targets)."""
+        self._spoken = spoken or {}
         total_policy = policy.total_only()
 
         def policy_for(target: str) -> LossPolicy:
@@ -325,7 +340,26 @@ class LossTracker:
                 return level
         return 0
 
+    def _declared_dead(self, target: str) -> bool:
+        return target in self._spoken and self._spoken[target] is None
+
+    def _auto_disable_tells(self, target: str, policy: LossPolicy, now: float) -> bool:
+        """Об адресе уже пишет сводка автоотключения: он объявлен неработающим либо каждый
+        релей, который теряет его всё удержание, в ней назван. Счёт по удержанию, а не по
+        нынешним потерям: всплеск на неназванном релее второго сообщения не даёт."""
+        if target not in self._spoken:
+            return False
+        named = self._spoken[target]
+        if named is None:
+            return True
+        return all(
+            relay_id in named for (relay_id, _), since in self._above.get(target, {}).items()
+            if now - since >= policy.sustained_sec
+        )
+
     def _worth_telling(self, target: str, watchers: int, policy: LossPolicy, now: float) -> bool:
+        if self._auto_disable_tells(target, policy, now):
+            return False
         if policy.scope is LossScope.ALL:
             return True
         needed = policy.top_level() if policy.scope is LossScope.DEAD else policy.first_level
@@ -350,6 +384,9 @@ class LossTracker:
                                             notified_at=now, blamed_relay_id=blamed, announced=told)
             return LossEvent(EventKind.NEW, target, level, relays, blamed, quiet=not told)
 
+        if self._declared_dead(target):
+            # Дальше об адресе пишет сводка автоотключения — и о возврате скажет она
+            episode.announced = False
         blamed = episode.blamed_relay_id
         if blamed is not None:
             if all(r.relay_id != blamed for r in relays):
@@ -373,11 +410,14 @@ class LossTracker:
         episode.last_data_at = now
 
         calm = all(r.reading.loss_pct < policy.recovery_bound() for r in relays)
-        if not held and not episode.announced and not calm and self._worth_telling(target, len(relays), policy, now):
-            # Узкий сбой стал общим либо уровень сообщений подняли: о начале ещё не писали.
-            # У придержанного адреса «стал общим» — это упавший сервер, о котором уже сказано
+        if level and not episode.announced and self._worth_telling(target, len(relays), policy, now):
+            # Узкий сбой стал общим, уровень сообщений подняли либо об адресе перестало писать
+            # автоотключение: о начале ещё не писали. Нужен релей, теряющий адрес всё удержание, —
+            # остаток потерь ниже порога новостью не делается. Уровень — нынешний: эпизод мог
+            # открыться при полных потерях, а остались частичные. У придержанного адреса уровня
+            # нет: «стал общим» там — упавший сервер, о котором уже сказано
             episode.announced = True
-            episode.level = max(episode.level, self._level(target, now, 0))
+            episode.level = self._level(target, now, 0)
             episode.calm_since = None
             episode.notified_at = now
             return LossEvent(EventKind.NEW, target, episode.level, relays, blamed)
@@ -428,9 +468,11 @@ class LossTracker:
             own_events = events_by_relay.get(relay_id, [])
             incident = self.incidents.get(relay_id)
             # События адресов проблемы наружу не выходят — их заменяет событие релея. Поэтому
-            # о проблеме пишется и тогда, когда писать положено хотя бы об одном её адресе
-            told = self._relay_worth_telling(len(targets), watched[relay_id], policy) or any(
-                self.episodes[target].announced for target in targets
+            # о проблеме пишется и тогда, когда писать положено хотя бы об одном её адресе.
+            # Проблема, каждый адрес которой уже назван сводкой автоотключения, — та же новость
+            told = not all(self._auto_disable_tells(target, policy, now) for target in targets) and (
+                self._relay_worth_telling(len(targets), watched[relay_id], policy)
+                or any(self.episodes[target].announced for target in targets)
             )
 
             if incident is None:

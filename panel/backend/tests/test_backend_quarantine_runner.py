@@ -15,6 +15,7 @@ import sys
 import unittest
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
+from typing import Callable
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -42,6 +43,8 @@ from app.services.backend_quarantine_runner import (  # noqa: E402
     pairs_select,
 )
 from app.services.backend_quarantine_settings import QuarantineSettings, parse_settings  # noqa: E402
+from app.services.loss_alerts import EventKind as LossEventKind  # noqa: E402
+from app.services.loss_alerts import LossPolicy, LossTracker, collect_observations  # noqa: E402
 from app.services.loss_registry import LossRegistry  # noqa: E402
 
 RELAY_ID = 10
@@ -894,6 +897,104 @@ class DeadAddressTests(RunnerTestCase):
         await self.cycle(advance=10)
         [event] = self.address_events
         self.assertEqual((event.failing, event.total), (1, 2))
+
+
+class SpokenTargetsTests(RunnerTestCase):
+    """О каких адресах сводка автоотключения пишет в Telegram: о них алерт о потерях молчит,
+    а обо всём, чего сводка не сказала, остаётся единственным сигналом."""
+
+    async def disable(self) -> None:
+        self.observe(("10.0.0.5", 0.0, 3))
+        await self.cycle()
+        await self.cycle(advance=WARMUP_SEC)
+
+    async def test_all_events_mode_names_the_relay_that_disabled_the_address(self):
+        await self.disable()
+        self.assertEqual(self.state(), PairState.DISABLED)
+        self.assertEqual(self.runner.spoken_targets(), {TARGET: frozenset({RELAY_ID})})
+
+    async def test_dead_only_mode_speaks_for_the_dead_address_whole(self):
+        self.runner.set_settings(settings(notify_scope="dead"))
+        await self.disable()
+        self.assertEqual(self.runner.spoken_targets(), {TARGET: None})
+
+    async def test_observe_mode_names_the_relay_that_would_disable(self):
+        self.runner.set_settings(settings("observe"))
+        await self.disable()
+        self.assertEqual(self.runner.spoken_targets(), {TARGET: frozenset({RELAY_ID})})
+
+    async def test_address_the_node_refused_to_disable_is_not_spoken_for(self):
+        # «Не удалось отключить» в Telegram не приходит
+        self.skip_reason = "last_server"
+        await self.disable()
+        self.assertEqual(self.state(), PairState.BLOCKED)
+        self.assertEqual(self.runner.spoken_targets(), {})
+
+    async def test_pair_on_the_reserve_address_is_not_named(self):
+        await self.disable()
+        pair = self.runner.tracker.pairs[(RELAY_ID, TARGET)]
+        pair.exit, pair.exit_active = "10.0.0.113", True
+        self.assertEqual(self.runner.spoken_targets(), {})
+
+    async def test_nothing_is_spoken_for_with_notifications_off(self):
+        self.runner.set_settings(settings(notify=False))
+        await self.disable()
+        self.assertEqual(self.runner.spoken_targets(), {})
+
+    async def test_nothing_is_spoken_for_once_auto_disable_is_switched_off(self):
+        await self.disable()
+        self.runner.set_settings(settings("off"))
+        self.assertEqual(self.runner.spoken_targets(), {})
+
+
+class LossAlertLinkTests(RunnerTestCase):
+    """Авария 2026-11-23 целиком, оба механизма настоящие: адреса сервера перестали отвечать
+    всем релеям и вернулись — один не везде. Раньше о ней писали и сводка автоотключения, и
+    алерт о потерях; со связкой в Telegram приходит только сводка."""
+
+    RELAYS = range(10, 16)
+    FIRST, SECOND = "10.0.0.5", "10.0.0.6"
+    LOSS_POLICY = LossPolicy(threshold=20.0, sustained_sec=300, calm_sec=900)
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        for relay_id in self.RELAYS:
+            self.storage.servers[relay_id] = relay(relay_id)
+        self.runner.set_settings(settings(notify_scope="dead"))
+        self.linked, self.separate = LossTracker(), LossTracker()
+        self.told: dict[str, list] = {"linked": [], "separate": []}
+
+    async def minutes(self, count: int, losses: Callable[[int], dict[str, float]]) -> None:
+        """Столько минут каждый релей видит losses(релей); алерт проверяется, как в ServerAlerter."""
+        for _ in range(count):
+            for relay_id in self.RELAYS:
+                self.observe(*((ip, loss, 0) for ip, loss in losses(relay_id).items()), server_id=relay_id)
+            await self.cycle(advance=60)
+            observations = collect_observations(
+                self.registry.fresh(), set(), self.registry.target_rules(), self.runner.tracker.reserve_pairs(),
+            )
+            for name, tracker, spoken in (("linked", self.linked, self.runner.spoken_targets()),
+                                          ("separate", self.separate, None)):
+                events = tracker.evaluate(observations, self.LOSS_POLICY, self.clock.now, spoken=spoken)
+                self.told[name] += [(event.kind, event.target) for event in events if not event.quiet]
+
+    async def test_one_outage_is_told_once_by_the_summary(self):
+        first, second = f"{self.FIRST}:443", f"{self.SECOND}:443"
+        await self.minutes(20, lambda relay_id: {self.FIRST: 100.0, self.SECOND: 100.0})
+        # Первый адрес вернулся на всех релеях, второй — на четырёх из шести
+        await self.minutes(40, lambda relay_id: {self.FIRST: 0.0, self.SECOND: 100.0 if relay_id < 12 else 0.0})
+        await self.minutes(40, lambda relay_id: {self.FIRST: 0.0, self.SECOND: 0.0})
+
+        self.assertEqual(
+            sorted((event.kind.value, event.target, event.failing, event.total) for event in self.address_events),
+            [("alive", first, 0, 6), ("alive", second, 2, 6), ("dead", first, 6, 6), ("dead", second, 6, 6)],
+        )
+        self.assertEqual(self.told["linked"], [])
+        self.assertEqual(self.told["separate"], [
+            (LossEventKind.NEW, first), (LossEventKind.NEW, second),
+            (LossEventKind.RECOVERED, first), (LossEventKind.RECOVERED, second),
+        ])
+        self.assertEqual((self.linked.episodes, self.runner.spoken_targets()), ({}, {}))
 
 
 class DigestClockTests(RunnerTestCase):

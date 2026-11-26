@@ -11,6 +11,9 @@ Telegram: адрес, упавший на шести релеях, даёт ше
 связь, из знаменателя не выпадает — иначе «2 из 10» становилось бы «2 из 2».
 Перезапуск панели — тот же перебой связи, поэтому держатели адресов, по которым
 уже есть отключения, хранятся вместе с записями об умерших.
+
+Об адресе, о котором сводка сказала «не работает» и ещё не досказала (`spoken()`),
+алерт о потерях в Telegram молчит: одна авария — одно сообщение.
 """
 
 from dataclasses import dataclass, field, replace
@@ -80,6 +83,9 @@ class DeadTracker:
     _suspects: set[str] = field(default_factory=set)
     # Ноды, объявленные умершими целиком
     _dead_nodes: set[str] = field(default_factory=set)
+    # Адрес, объявленный ожившим не на всех релеях → релеи, которые тогда держали его отключённым
+    # и держат до сих пор: сводка сказала «снова работает, отключён на 4 из 10» — эти четыре названы
+    _partly_back: dict[str, frozenset[int]] = field(default_factory=dict)
 
     def observe(self, pairs: Iterable[Pair], voters: Mapping[str, set[int]], owners: Mapping[str, str],
                 mode: Mode, share_pct: int, hold_sec: float, now: float, quiet: bool = False) -> list[Event]:
@@ -89,6 +95,7 @@ class DeadTracker:
         self._remember_holders(voters, now)
         failing = _failing(pairs, mode)
         self._suspects = set(failing)
+        self._partly_back = self._still_held(failing)
         if quiet:
             return []
         observe = mode is Mode.OBSERVE
@@ -118,6 +125,10 @@ class DeadTracker:
             if entry.below_since is None:
                 entry.below_since = now
             if now - entry.below_since >= hold_sec:
+                # Сначала запись об оставшихся релеях, потом снятие «умер»: spoken() не должен
+                # застать адрес ни там, ни там
+                if failing_relays:
+                    self._partly_back[target] = frozenset(failing_relays)
                 del self.dead[target]
                 revived.append(Event(
                     EventKind.ALIVE, entry.relay_id, entry.relay_name, target,
@@ -131,6 +142,17 @@ class DeadTracker:
         self.dead.clear()
         self._dead_nodes.clear()
         self._suspects.clear()
+        self._partly_back = {}
+
+    def spoken(self) -> dict[str, Optional[frozenset[int]]]:
+        """О каких адресах сводка уже говорит: None — объявлен неработающим целиком, набор —
+        релеи, на которых он остался отключённым после «снова работает». Алерт о потерях
+        о сказанном молчит (loss_alerts). Читается из другого потока, пока идёт observe():
+        снимки списком, умершие первыми — оживающий адрес переходит из них в частичные."""
+        dead = list(self.dead)
+        spoken: dict[str, Optional[frozenset[int]]] = dict(list(self._partly_back.items()))
+        spoken.update(dict.fromkeys(dead))
+        return spoken
 
     def stored(self) -> dict[str, dict]:
         """Что должно пережить перезапуск панели: умершие адреса и держатели всех адресов,
@@ -145,12 +167,15 @@ class DeadTracker:
                     "node": entry.with_node,
                 },
             }
+            if target in self._partly_back:
+                rows[target]["partly_back"] = sorted(self._partly_back[target])
         return rows
 
     def restore(self, rows: Mapping[str, dict], now: float) -> None:
         """Держатели поднимаются как только что голосовавшие: помнятся ещё час, за который
         релеи успевают ответить заново. Нечитаемая запись пропускается."""
         self.dead, self._holders, self._suspects, self._dead_nodes = {}, {}, set(), set()
+        self._partly_back = {}
         for target, row in rows.items():
             try:
                 holders = {int(relay_id): now for relay_id in row["holders"]}
@@ -159,15 +184,28 @@ class DeadTracker:
                     int(dead["relay_id"]), str(dead["relay_name"]),
                     str(dead["owner"]) if dead.get("owner") else None, bool(dead.get("node")),
                 )
+                partly_back = frozenset(int(relay_id) for relay_id in row.get("partly_back") or ())
             except (AttributeError, KeyError, TypeError, ValueError):
                 continue
             if holders:
                 self._holders[target] = holders
             self._suspects.add(target)
+            if partly_back:
+                self._partly_back[target] = partly_back
             if entry is not None:
                 self.dead[target] = entry
                 if entry.with_node and entry.owner:
                     self._dead_nodes.add(entry.owner)
+
+    def _still_held(self, failing: Mapping[str, list[Pair]]) -> dict[str, frozenset[int]]:
+        """Названные сводкой релеи, которые адрес так и не вернули; вернули все — о нём
+        досказано. Новый словарь, а не правка на месте: spoken() читают из другого потока."""
+        held: dict[str, frozenset[int]] = {}
+        for target, named in self._partly_back.items():
+            left = named & {pair.relay_id for pair in failing.get(target, ())}
+            if left:
+                held[target] = left
+        return held
 
     def _remember_holders(self, voters: Mapping[str, set[int]], now: float) -> None:
         for target, relays in voters.items():
@@ -186,6 +224,7 @@ class DeadTracker:
         first = min(bad, key=lambda pair: (pair.relay_name, pair.relay_id))
         entry = DeadEntry(first.relay_id, first.relay_name, self._owners.get(_ip(target)))
         self.dead[target] = entry
+        self._partly_back.pop(target, None)
         reasons = {pair.reason_kind for pair in bad}
         return Event(
             EventKind.DEAD, entry.relay_id, entry.relay_name, target, failing=failing, total=total,
