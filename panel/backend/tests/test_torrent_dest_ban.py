@@ -28,6 +28,7 @@ try:
         dest_ban_unsupported_server_ids,
         destinations_digest,
         forbidden_server_ids,
+        is_sendable_destination,
         node_supports_dest_ban,
         plan_relays,
     )
@@ -165,6 +166,20 @@ class GateAndDigestTest(unittest.TestCase):
         self.assertEqual(destinations_digest(["10.0.0.1", "10.0.0.2"]), destinations_digest(["10.0.0.1", "10.0.0.2"]))
         self.assertNotEqual(destinations_digest(["10.0.0.1"]), destinations_digest(["10.0.0.1", "10.0.0.2"]))
         self.assertNotEqual(destinations_digest([]), destinations_digest([""]))
+
+
+class SendableDestinationTest(unittest.TestCase):
+    """Зеркало проверки ноды: адрес, который она отклонит, отклонил бы весь список разом."""
+
+    def test_addresses_the_node_accepts(self):
+        for address in ("10.0.0.1", "2001:db8::1", "node_1.example.com", "node1.example.com.", "Node.Example.com"):
+            with self.subTest(address=address):
+                self.assertTrue(is_sendable_destination(address))
+
+    def test_addresses_the_node_would_reject(self):
+        for address in ("", "пример.рф", "has space", "a" * 254, "semi;colon"):
+            with self.subTest(address=address):
+                self.assertFalse(is_sendable_destination(address))
 
 
 class UnsupportedRelaysTest(unittest.TestCase):

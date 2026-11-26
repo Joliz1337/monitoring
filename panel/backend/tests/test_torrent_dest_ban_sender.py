@@ -154,6 +154,29 @@ class SyncTests(SenderFixture):
         self.assertIn("node-14", logs.output[0])
         self.assertEqual([relay_id for relay_id, _ in self.posts], [10])
 
+    def test_outdated_relays_are_named_once_and_only_while_the_ban_is_on(self):
+        self.servers.append(server(14, profile=7, version="10.36.2"))
+        self.settings.dest_ban_enabled = False
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.sync()
+        self.settings.dest_ban_enabled = True
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            self.sync()
+            self.owners["10.0.0.3"] = IpOwner(1, "node-1")
+            self.sync()
+        self.assertEqual(len(logs.records), 1)
+
+    def test_address_the_node_would_reject_is_left_out_and_named_once(self):
+        # Нода отклоняет запрос целиком из-за одного адреса: такой адрес не должен снять запрет со всех релеев
+        self.owners["пример.рф"] = IpOwner(1, "node-1")
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            self.sync()
+            self.owners["10.0.0.3"] = IpOwner(1, "node-1")
+            self.sync()
+        self.assertEqual(self.posts[0], (10, SYNC))
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("пример.рф", logs.output[0])
+
     def test_inactive_enforcer_is_logged_once_with_the_relay_name(self):
         self.outcomes = {10: (200, OLD_HAPROXY)}
         with self.assertLogs(LOGGER, level="WARNING") as logs:
@@ -169,7 +192,15 @@ class CatchTests(SenderFixture):
     def test_catch_carries_ips_timeout_and_the_full_list(self):
         result = self.catch(["203.0.113.5"])
         self.assertEqual(self.posts, [(10, {"ips": ["203.0.113.5"], "destinations": ["10.0.0.1", "10.0.0.10"], "timeout": 1800})])
-        self.assertEqual(result, RelaySend(sent=1, succeeded=1))
+        self.assertEqual(result, RelaySend(sent=1, succeeded=1, applied=1))
+
+    def test_relay_where_the_ban_changed_nothing_is_not_counted_as_applied(self):
+        # Ответил 200, но запрет не действует или смешанных правил нет: поимка на этом релее ничего не сделала
+        for body in (OLD_HAPROXY, {"success": True, "enforcers": [{"name": "haproxy", "active": True, "rules": 0}]}, None):
+            with self.subTest(body=body):
+                self.outcomes = {10: (200, body)}
+                with self.assertLogs(LOGGER, level="WARNING") if body is OLD_HAPROXY else self.assertNoLogs(LOGGER):
+                    self.assertEqual(self.catch(["203.0.113.5"]), RelaySend(sent=1, succeeded=1, applied=0))
 
     def test_catch_counts_as_the_list_being_pushed(self):
         self.catch(["203.0.113.5"])
@@ -237,7 +268,7 @@ class BlockerCycleTests(unittest.TestCase):
         self.service = torrent_blocker.TorrentBlockerService()
         self.sender = SimpleNamespace(
             sync_if_changed=mock.AsyncMock(),
-            send_catch=mock.AsyncMock(return_value=RelaySend(sent=2, succeeded=1)),
+            send_catch=mock.AsyncMock(return_value=RelaySend(sent=2, succeeded=1, applied=1)),
         )
         patcher = mock.patch.object(torrent_blocker, "get_dest_ban_sender", lambda: self.sender)
         patcher.start()
@@ -300,6 +331,15 @@ class BlockerCycleTests(unittest.TestCase):
         self.assertEqual((status, message), ("success", "Banned 1 IPs on 0/0 nodes; dest-ban relays 1/2"))
         self.service._record_bans.assert_awaited_once()
         api.truncate_torrent_blocker_reports.assert_awaited_once()
+
+    def test_relay_that_changed_nothing_does_not_clear_the_reports(self):
+        # Ноды с баном не ответили, а релеи приняли запрос, но запрет на них ничего не изменил:
+        # стёртые отчёты Remnawave уже не дали бы повторить бан на нодах
+        self.sender.send_catch.return_value = RelaySend(sent=2, succeeded=2, applied=0)
+        (status, message, _reports, _banned), api = self.run_cycle({})
+        self.assertEqual((status, message), ("error", "Banned 1 IPs on 0/0 nodes; dest-ban relays 2/2"))
+        self.service._record_bans.assert_not_awaited()
+        api.truncate_torrent_blocker_reports.assert_not_awaited()
 
     def test_failed_relay_send_does_not_lose_the_node_bans(self):
         self.sender.send_catch.side_effect = RuntimeError("boom")

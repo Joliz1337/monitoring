@@ -30,6 +30,7 @@ from app.services.torrent_dest_ban import (
     RelayPlan,
     destinations_digest,
     forbidden_server_ids,
+    is_sendable_destination,
     plan_relays,
 )
 
@@ -43,10 +44,6 @@ SEND_TIMEOUT_SECONDS = 20.0
 PUSH_CONCURRENCY = 30
 QUEUE_REASON = "torrent destination ban list"
 
-# id релея → ошибка; None — релей список принял
-SendResults = dict[int, Optional[str]]
-
-
 @dataclass(frozen=True)
 class Inputs:
     settings: Optional[TorrentBlockerSettings]
@@ -56,20 +53,45 @@ class Inputs:
 
 
 @dataclass(frozen=True)
+class RelayAnswer:
+    # None — релей запрос принял
+    error: Optional[str] = None
+    applied: bool = False
+
+
+# id релея → чем кончился запрос к нему
+SendResults = dict[int, RelayAnswer]
+
+
+@dataclass(frozen=True)
 class RelaySend:
     sent: int = 0
     succeeded: int = 0
+    # Релеи, где запрет действует и нашлось хотя бы одно смешанное правило. Только они делают
+    # поимку применённой: релей, ответивший 200, мог ничего не изменить
+    applied: int = 0
+
+
+def _enforcers(body: Any) -> list[dict]:
+    enforcers = body.get("enforcers") if isinstance(body, dict) else None
+    if not isinstance(enforcers, list):
+        return []
+    return [enforcer for enforcer in enforcers if isinstance(enforcer, dict)]
 
 
 def inactive_reason(body: Any) -> Optional[str]:
     """Почему запрет на релее не действует, по ответу ноды; None — действует или ответ не разобрать."""
-    enforcers = body.get("enforcers") if isinstance(body, dict) else None
-    if not isinstance(enforcers, list):
-        return None
-    for enforcer in enforcers:
-        if isinstance(enforcer, dict) and enforcer.get("active") is False:
+    for enforcer in _enforcers(body):
+        if enforcer.get("active") is False:
             return str(enforcer.get("reason") or "inactive")
     return None
+
+
+def ban_applied(body: Any) -> bool:
+    return any(
+        enforcer.get("active") is True and isinstance(enforcer.get("rules"), int) and enforcer["rules"] > 0
+        for enforcer in _enforcers(body)
+    )
 
 
 class DestBanSender:
@@ -79,8 +101,10 @@ class DestBanSender:
         # Сверка из цикла и после сохранения настроек не должны разослать один список дважды
         self._sync_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
-        # Релей → причина, о которой уже писали: иначе предупреждение шло бы с каждой поимкой
+        # О чём уже писали в журнал: иначе одно и то же предупреждение шло бы с каждой рассылкой
         self._inactive_logged: dict[int, str] = {}
+        self._outdated_logged: tuple[str, ...] = ()
+        self._unsendable_logged: frozenset[str] = frozenset()
 
     async def destinations(self) -> list[str]:
         """Адреса запрещённых серверов; пусто, если блокировщик или запрет назначений выключены."""
@@ -89,7 +113,10 @@ class DestBanSender:
         if settings is None or not settings.enabled or not settings.dest_ban_enabled:
             return []
         forbidden = forbidden_server_ids(inputs.servers, BanScope.from_settings(settings))
-        return self._memory.addresses(inputs.owners, forbidden)
+        addresses = self._memory.addresses(inputs.owners, forbidden)
+        sendable = [address for address in addresses if is_sendable_destination(address)]
+        self._note_unsendable(frozenset(addresses) - frozenset(sendable))
+        return sendable
 
     async def sync_if_changed(self) -> None:
         async with self._sync_lock:
@@ -98,11 +125,7 @@ class DestBanSender:
             if digest == self._pushed_digest:
                 return
             plan = await self._plan()
-            if plan.outdated:
-                logger.warning(
-                    "Torrent blocker: destination ban is skipped on relay(s) with a node older than %s: %s",
-                    MIN_NODE_VERSION_DEST_BAN, ", ".join(plan.outdated),
-                )
+            self._note_outdated(plan.outdated if addresses else [])
             results = await self._send(
                 plan.targets, [], SYNC_TIMEOUT_SECONDS, addresses, asyncio.Semaphore(PUSH_CONCURRENCY),
             )
@@ -111,7 +134,8 @@ class DestBanSender:
             await self._queue_undelivered(plan, results)
             logger.info(
                 "Torrent blocker: destination list of %d address(es) sent to %d relay(s), %d failed, %d offline",
-                len(addresses), len(results), sum(1 for error in results.values() if error), len(plan.offline),
+                len(addresses), len(results), sum(1 for answer in results.values() if answer.error),
+                len(plan.offline),
             )
 
     def schedule_sync(self) -> None:
@@ -127,9 +151,13 @@ class DestBanSender:
         results = await self._send(plan.targets, ips, ban_seconds, addresses, sem)
         self._pushed_digest = destinations_digest(addresses)
         await self._queue_undelivered(plan, results)
-        return RelaySend(sent=len(results), succeeded=sum(1 for error in results.values() if error is None))
+        return RelaySend(
+            sent=len(results),
+            succeeded=sum(1 for answer in results.values() if answer.error is None),
+            applied=sum(1 for answer in results.values() if answer.applied),
+        )
 
-    async def push_to_servers(self, server_ids: list[int]) -> SendResults:
+    async def push_to_servers(self, server_ids: list[int]) -> dict[int, Optional[str]]:
         """Обработчик очереди: шлёт список, актуальный сейчас, а не на момент записи долга."""
         addresses = await self.destinations()
         relays = await self._read_relays(server_ids)
@@ -138,7 +166,7 @@ class DestBanSender:
         results = await self._send(
             plan.targets + plan.offline, [], SYNC_TIMEOUT_SECONDS, addresses, asyncio.Semaphore(PUSH_CONCURRENCY),
         )
-        return {server_id: results.get(server_id) for server_id in server_ids}
+        return {server_id: results[server_id].error if server_id in results else None for server_id in server_ids}
 
     async def _sync_logged(self) -> None:
         try:
@@ -155,19 +183,36 @@ class DestBanSender:
     ) -> SendResults:
         payload = {"ips": ips, "destinations": addresses, "timeout": timeout}
 
-        async def send_one(relay) -> Optional[str]:
+        async def send_one(relay) -> RelayAnswer:
             async with sem:
                 try:
                     status, body = await self._post(relay, payload)
                 except Exception as e:
-                    return str(e) or type(e).__name__
+                    return RelayAnswer(error=str(e) or type(e).__name__)
             if status != 200:
-                return f"HTTP {status}"
+                return RelayAnswer(error=f"HTTP {status}")
             self._note_inactive(relay, inactive_reason(body))
-            return None
+            return RelayAnswer(applied=ban_applied(body))
 
-        errors = await asyncio.gather(*[send_one(relay) for relay in relays])
-        return {relay.id: error for relay, error in zip(relays, errors)}
+        answers = await asyncio.gather(*[send_one(relay) for relay in relays])
+        return {relay.id: answer for relay, answer in zip(relays, answers)}
+
+    def _note_outdated(self, names: list[str]) -> None:
+        outdated = tuple(sorted(names))
+        if outdated and outdated != self._outdated_logged:
+            logger.warning(
+                "Torrent blocker: destination ban is skipped on relay(s) with a node older than %s: %s",
+                MIN_NODE_VERSION_DEST_BAN, ", ".join(outdated),
+            )
+        self._outdated_logged = outdated
+
+    def _note_unsendable(self, addresses: frozenset[str]) -> None:
+        if addresses and addresses != self._unsendable_logged:
+            logger.warning(
+                "Torrent blocker: server address(es) the nodes do not accept are left out of the destination "
+                "ban list, so those servers count as allowed: %s", ", ".join(sorted(addresses)),
+            )
+        self._unsendable_logged = addresses
 
     def _note_inactive(self, relay, reason: Optional[str]) -> None:
         if reason is None:
@@ -180,7 +225,7 @@ class DestBanSender:
 
     async def _queue_undelivered(self, plan: RelayPlan, results: SendResults) -> None:
         undelivered = [relay.id for relay in plan.offline]
-        undelivered += [relay_id for relay_id, error in results.items() if error is not None]
+        undelivered += [relay_id for relay_id, answer in results.items() if answer.error is not None]
         if undelivered:
             await enqueue(undelivered, KIND_TORRENT_DEST_BAN, QUEUE_REASON)
 

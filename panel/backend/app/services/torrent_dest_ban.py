@@ -9,6 +9,8 @@
 """
 
 import hashlib
+import ipaddress
+import re
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -28,6 +30,18 @@ MIN_NODE_VERSION_DEST_BAN = "10.36.3"
 # Адрес за NAT или плавающий IP может на время пропасть из метрик ноды. Без памяти список
 # у релеев менялся бы туда и обратно, а каждая смена состава серверов — работа для HAProxy
 ADDRESS_MEMORY_SECONDS = 86400
+_HOSTNAME = re.compile(r"[A-Za-z0-9._-]{1,253}")
+
+
+def is_sendable_destination(address: str) -> bool:
+    """Примет ли нода такой адрес в списке. Зеркало её проверки: нода отклоняет запрос целиком,
+    и один адрес, который ей не подходит, снял бы запрет со всех релеев сразу."""
+    host = address.strip().removesuffix(".")
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return _HOSTNAME.fullmatch(host) is not None
 
 
 def node_supports_dest_ban(node_version: Optional[str]) -> bool:

@@ -25,6 +25,8 @@ That is what the «Keep caught clients off servers where torrents are forbidden�
 
 A server counts as forbidden when the blocker bans the whole IP on it according to «Where to ban». Nothing has to be marked by hand: the relay compares the server addresses in the balancer with the addresses of the panel's servers. A rule where every server is forbidden, or every server is allowed, is left alone — for the first case port bans remain.
 
+When the switch is turned on, every relay with a mixed balancer reloads HAProxy once; connections are not dropped by that. Addresses from the node's allowlist (other nodes, the panel) are never treated as caught.
+
 It works on relays with HAProxy; DNAT forwards are not covered yet. It requires node 10.36.3 and HAProxy 2.8 or newer. Relays on an older node are named under the switch.
 
 Where it does not work:

@@ -394,7 +394,9 @@ class TorrentBlockerService:
 
                 successful = sum(1 for r in node_results.values() if r.get("success"))
                 failed = len(node_results) - successful
-                applied = successful > 0 or relays.succeeded > 0
+                # Релей идёт в счёт, только если запрет на нём что-то изменил: иначе при молчащих нодах
+                # отчёты Remnawave стёрлись бы, а бан на нодах уже нечем было бы повторить
+                applied = successful > 0 or relays.applied > 0
 
                 if applied:
                     await self._record_bans(ips, ban_seconds)
