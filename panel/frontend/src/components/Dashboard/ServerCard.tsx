@@ -14,6 +14,7 @@ import {
   AlertTriangle,
   ShieldCheck,
   ShieldAlert,
+  Split,
   ArrowDownToLine,
   ArrowUpFromLine,
   PowerOff,
@@ -418,6 +419,18 @@ function ServerCardView({
                 </div>
               </Tooltip>
             )}
+            {server.reserve_link && (
+              // Только значок: подпись рядом со статусом вытесняла бы имя сервера на вторую строку
+              <Tooltip label={t('reserve_link.badge_hint', { address: server.reserve_link.address })}>
+                <div
+                  role="img"
+                  aria-label={t('reserve_link.badge')}
+                  className="flex items-center p-1 rounded bg-warning/15 border border-warning/25 text-warning"
+                >
+                  <Split className="w-3.5 h-3.5" />
+                </div>
+              </Tooltip>
+            )}
             <StatusBadge status={server.status} />
           </div>
         </div>
@@ -588,6 +601,7 @@ export function areServerCardPropsEqual(prevProps: ServerCardProps, nextProps: S
   if (a.error_code !== b.error_code) return false
   if (a.is_active !== b.is_active) return false
   if (a.antiddos_emergency_mode !== b.antiddos_emergency_mode) return false
+  if (a.reserve_link?.address !== b.reserve_link?.address) return false
   if (prevProps.compact !== nextProps.compact) return false
   if (prevProps.detailLevel !== nextProps.detailLevel) return false
   if (prevProps.index !== nextProps.index) return false

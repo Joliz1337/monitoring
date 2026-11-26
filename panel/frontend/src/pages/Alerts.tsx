@@ -172,6 +172,8 @@ export default function Alerts() {
       cpu_spike: t('alerts.type_cpu_spike'),
       steal_high: t('alerts.type_steal_high'),
       steal_recovered: t('alerts.type_steal_recovered'),
+      reserve_link: t('alerts.type_reserve_link'),
+      reserve_link_over: t('alerts.type_reserve_link_over'),
       ram_critical: t('alerts.type_ram_critical'),
       ram_spike: t('alerts.type_ram_spike'),
       network_spike: t('alerts.type_network_spike'),
@@ -663,6 +665,8 @@ export default function Alerts() {
               <option value="cpu_spike">{t('alerts.type_cpu_spike')}</option>
               <option value="steal_high">{t('alerts.type_steal_high')}</option>
               <option value="steal_recovered">{t('alerts.type_steal_recovered')}</option>
+              <option value="reserve_link">{t('alerts.type_reserve_link')}</option>
+              <option value="reserve_link_over">{t('alerts.type_reserve_link_over')}</option>
               <option value="ram_critical">{t('alerts.type_ram_critical')}</option>
               <option value="ram_spike">{t('alerts.type_ram_spike')}</option>
               <option value="network_spike">{t('alerts.type_network_spike')}</option>

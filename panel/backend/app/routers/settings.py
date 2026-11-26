@@ -11,6 +11,7 @@ from app.database import SECRET_SETTING_KEYS, get_db
 from app.models import PanelSettings
 from app.auth import verify_auth
 from app.services import update_channel
+from app.services.node_link import RESERVE_LINK_SETTING, get_node_links
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
@@ -61,6 +62,9 @@ DEFAULT_SETTINGS = {
     "chart_peaks": "true",
     "chart_mode_overrides": "",
     LIVE_VALUES_KEY: "instant",
+    # Связь с нодой через её запасной адрес, пока основной молчит. Выключено по
+    # умолчанию: панель начинает ходить на адреса, которых оператор в URL не вписывал.
+    RESERVE_LINK_SETTING: "false",
 }
 
 
@@ -149,6 +153,11 @@ async def update_setting(
     if key == CPU_AFFINITY_KEY:
         from app.services.cpu_affinity_sync import push_to_all_nodes
         asyncio.ensure_future(push_to_all_nodes(data.value.lower() == "true"))
+
+    if key == RESERVE_LINK_SETTING:
+        # Сборщик перечитывает настройки раз в полминуты; выключение должно
+        # вернуть связь на адреса из URL сразу
+        get_node_links().set_enabled(data.value == "true")
 
     return {"success": True, "key": key, "value": data.value}
 

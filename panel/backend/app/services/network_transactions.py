@@ -37,6 +37,7 @@ from app.services.http_client import (
     new_node_probe_client,
     node_auth_headers,
 )
+from app.services.node_link import get_node_links
 from app.services.net_utils import host_to_ip
 from app.services.network_addresses import AddressFamily, AddressSpec
 from app.services.reserved_ports_sync import _version_tuple
@@ -475,8 +476,9 @@ async def send_nic_routing(server: Server, enabled: bool) -> dict:
 
 
 async def access_address(server: Server) -> Optional[str]:
-    """Адрес, по которому панель ходит на ноду: его нельзя ни удалить, ни снять."""
-    return await host_to_ip(node_host(server.url) or "")
+    """Адрес, по которому панель ходит на ноду: его нельзя ни удалить, ни снять.
+    Пока основной молчит, это запасной адрес связи — на нём держится управление."""
+    return get_node_links().host_of(server.id) or await host_to_ip(node_host(server.url) or "")
 
 
 async def resolve_protected_ip(server: Server) -> str:

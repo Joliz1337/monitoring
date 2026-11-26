@@ -23,6 +23,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.database import async_session_maker
 from app.models import Server
 from app.services.http_client import parse_proxy_input, sanitize_proxy
+from app.services.node_link import get_node_links
 
 logger = logging.getLogger(__name__)
 
@@ -203,7 +204,11 @@ def resolve_ssh_target(
     else:
         source, login = saved.login_level, saved.login
 
-    host = (ssh_host or server.ssh_host or host_from_url(server.url)).strip()
+    # Без своего SSH-хоста ходим туда же, куда панель ходит к ноде: пока её основной
+    # адрес молчит, это запасной адрес связи — если он стоит на карте самой машины.
+    # Машина та же, закреплённый ключ хоста годится
+    link_host = get_node_links().ssh_host_of(server.id)
+    host = (ssh_host or server.ssh_host or link_host or host_from_url(server.url)).strip()
     user = (ssh_user or login.user or DEFAULT_SSH_USER).strip()
 
     if not host:

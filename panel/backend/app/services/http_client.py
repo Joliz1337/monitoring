@@ -17,6 +17,8 @@ from urllib.parse import quote, urlsplit
 import aiohttp
 import httpx
 
+from app.services.node_link import get_node_links
+
 if TYPE_CHECKING:
     from app.models import Server
     from app.services.pki import PKIKeygenData
@@ -147,6 +149,41 @@ def _proxy_raw_to_url(raw: str) -> str:
     return f"socks5://{quote(login, safe='')}:{quote(password or '', safe='')}@{host}:{port}"
 
 
+# Расширение запроса httpx: запрос идёт ровно по названному адресу, мимо запасного
+# адреса связи, — так проверяются основной адрес ноды и её запасные адреса
+EXACT_ADDRESS = "exact_address"
+
+
+class _NodeTransport(httpx.AsyncHTTPTransport):
+    """Транспорт клиентов нод на mTLS: запрос к ноде, связь с которой идёт через
+    запасной адрес, уходит на него (services/node_link).
+
+    Подмена здесь, а не в вызывающем коде: тот в полусотне мест собирает адрес из
+    URL сервера и о запасном адресе не знает. Имя в сертификате ноды не сверяется
+    (ноду удостоверяет подпись CA), поэтому другой адрес рукопожатию не мешает."""
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        exact = request.extensions.get(EXACT_ADDRESS)
+        reserve = None if exact else get_node_links().redirect(request.url)
+        if reserve is None:
+            return await super().handle_async_request(request)
+        own = request.url
+        request.url = reserve
+        try:
+            return await super().handle_async_request(request)
+        finally:
+            # В логах и ошибках вызывающего кода остаётся адрес из URL сервера
+            request.url = own
+
+
+def _node_transport(*, mtls: bool, **options) -> httpx.AsyncHTTPTransport:
+    """Транспорт клиента ноды. Подмена адреса — только нодам на mTLS: сертификат
+    legacy-ноды не проверяется, и её ключ API ушёл бы на адрес, подтверждённый
+    для другой записи сервера с тем же URL."""
+    transport_class = _NodeTransport if mtls else httpx.AsyncHTTPTransport
+    return transport_class(http2=False, trust_env=False, **options)
+
+
 def _get_proxy_client(raw: str, *, mtls: bool, apply: bool) -> httpx.AsyncClient:
     """Клиент через SOCKS5-прокси. Синхронная функция без await между get/set —
     в одном event loop гонки на кэше невозможны."""
@@ -159,12 +196,14 @@ def _get_proxy_client(raw: str, *, mtls: bool, apply: bool) -> httpx.AsyncClient
         raise RuntimeError("mTLS context is not initialized — PKI keygen missing at startup")
 
     client = httpx.AsyncClient(
-        proxy=_proxy_raw_to_url(raw),
-        verify=_mtls_ctx if mtls else False,
+        transport=_node_transport(
+            mtls=mtls,
+            proxy=_proxy_raw_to_url(raw),
+            verify=_mtls_ctx if mtls else False,
+            limits=_PROXY_APPLY_LIMITS if apply else _PROXY_LIMITS,
+        ),
         timeout=_APPLY_TIMEOUT if apply else _NODE_TIMEOUT,
-        limits=_PROXY_APPLY_LIMITS if apply else _PROXY_LIMITS,
         follow_redirects=False,
-        http2=False,
         trust_env=False,
     )
     _proxy_clients[key] = client
@@ -227,13 +266,15 @@ def _node_origin(url: str) -> str:
     return f"{parts.scheme}://{parts.hostname}:{port or ''}"
 
 
-def _new_node_client(ctx: ssl.SSLContext, *, apply: bool) -> httpx.AsyncClient:
+def _new_node_client(ctx: ssl.SSLContext, *, apply: bool, mtls: bool) -> httpx.AsyncClient:
     return httpx.AsyncClient(
-        verify=ctx,
+        transport=_node_transport(
+            mtls=mtls,
+            verify=ctx,
+            limits=_NODE_APPLY_LIMITS if apply else _NODE_LIMITS,
+        ),
         timeout=_APPLY_TIMEOUT if apply else _NODE_TIMEOUT,
-        limits=_NODE_APPLY_LIMITS if apply else _NODE_LIMITS,
         follow_redirects=False,
-        http2=False,
         trust_env=False,
     )
 
@@ -286,7 +327,7 @@ def _direct_node_client(server: "Server", *, apply: bool) -> httpx.AsyncClient:
     key = (_node_origin(server.url), mtls, apply)
     entry = _node_clients.get(key)
     if entry is None:
-        entry = _NodeClient(_new_node_client(ctx, apply=apply), now)
+        entry = _NodeClient(_new_node_client(ctx, apply=apply, mtls=mtls), now)
         _node_clients[key] = entry
     entry.last_used = now
     return entry.client
@@ -391,12 +432,14 @@ def new_node_probe_client(server: "Server") -> httpx.AsyncClient:
         raise RuntimeError("mTLS context is not initialized — PKI keygen missing at startup")
     proxy_raw = getattr(server, "proxy_url", None)
     return httpx.AsyncClient(
-        proxy=_proxy_raw_to_url(proxy_raw) if proxy_raw else None,
-        verify=_mtls_ctx if mtls else False,
+        transport=_node_transport(
+            mtls=mtls,
+            proxy=_proxy_raw_to_url(proxy_raw) if proxy_raw else None,
+            verify=_mtls_ctx if mtls else False,
+            limits=httpx.Limits(max_connections=1, max_keepalive_connections=0),
+        ),
         timeout=_NODE_TIMEOUT,
-        limits=httpx.Limits(max_connections=1, max_keepalive_connections=0),
         follow_redirects=False,
-        http2=False,
         trust_env=False,
     )
 

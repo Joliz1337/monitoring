@@ -32,6 +32,15 @@ from app.services.server_card_metrics import card_metrics
 from app.services.server_status import get_offline_threshold, resolve_status
 from app.services.time_sync import get_time_sync_service
 from app.services.net_utils import resolve_panel_ip
+from app.services.node_link import (
+    LinkState,
+    clean_link_addresses,
+    get_node_links,
+    link_candidates,
+    own_answer,
+    parse_link_addresses,
+    resolve_primary_ip,
+)
 from app.services.pki import build_installer_token
 from app.services.migration import (
     classify_server,
@@ -231,6 +240,7 @@ class ServerUpdate(BaseModel):
     folder: Optional[str] = None
     proxy_url: Optional[str] = None
     note: Optional[str] = None
+    reserve_link_addresses: Optional[str] = None
 
     @field_validator('url')
     @classmethod
@@ -243,6 +253,11 @@ class ServerUpdate(BaseModel):
     @classmethod
     def validate_proxy(cls, v: str | None) -> str | None:
         return validate_proxy_input(v)
+
+    @field_validator('reserve_link_addresses')
+    @classmethod
+    def validate_reserve_link_addresses(cls, v: str | None) -> str | None:
+        return clean_link_addresses(v)
 
     @field_validator('note')
     @classmethod
@@ -375,6 +390,12 @@ async def list_servers(
     )
 
 
+def _link_info(state: Optional[LinkState]) -> Optional[dict]:
+    if state is None:
+        return None
+    return {"address": state.address, "since": to_iso_utc(state.since)}
+
+
 def _ids_needing_snapshot(latest: dict[int, dict]) -> list[int]:
     """Скорости из снапшота нужны только старым агентам: остальные присылают свои."""
     return [server_id for server_id, metrics in latest.items() if not metrics.get("live_rates")]
@@ -393,6 +414,7 @@ async def _build_servers_list(db: AsyncSession, include_metrics: bool) -> dict:
         snapshots_map = await get_latest_snapshots_bulk(_ids_needing_snapshot(latest), db)
         traffic_map = await get_traffic_totals_bulk([s.id for s in servers], db)
 
+    links = get_node_links()
     servers_data = []
     for s in servers:
         server_info = {
@@ -400,6 +422,9 @@ async def _build_servers_list(db: AsyncSession, include_metrics: bool) -> dict:
             "name": s.name,
             "url": s.url,
             "proxy_url": s.proxy_url,
+            "reserve_link_addresses": s.reserve_link_addresses,
+            # Не null — основной адрес молчит, связь с нодой идёт через запасной
+            "reserve_link": _link_info(links.state_of(s.id)),
             "position": s.position,
             "is_active": s.is_active,
             "folder": s.folder,
@@ -704,6 +729,7 @@ async def update_server(
     old_url = server.url
     old_api_key = server.api_key
     old_proxy = server.proxy_url
+    old_reserve_addresses = server.reserve_link_addresses
 
     update_data = data.model_dump(exclude_unset=True)
     if "url" in update_data:
@@ -726,6 +752,11 @@ async def update_server(
         or server.proxy_url != old_proxy
     )
     activated = not was_active and server.is_active
+
+    # Форма сервера шлёт запасные адреса при каждом сохранении: переименование
+    # сервера не должно рвать связь, которая идёт через запасной адрес
+    if node_changed or not server.is_active or server.reserve_link_addresses != old_reserve_addresses:
+        get_node_links().forget(server_id)
 
     blocklist = get_blocklist_manager()
     if server.is_active and (activated or node_changed):
@@ -753,10 +784,44 @@ async def delete_server(
     await db.delete(server)
     await db.commit()
     get_latest_metrics().forget(server_id)
+    get_node_links().forget(server_id)
     # IP удалённой ноды мог уйти хостеру и достаться чужому — из белого списка его убрать сразу
     get_blocklist_manager().request_allowlist_push()
 
     return {"success": True, "message": "Server deleted"}
+
+
+@router.get("/{server_id}/reserve-link")
+async def get_reserve_link(
+    server_id: int,
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(verify_auth),
+):
+    """Запасные адреса связи сервера: вписанные оператором и названные самой нодой."""
+    result = await db.execute(select(Server).where(Server.id == server_id))
+    server = result.scalar_one_or_none()
+    if not server:
+        raise HTTPException(status_code=404)
+    # Дальше — DNS и память панели: коннект пула на это время не нужен
+    await db.commit()
+
+    links = get_node_links()
+    manual = set(parse_link_addresses(server.reserve_link_addresses))
+    # Ответ, полученный до смены URL сервера, в счёт не идёт — как и при поиске
+    known = own_answer(server, get_latest_metrics().get(server_id))
+    candidates = link_candidates(server, known, await resolve_primary_ip(server.url))
+    return {
+        "enabled": links.enabled,
+        # Legacy-ноде запасной адрес не положен: её сертификат не проверяется
+        "usable": bool(server.pki_enabled),
+        # Нода на персональном сертификате может быть чужой: её адресам панель не верит
+        "node_addresses_trusted": not server.dedicated_cert,
+        "addresses": [
+            {"address": str(address), "manual": address in manual}
+            for address in candidates
+        ],
+        "link": _link_info(links.state_of(server_id)),
+    }
 
 
 @router.post("/reorder")

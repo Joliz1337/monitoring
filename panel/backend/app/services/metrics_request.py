@@ -7,11 +7,13 @@ from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
 
 from app.services.http_client import (
+    EXACT_ADDRESS,
     get_metrics_session,
     get_node_client,
     node_auth_headers,
     node_ssl_context,
 )
+from app.services.node_link import get_node_links
 
 if TYPE_CHECKING:
     from app.models import Server
@@ -74,17 +76,20 @@ async def _read_json(content_encoding: str, chunks: AsyncIterator[bytes]) -> Any
 
 async def request_metrics(
     server: "Server", window_seconds: int, client_probe: bool = False, reserve: bool = False,
+    base_url: str | None = None,
 ) -> tuple[int, Any]:
     """HTTP-статус ответа ноды на `/api/metrics` и разобранное тело (None, если статус не 200).
 
     `client_probe` — просьба проверять адреса назначения как клиент: нода ведёт
     проверку, пока просьба повторяется, а без неё серверам ничего не шлёт.
     `reserve` — просьба прислать запасные адреса релея; уходит только вместе с `client_probe`.
+    `base_url` — спросить ноду по этому адресу, а не по текущему адресу связи:
+    так проверяется запасной адрес, пока основной молчит (services/node_link).
 
     Сбой соединения приходит исключением своего транспорта: aiohttp у прямого
     запроса, httpx у запроса через прокси.
     """
-    url = f"{server.url}/api/metrics"
+    url = f"{base_url or get_node_links().base_url(server)}/api/metrics"
     params = {"window": window_seconds}
     if client_probe:
         params["client_probe"] = 1
@@ -92,7 +97,7 @@ async def request_metrics(
             params["reserve"] = 1
     headers = {**node_auth_headers(server), **_ACCEPT_ENCODING}
     if getattr(server, "proxy_url", None):
-        return await _request_via_proxy(server, url, params, headers)
+        return await _request_via_proxy(server, url, params, headers, exact_address=base_url is not None)
     return await _request_directly(server, url, params, headers)
 
 
@@ -109,10 +114,12 @@ async def _request_directly(
 
 
 async def _request_via_proxy(
-    server: "Server", url: str, params: dict[str, int], headers: dict[str, str],
+    server: "Server", url: str, params: dict[str, int], headers: dict[str, str], exact_address: bool,
 ) -> tuple[int, Any]:
-    # Таймауты — из клиента ноды (_NODE_TIMEOUT)
-    async with get_node_client(server).stream("GET", url, params=params, headers=headers) as response:
+    # Таймауты — из клиента ноды (_NODE_TIMEOUT). Названный адрес транспорт клиента
+    # не подменяет: иначе проверка основного адреса ушла бы на запасной
+    exact = {"extensions": {EXACT_ADDRESS: True}} if exact_address else {}
+    async with get_node_client(server).stream("GET", url, params=params, headers=headers, **exact) as response:
         if response.status_code != _HTTP_OK:
             return response.status_code, None
         encoding = response.headers.get("Content-Encoding", "")

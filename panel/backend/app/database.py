@@ -118,6 +118,7 @@ async def run_migrations(conn):
             ("proxy_url", "VARCHAR(255)"),
             ("reserved_ports", "TEXT"),
             ("note", "VARCHAR(40)"),
+            ("reserve_link_addresses", "VARCHAR(255)"),
         ]
         
         for col_name, col_type in migrations:

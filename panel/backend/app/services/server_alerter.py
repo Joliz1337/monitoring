@@ -36,6 +36,7 @@ from app.services.loss_alerts import (
 from app.services.loss_registry import get_loss_registry
 from app.services.metrics_rates import node_steal_percent
 from app.services.node_ips import public_interface_ipv4, url_host
+from app.services.node_link import get_node_links
 from app.services import panel_host_alerts
 from app.services.panel_host_alerts import PanelHostWatch, PanelReading, PanelResource
 from app.services.panel_host_metrics import load_recent_host_load, read_host_disk
@@ -98,6 +99,11 @@ STEAL_ALERT_TYPES = {
     ThresholdEvent.RECOVERED: "steal_recovered",
 }
 
+# Сервер на связи только через запасной адрес: «недоступен» о его основном адресе
+# уже не скажет, хотя клиенты могут ходить именно на него
+RESERVE_LINK_ALERT = "reserve_link"
+RESERVE_LINK_OVER_ALERT = "reserve_link_over"
+
 # Пары «проблема → снята»: если последней по серверу в истории была проблема,
 # после рестарта она ещё открыта — «снята» должно прийти при восстановлении
 PAIRED_ALERT_OPENER = {
@@ -105,6 +111,8 @@ PAIRED_ALERT_OPENER = {
     "recovery": "offline",
     "steal_high": "steal_high",
     "steal_recovered": "steal_high",
+    RESERVE_LINK_ALERT: RESERVE_LINK_ALERT,
+    RESERVE_LINK_OVER_ALERT: RESERVE_LINK_ALERT,
     PANEL_ISOLATED: PANEL_ISOLATED,
     PANEL_RECONNECTED: PANEL_ISOLATED,
     **panel_host_alerts.PAIRED_ALERT_OPENER,
@@ -138,6 +146,8 @@ ALERT_DIGEST_TITLES = {
         "load_avg_high": "Load Average высокий",
         "steal_high": "Хостер забирает процессор",
         "steal_recovered": "Steal в норме",
+        RESERVE_LINK_ALERT: "Основной адрес не отвечает, связь через запасной",
+        RESERVE_LINK_OVER_ALERT: "Основной адрес снова отвечает",
         "antiddos_stuck": "Антиddos в аварийном режиме больше 30 минут",
         "antiddos_flap": "Антиddos срабатывает слишком часто",
         "conntrack_high": "Conntrack заполнен выше порога",
@@ -162,6 +172,8 @@ ALERT_DIGEST_TITLES = {
         "load_avg_high": "Load Average high",
         "steal_high": "The hoster is taking CPU",
         "steal_recovered": "Steal is back to normal",
+        RESERVE_LINK_ALERT: "Own address is silent, reached at a reserve address",
+        RESERVE_LINK_OVER_ALERT: "Own address answers again",
         "antiddos_stuck": "Anti-DDoS in emergency mode for over 30 minutes",
         "antiddos_flap": "Anti-DDoS is triggering repeatedly",
         "conntrack_high": "Conntrack table above the threshold",
@@ -195,6 +207,8 @@ class ServerAlertState:
         # Нода лежит, а алерт об этом придержан кулдауном: уйдёт, как только тот истечёт
         self.offline_unannounced: bool = False
         self.offline_icmp_reachable: bool | None = None
+        # Об основном адресе, который молчит, уже сообщено
+        self.reserve_link_alerted: bool = False
         self.samples: int = 0
 
         self.ema_cpu: float = 0.0
@@ -373,6 +387,8 @@ class ServerAlerter:
                     self._panel.restore_alerted(opener)
                 elif opener == "offline":
                     self._states[server_id].was_offline = True
+                elif opener == RESERVE_LINK_ALERT:
+                    self._states[server_id].reserve_link_alerted = True
                 else:
                     self._states[server_id].steal.alerted = True
 
@@ -694,6 +710,7 @@ class ServerAlerter:
         # --- Offline / Recovery ---
         if settings.offline_enabled and srv.id not in tex["offline"]:
             await self._check_offline(srv, state, settings, is_online, now, offline_probe)
+            await self._check_reserve_link(srv, state, settings, is_online, now)
 
         if not is_online or not metrics:
             return
@@ -933,6 +950,24 @@ class ServerAlerter:
         if self._lang(settings) == "ru":
             return f"Сервер {srv.name} снова онлайн"
         return f"Server {srv.name} is back online"
+
+    def _msg_reserve_link(self, srv: Server, settings: AlertSettings, address: str) -> str:
+        own = url_host(srv.url)
+        if self._lang(settings) == "ru":
+            return (
+                f"Сервер {srv.name}: основной адрес {own} не отвечает, "
+                f"панель держит связь через запасной {address}"
+            )
+        return (
+            f"Server {srv.name}: its address {own} does not answer, "
+            f"the panel reaches it at the reserve address {address}"
+        )
+
+    def _msg_reserve_link_over(self, srv: Server, settings: AlertSettings) -> str:
+        own = url_host(srv.url)
+        if self._lang(settings) == "ru":
+            return f"Сервер {srv.name}: основной адрес {own} снова отвечает, панель вернулась на него"
+        return f"Server {srv.name}: its address {own} answers again, the panel is back on it"
 
     def _msg_critical(self, srv: Server, settings: AlertSettings, label: str, current: float, threshold: float, unit: str) -> str:
         if self._lang(settings) == "ru":
@@ -1477,6 +1512,47 @@ class ServerAlerter:
             message = self._msg_offline_full(srv, settings, down_minutes)
 
         await self._send_and_save(srv, settings, "offline", "critical", message, details)
+
+    async def _check_reserve_link(
+        self, srv: Server, state: ServerAlertState, settings: AlertSettings, is_online: bool, now: float,
+    ) -> None:
+        """Связь с сервером идёт через запасной адрес: сообщить, что основной молчит,
+        и что он ожил — когда панель на него вернётся."""
+        links = get_node_links()
+        link = links.state_of(srv.id)
+        if link is not None:
+            if state.reserve_link_alerted or not is_online:
+                return
+            if not self._cooldown_ok(state, RESERVE_LINK_ALERT, now, settings.alert_cooldown or 1800):
+                return
+            state.reserve_link_alerted = True
+            state.last_alert[RESERVE_LINK_ALERT] = now
+            await self._send_and_save(
+                srv, settings, RESERVE_LINK_ALERT, "warning",
+                self._msg_reserve_link(srv, settings, link.address),
+                {"address": link.address},
+            )
+            return
+
+        if not state.reserve_link_alerted:
+            return
+        if not is_online or not links.enabled:
+            # Сервер замолчал целиком — дальше о нём говорит алерт «недоступен»;
+            # запасные адреса выключили — сообщать о них больше нечего
+            state.reserve_link_alerted = False
+            return
+        # Связи нет и тогда, когда сервер упал целиком, и сразу после перезапуска
+        # панели, пока она ищет запасной адрес заново. Основной адрес ожил, только
+        # если опрос дошёл до ноды именно по нему
+        if not links.on_primary(srv.id):
+            return
+        state.reserve_link_alerted = False
+        if settings.offline_recovery_notify:
+            await self._send_and_save(
+                srv, settings, RESERVE_LINK_OVER_ALERT, "info",
+                self._msg_reserve_link_over(srv, settings),
+                {},
+            )
 
     async def _proxy_fault(self, proxy_url: str) -> ProxyFault | None:
         if proxy_url not in self._proxy_faults:

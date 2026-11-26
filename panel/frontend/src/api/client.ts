@@ -115,11 +115,31 @@ export type NodeCapabilityMode = (typeof CAP_MODE)[keyof typeof CAP_MODE]
 /** null — нода без ограничений (в том числе любая нода старой версии) */
 export type NodeCapabilities = Partial<Record<NodeCapabilityDomain, NodeCapabilityMode>>
 
+/** Основной адрес сервера молчит: панель держит связь через запасной */
+export interface ReserveLink {
+  address: string
+  since: string
+}
+
+/** Запасные адреса связи сервера: вписанные оператором и названные самой нодой */
+export interface ServerReserveLink {
+  enabled: boolean
+  /** false — нода на ключе API, запасной адрес ей не положен */
+  usable: boolean
+  /** false — нода на персональном сертификате, её адресам панель не верит */
+  node_addresses_trusted: boolean
+  addresses: { address: string; manual: boolean }[]
+  link: ReserveLink | null
+}
+
 export interface Server {
   id: number
   name: string
   url: string
   proxy_url?: string | null
+  /** Запасные адреса связи, вписанные оператором: «ip» или «ip:порт» через запятую */
+  reserve_link_addresses?: string | null
+  reserve_link?: ReserveLink | null
   position: number
   is_active: boolean
   folder?: string | null
@@ -212,6 +232,7 @@ export interface ServerMetrics {
   // Есть, только когда нода не отвечает: это её последний ответ из памяти панели,
   // а значение — момент этого ответа
   node_silent_since?: string
+  reserve_link?: ReserveLink | null
   timezone?: TimezoneInfo
   window?: NodeWindow | null
   cpu: {
@@ -273,7 +294,8 @@ export interface ServerMetrics {
       tx_peak_per_sec?: number
       is_up: boolean
       is_virtual?: boolean
-      addresses?: Array<{ type: 'ipv4' | 'ipv6'; address: string; netmask?: string }>
+      // public_address — под каким адресом в интернете приватный IPv4 выходит через NAT
+      addresses?: Array<{ type: 'ipv4' | 'ipv6'; address: string; netmask?: string; public_address?: string | null }>
     }>
     total: {
       rx_bytes: number
@@ -1076,6 +1098,7 @@ export const serversApi = {
       token: string | null
     }>('/servers/migrate-all'),
   update: (id: number, data: Partial<Server>) => api.put(`/servers/${id}`, data),
+  reserveLink: (id: number) => api.get<ServerReserveLink>(`/servers/${id}/reserve-link`),
   delete: (id: number) => api.delete(`/servers/${id}`),
   reorder: (serverIds: number[]) => api.post('/servers/reorder', { server_ids: serverIds }),
   test: (id: number) => api.post<{ success: boolean; status: string; message?: string }>(`/servers/${id}/test`),
