@@ -24,6 +24,9 @@ from app.services.reserved_ports_sync import _version_tuple
 logger = logging.getLogger(__name__)
 
 MIN_NODE_VERSION_PORT_BAN = "10.35.0"
+# Нода считается живой, если сборщик метрик видел её не дольше этого окна назад.
+# Сборщик опрашивает ноды каждые ~10с (макс 300с), 300с — заведомо живой запас.
+LIVE_THRESHOLD_SECONDS = 300
 # Тот же лимит, что у ноды: ядро раскладывает диапазон на отдельные элементы сета
 MAX_PORT_BAN_PORTS = 64
 _PORT_SPEC_RE = re.compile(r"^(\d{1,5})(?:-(\d{1,5}))?$")

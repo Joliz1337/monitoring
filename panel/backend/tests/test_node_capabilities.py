@@ -317,6 +317,8 @@ class CallSiteCoverageTest(unittest.TestCase):
         "services/ssh_manager.py",
         "services/time_sync.py",
         "services/torrent_blocker.py",
+        # гейт в plan_relays(): релей без ipset:write и haproxy:write запрет назначений не получает
+        "services/torrent_dest_ban_sender.py",
         "services/traffic_import.py",
         "services/wildcard_ssl.py",
         # гейт в роутере xray_test: require_capability(EXEC) до старта прогона

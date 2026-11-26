@@ -27,6 +27,7 @@ from app.services.torrent_ban_scope import (
 )
 from app.services.torrent_blocker import get_torrent_blocker_service
 from app.services.torrent_dest_ban import MIN_NODE_VERSION_DEST_BAN, dest_ban_unsupported_server_ids
+from app.services.torrent_dest_ban_sender import get_dest_ban_sender
 
 router = APIRouter(prefix="/torrent-blocker", tags=["torrent-blocker"])
 
@@ -182,6 +183,8 @@ async def update_settings(
 
     await db.commit()
     await db.refresh(settings)
+    # Режим, списки и выключатели меняют список запрещённых адресов: релеям он нужен сейчас, а не к следующему витку
+    get_dest_ban_sender().schedule_sync()
     return await _settings_response(db, settings)
 
 
