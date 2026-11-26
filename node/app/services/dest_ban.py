@@ -67,7 +67,7 @@ class DestBan:
         state: DestBanState,
         enforcers: Sequence[DestBanEnforcer],
         prepare_ips: PrepareIps,
-        allowlisted: Callable[[Collection[str]], set[str]],
+        allowlisted: Callable[[Collection[str]], Optional[set[str]]],
     ):
         self._state = state
         self._enforcers = enforcers
@@ -83,15 +83,23 @@ class DestBan:
         # Адрес из белого списка — нода, панель или вышестоящий релей: пойманный вместо клиента,
         # он увёл бы на разрешённые серверы всех, кто через него ходит
         allowlisted = self._allowlisted(valid) if valid else set()
-        clients = valid - allowlisted
+        if allowlisted is None:
+            # Без белого списка релей не отличить от клиента. Список адресов при этом всё равно обновляется
+            logger.error("Destination ban: the allowlist is unreadable, %d caught address(es) are not listed "
+                         "this time", len(valid))
+            allowlisted, clients = set(), set()
+        else:
+            clients = valid - allowlisted
         with self._lock:
             change = self._state.update(destinations, clients, timeout)
             active = self._state.active_clients()
             closed = 0
             for enforcer in self._enforcers:
-                rebuilt = change.destinations_changed and enforcer.destinations_changed()
+                # Список раньше перестройки: reload читает его из файла, и клиент, записанный после
+                # reload, остался бы вне списка
                 if change.added:
                     enforcer.clients_changed(active)
+                rebuilt = change.destinations_changed and enforcer.destinations_changed()
                 # После перестройки на запрещённом сервере может сидеть любой действующий клиент
                 stale = active if rebuilt else change.added
                 if stale:
@@ -118,6 +126,7 @@ class DestBan:
             active = self._state.active_clients()
             for enforcer in self._enforcers:
                 enforcer.clients_changed(active)
+                enforcer.destinations_changed()
 
     def tick(self) -> None:
         with self._lock:
@@ -126,6 +135,10 @@ class DestBan:
             for enforcer in self._enforcers:
                 if expired:
                     enforcer.clients_changed(active)
+                # Вставку мог снять сбой, переписать раскатка профиля, а HAProxy — обновить оператор:
+                # сама она не вернётся, пока список адресов не сменится
+                if enforcer.destinations_changed() and active:
+                    enforcer.close_connections(active)
                 enforcer.retry(active)
         if expired:
             logger.info("Destination ban: %d client(s) released, %d left", len(expired), len(active))
@@ -176,13 +189,15 @@ def get_dest_ban() -> DestBan:
         # Импорт здесь: исполнитель сам импортирует этот модуль ради общих типов
         from app.services.haproxy_dest_ban import HAProxyDestBan
         from app.services.haproxy_manager import get_haproxy_manager
+        from app.services.haproxy_removed_rows import get_removed_rows
         from app.services.host_executor import get_host_executor
         from app.services.ipset_manager import get_ipset_manager
 
         ipset = get_ipset_manager()
+        haproxy = HAProxyDestBan(get_haproxy_manager(), get_host_executor(), get_removed_rows().request_sweep)
         _dest_ban = DestBan(
             get_dest_ban_state(),
-            [HAProxyDestBan(get_haproxy_manager(), get_host_executor())],
+            [haproxy],
             prepare_ips=ipset.prepare_block_ips,
             allowlisted=ipset.allowlisted,
         )

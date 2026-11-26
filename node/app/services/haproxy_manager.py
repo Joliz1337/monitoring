@@ -30,7 +30,7 @@ from app.capabilities import Access, Domain, get_policy
 from app.config import get_settings
 from app.services import cpu_affinity
 from app.services.dest_ban_state import get_dest_ban_state
-from app.services.haproxy_dest_ban_config import ACL_FILE_NAME, ACL_NAME, apply_dest_ban
+from app.services.haproxy_dest_ban_config import ACL_FILE_NAME, ACL_NAME, apply_dest_ban, strip_dest_ban
 from app.services.haproxy_live_apply import (
     LIVE_MIN_HAPROXY,
     LivePlan,
@@ -79,6 +79,7 @@ CERTBOT_RENEW_TIMEOUT_SEC = 300
 
 STATS_SOCKET_TIMEOUT_SEC = 3.0
 LOADED_MARK_NAME = "haproxy_loaded.json"
+DEST_BAN_VERSION_UNKNOWN = "HAProxy is not installed or its version is unknown"
 CONFIG_UNCHANGED_MESSAGE = "Config unchanged, reload skipped"
 CONFIG_RELOADED_MESSAGE = "Config applied and reloaded"
 STATS_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -181,7 +182,13 @@ class RebuiltCert:
 
 class HAProxyManager:
     """Manages HAProxy configuration via native systemd service"""
-    
+
+    # Пробная проверка конфига со вставкой запрета назначений: (отпечаток проверенного текста,
+    # причина отказа) — один и тот же текст HAProxy дважды не проверяет
+    _dest_ban_verdict: Optional[tuple[str, Optional[str]]] = None
+    # Причина, по которой вставка сейчас не стоит, хотя должна
+    _dest_ban_insert_error: Optional[str] = None
+
     def __init__(self):
         self.settings = get_settings()
         self.config_path = self.settings.haproxy_config
@@ -1744,34 +1751,83 @@ backend {backend_name}
         return self.config_path.with_name(ACL_FILE_NAME)
 
     def dest_ban_refusal(self) -> Optional[str]:
-        """Почему запрет назначений в конфиг не вставляется; None — вставляется."""
+        """Почему запрет назначений на этой ноде не действует; None — действует."""
+        return self._dest_ban_node_refusal() or self._dest_ban_insert_error
+
+    def _dest_ban_node_refusal(self) -> Optional[str]:
         policy = get_policy()
         # Запрет приходит через раздел ipset; без этой проверки он менял бы конфиг в обход закрытого haproxy
         if not policy.unrestricted and policy.grants.get(Domain.HAPROXY, Access.NONE) is not Access.WRITE:
             return "HAProxy changes are closed by NODE_CAPABILITIES"
         version = self._haproxy_version()
         if version is None:
-            return "HAProxy is not installed or its version is unknown"
+            return DEST_BAN_VERSION_UNKNOWN
         if version < LIVE_MIN_HAPROXY:
             return (f"HAProxy {'.'.join(map(str, version))} is older than "
                     f"{'.'.join(map(str, LIVE_MIN_HAPROXY))}")
         return None
 
-    def _dest_ban_destinations(self) -> frozenset[str]:
+    def _dest_ban_destinations(self) -> Optional[frozenset[str]]:
+        """Адреса для вставки. Пусто — вставок быть не должно. None — сейчас этого не узнать, и
+        конфиг остаётся как есть: `haproxy -v`, не ответивший один раз, — не «HAProxy старый»,
+        и вставку из-за такого сбоя не снимают."""
         destinations = get_dest_ban_state().destinations
         # Нода без списка версию HAProxy не спрашивает: таких большинство, а это вызов на хост
-        if not destinations or self.dest_ban_refusal() is not None:
+        if not destinations:
             return frozenset()
-        return destinations
+        reason = self._dest_ban_node_refusal()
+        if reason is None:
+            return destinations
+        return None if reason == DEST_BAN_VERSION_UNKNOWN else frozenset()
 
     def _with_dest_ban(self, content: str) -> str:
         """Конфиг со вставками запрета назначений; без списка адресов прежние вставки вырезаются."""
-        content = apply_dest_ban(content, self._dest_ban_destinations(), self.dest_ban_acl_path.as_posix())
+        destinations = self._dest_ban_destinations()
+        if destinations is not None:
+            content = self._dest_ban_checked_insert(
+                apply_dest_ban(content, destinations, self.dest_ban_acl_path.as_posix())
+            )
         if ACL_NAME in content and not self.dest_ban_acl_path.exists():
             # HAProxy не загрузит конфиг со ссылкой на отсутствующий файл; адреса в него пишет исполнитель
             self.dest_ban_acl_path.parent.mkdir(parents=True, exist_ok=True)
             self.dest_ban_acl_path.touch()
         return content
+
+    def _dest_ban_checked_insert(self, candidate: str) -> str:
+        """Конфиг со вставкой, если HAProxy его принимает; иначе — без вставки. Профили принимают
+        сырой текст, и строка, которую нельзя повторить во второй секции, сделала бы рабочий
+        конфиг непроходящим проверку: встала бы раскатка профиля, а оператор увидел бы ошибку
+        в строках, которых не писал."""
+        if ACL_NAME not in candidate:
+            self._dest_ban_insert_error = None
+            return candidate
+        digest = self._sha256(candidate)
+        if self._dest_ban_verdict is None or self._dest_ban_verdict[0] != digest:
+            self._dest_ban_verdict = (digest, self._dest_ban_insert_fault(candidate))
+        self._dest_ban_insert_error = self._dest_ban_verdict[1]
+        return candidate if self._dest_ban_insert_error is None else strip_dest_ban(candidate)
+
+    def _dest_ban_insert_fault(self, candidate: str) -> Optional[str]:
+        valid, error = self._config_text_valid(candidate)
+        # Конфиг, который HAProxy не принимает и без вставки, — ошибка в самом конфиге: её покажет обычная проверка
+        if valid or not self._config_text_valid(strip_dest_ban(candidate))[0]:
+            return None
+        logger.error("Destination ban insert makes the HAProxy config invalid, the config is used without it: %s", error)
+        return f"HAProxy rejected the config with the insert: {error.splitlines()[0] if error else 'no details'}"
+
+    def _config_text_valid(self, text: str) -> tuple[bool, str]:
+        """Проверка текста конфига HAProxy в файле рядом с рабочим, сам рабочий не трогается."""
+        probe = self.config_path.with_name(f"{self.config_path.name}.{uuid4().hex}.check")
+        try:
+            probe.write_bytes(self._normalize_config(text).encode('utf-8'))
+            result = self._executor.execute_sync(f"haproxy -c -f {probe}", timeout=30)
+        except OSError as e:
+            # Не смогли проверить — не повод считать вставку виноватой
+            logger.warning("Failed to probe the HAProxy config with the destination ban insert: %s", e)
+            return True, ""
+        finally:
+            probe.unlink(missing_ok=True)
+        return result.success, (result.stderr or result.stdout or "").strip()
 
     def reapply_dest_ban(self) -> Optional[tuple[bool, str, bool]]:
         """Привести конфиг на диске к текущему списку адресов запрета назначений; ответ — как у

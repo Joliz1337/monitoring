@@ -10,7 +10,7 @@ HAProxy применяет список только к новым соедин�
 
 import logging
 import os
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 from typing import Optional
 from uuid import uuid4
 
@@ -44,12 +44,15 @@ def _port_filter(ports: PortRange) -> str:
 class HAProxyDestBan:
     name = "haproxy"
 
-    def __init__(self, manager, executor):
+    def __init__(self, manager, executor, request_sweep: Callable[[], None] = lambda: None):
         self._manager = manager
         self._executor = executor
-        # Долги: список в HAProxy отстал от файла; вставка в конфиг не применилась
+        self._request_sweep = request_sweep
+        # Список в HAProxy отстал от файла — замену надо повторить
         self._list_pending = False
-        self._config_pending = False
+        # Процесс HAProxy, получивший последний список; None — список ему ещё не уходил
+        self._listed_pid: Optional[str] = None
+        self._config_failing = False
         self._list_failing = False
         self._close_failing = False
         self._destroy_unsupported_logged = False
@@ -57,15 +60,18 @@ class HAProxyDestBan:
     def destinations_changed(self) -> bool:
         result = self._manager.reapply_dest_ban()
         if result is None:
-            self._config_pending = False
+            self._config_failing = False
             return False
         success, message, _reloaded = result
         if not success:
-            if not self._config_pending:
-                logger.error("Destination ban insert was not applied to the HAProxy config, will retry: %s", message)
-            self._config_pending = True
+            if not self._config_failing:
+                logger.error("Destination ban insert was not applied to the HAProxy config, the round retries: %s",
+                             message)
+            self._config_failing = True
             return False
-        self._config_pending = False
+        self._config_failing = False
+        # Серверы, убранные из второго набора через сокет, стоят в MAINT, пока их не удалит круг удалённых строк
+        self._request_sweep()
         logger.info("Destination ban insert re-applied to the HAProxy config: %s", message)
         return True
 
@@ -127,10 +133,23 @@ class HAProxyDestBan:
         return sum(1 for line in result.stdout.splitlines() if line.strip())
 
     def retry(self, active: frozenset[str]) -> None:
-        if self._config_pending and self.destinations_changed():
-            self.close_connections(active)
-        if self._list_pending:
+        if self._list_pending or self._worker_replaced():
             self.clients_changed(active)
+
+    def _worker_replaced(self) -> bool:
+        """HAProxy перезагружен или перезапущен после того, как получил список. Новый процесс читает
+        список из файла, но мог прочитать его до записи, пока команды сокета ещё уходили прежнему, —
+        тогда пойманный клиент остался бы вне списка до следующей смены."""
+        if ACL_NAME not in self._manager.get_config():
+            return False
+        pid = self._worker_pid()
+        return pid is not None and pid != self._listed_pid
+
+    def _worker_pid(self) -> Optional[str]:
+        try:
+            return self._manager.worker_pid()
+        except OSError:
+            return None
 
     def status(self) -> EnforcerStatus:
         reason = self._manager.dest_ban_refusal()
@@ -159,10 +178,13 @@ class HAProxyDestBan:
         if ACL_NAME not in self._manager.get_config():
             return True
         acl = self._manager.dest_ban_acl_path.as_posix()
+        # До команд: reload посреди замены оставит здесь прежний процесс, и круг повторит замену новому
+        pid = self._worker_pid()
         try:
             reply = self._manager.runtime_command(f"prepare acl {acl}")
             # Конфиг со вставкой HAProxy ещё не загрузил; при загрузке он прочтёт список из файла
             if UNKNOWN_ACL_REPLY in reply:
+                self._listed_pid = pid
                 return True
             version = self._prepared_version(reply)
             for batch in _batches(clients, ADD_BATCH):
@@ -180,6 +202,7 @@ class HAProxyDestBan:
         if self._list_failing:
             logger.info("Destination ban client list reached HAProxy")
         self._list_failing = False
+        self._listed_pid = pid
         return True
 
     def _replace_failed(self, detail: str) -> bool:

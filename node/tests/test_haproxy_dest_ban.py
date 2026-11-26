@@ -44,6 +44,7 @@ class FakeManager:
         self.reapplied = 0
         self.settled_depth = 0
         self.unsettled_actions: list[str] = []
+        self.pid: Optional[str] = "100"
 
     def get_config(self) -> str:
         return self.config
@@ -57,6 +58,11 @@ class FakeManager:
     def reapply_dest_ban(self) -> Optional[tuple[bool, str, bool]]:
         self.reapplied += 1
         return self.reapply_result
+
+    def worker_pid(self) -> Optional[str]:
+        if self.socket_error is not None:
+            raise self.socket_error
+        return self.pid
 
     @contextmanager
     def config_settled(self):
@@ -102,7 +108,11 @@ class EnforcerFixture(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.manager = FakeManager(Path(tmp.name))
         self.host = FakeHost()
-        self.enforcer = HAProxyDestBan(self.manager, self.host)
+        self.sweeps_requested = 0
+        self.enforcer = HAProxyDestBan(self.manager, self.host, request_sweep=self.request_sweep)
+
+    def request_sweep(self) -> None:
+        self.sweeps_requested += 1
 
     def acl_file(self) -> str:
         return self.manager.dest_ban_acl_path.read_text(encoding="utf-8")
@@ -191,6 +201,25 @@ class ClientListTests(EnforcerFixture):
         self.enforcer.retry(frozenset({CLIENT}))
         self.assertEqual(self.manager.commands[-1], f"commit acl @7 {self.manager.acl}")
 
+    def test_reloaded_haproxy_gets_the_list_again(self):
+        # Reload мог прочитать файл до записи, а команды сокета — уйти прежнему процессу
+        self.enforcer.clients_changed(frozenset({CLIENT}))
+        self.manager.commands.clear()
+        self.enforcer.retry(frozenset({CLIENT}))
+        self.assertEqual(self.manager.commands, [])
+        self.manager.pid = "200"
+        self.enforcer.retry(frozenset({CLIENT}))
+        self.assertEqual(self.manager.commands[-1], f"commit acl @7 {self.manager.acl}")
+        self.manager.commands.clear()
+        self.enforcer.retry(frozenset({CLIENT}))
+        self.assertEqual(self.manager.commands, [])
+
+    def test_retry_on_a_node_without_the_insert_asks_haproxy_nothing(self):
+        self.manager.config = PLAIN
+        self.manager.pid = None
+        self.enforcer.retry(frozenset({CLIENT}))
+        self.assertEqual(self.manager.commands, [])
+
     def test_replace_runs_inside_config_settled(self):
         self.enforcer.clients_changed(frozenset({CLIENT}))
         self.assertEqual(self.manager.unsettled_actions, [])
@@ -253,16 +282,20 @@ class ConfigAndStatusTests(EnforcerFixture):
                 self.manager.reapply_result = result
                 self.assertTrue(self.enforcer.destinations_changed())
 
-    def test_failed_reapply_is_retried(self):
+    def test_failed_reapply_is_logged_once(self):
         self.manager.reapply_result = (False, "Config validation failed: boom", False)
         with self.assertLogs(LOGGER, level="ERROR") as logs:
             self.assertFalse(self.enforcer.destinations_changed())
-            self.enforcer.retry(frozenset())
-        self.assertEqual((self.manager.reapplied, len(logs.records)), (2, 1))
-        self.manager.reapply_result = None
-        self.enforcer.retry(frozenset())
-        self.enforcer.retry(frozenset())
-        self.assertEqual(self.manager.reapplied, 3)
+            self.assertFalse(self.enforcer.destinations_changed())
+        self.assertEqual(len(logs.records), 1)
+
+    def test_rebuilt_config_asks_for_a_sweep_of_removed_rows(self):
+        # Строки второго набора, убранные через сокет, стоят в MAINT, пока их не удалит круг удалённых строк
+        self.enforcer.destinations_changed()
+        self.assertEqual(self.sweeps_requested, 0)
+        self.manager.reapply_result = (True, "Config applied without reload: -1 server", False)
+        self.enforcer.destinations_changed()
+        self.assertEqual(self.sweeps_requested, 1)
 
     def test_status_counts_guarded_rules(self):
         self.assertEqual(self.enforcer.status(), EnforcerStatus("haproxy", True, None, 1))

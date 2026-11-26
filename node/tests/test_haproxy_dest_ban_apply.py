@@ -37,14 +37,27 @@ FORBIDDEN_A = frozenset({"10.0.0.1"})
 
 class DestBanFixture(ManagerFixture):
     def setUp(self):
-        self.destinations: frozenset[str] = frozenset()
+        # None — версию HAProxy сейчас не узнать, список адресов к конфигу не применяется
+        self.destinations: frozenset[str] | None = frozenset()
+        # Тексты, которые менеджер отдавал на пробную проверку: была ли в них вставка
+        self.probed: list[bool] = []
+        self.insert_breaks_config = False
+        self.haproxy_rejects_everything = False
         super().setUp()
 
     def make_manager(self) -> HAProxyManager:
         manager = super().make_manager()
         manager._prepare_config = manager._with_dest_ban
         manager._dest_ban_destinations = lambda: self.destinations
+        manager._config_text_valid = self.config_text_valid
         return manager
+
+    def config_text_valid(self, text: str) -> tuple[bool, str]:
+        has_insert = "torrent_ok__" in text
+        self.probed.append(has_insert)
+        if self.haproxy_rejects_everything or (has_insert and self.insert_breaks_config):
+            return False, "[ALERT] config : proxy 'torrent_ok__backend_tcp_lb' reuses same custom id\nFatal errors found"
+        return True, ""
 
     def file(self) -> str:
         return self.config_path.read_text(encoding="utf-8")
@@ -123,6 +136,97 @@ class DestBanApplyTests(DestBanFixture, unittest.TestCase):
         self.assertEqual(self.manager.dest_ban_acl_path.read_text(encoding="utf-8"), "203.0.113.5\n")
 
 
+class UnknownVersionTests(DestBanFixture, unittest.TestCase):
+    """`haproxy -v` один раз не ответил — это не «HAProxy старый»: вставку из-за сбоя не снимают."""
+
+    def test_existing_insert_survives(self):
+        self.destinations = FORBIDDEN_A
+        self.manager.apply_config(MIXED)
+        with_insert = self.file()
+        self.destinations = None
+        self.assertEqual(self.reapply(), UNCHANGED)
+        self.assertIsNone(self.manager.reapply_dest_ban())
+        self.assertEqual((self.file(), self.reloads), (with_insert, 1))
+
+    def test_missing_insert_comes_back_once_the_version_is_known(self):
+        self.destinations = None
+        self.manager.apply_config(MIXED)
+        self.assertEqual(self.file(), MIXED)
+        self.destinations = FORBIDDEN_A
+        success, _message, reloaded = self.manager.reapply_dest_ban()
+        self.assertEqual((success, reloaded), (True, True))
+        self.assertIn(USE_MIRROR, self.file())
+
+    def test_acl_file_of_a_kept_insert_is_recreated(self):
+        self.destinations = FORBIDDEN_A
+        self.manager.apply_config(MIXED)
+        self.manager.dest_ban_acl_path.unlink()
+        self.destinations = None
+        self.manager.reapply_dest_ban()
+        self.assertTrue(self.manager.dest_ban_acl_path.exists())
+
+
+class InsertValidationTests(DestBanFixture, unittest.TestCase):
+    """Вставка не должна делать рабочий конфиг непроходящим проверку: иначе встала бы раскатка профиля."""
+
+    def make_manager(self) -> HAProxyManager:
+        manager = super().make_manager()
+        manager._haproxy_version = lambda: (2, 8)
+        return manager
+
+    def test_insert_rejected_by_haproxy_is_left_out_and_reported(self):
+        self.destinations = FORBIDDEN_A
+        self.insert_breaks_config = True
+        with self.assertLogs("app.services.haproxy_manager", level="ERROR") as logs:
+            self.assertTrue(self.manager.apply_config(MIXED)[0])
+            self.assertEqual(self.manager.apply_config(MIXED), UNCHANGED)
+        self.assertEqual(self.file(), MIXED)
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(self.manager.dest_ban_refusal(),
+                         "HAProxy rejected the config with the insert: "
+                         "[ALERT] config : proxy 'torrent_ok__backend_tcp_lb' reuses same custom id")
+        # Пробная проверка идёт один раз на текст: со вставкой и, после отказа, без неё
+        self.assertEqual(self.probed, [True, False])
+
+    def test_accepted_insert_is_probed_once_per_text(self):
+        self.destinations = FORBIDDEN_A
+        self.manager.apply_config(MIXED)
+        self.manager.apply_config(MIXED)
+        self.manager.reapply_dest_ban()
+        self.assertEqual(self.probed, [True])
+        self.assertIsNone(self.manager.dest_ban_refusal())
+
+    def test_broken_config_is_not_blamed_on_the_insert(self):
+        self.destinations = FORBIDDEN_A
+        self.haproxy_rejects_everything = True
+        self.manager.apply_config(MIXED)
+        self.assertIn(USE_MIRROR, self.file())
+        self.assertIsNone(self.manager.dest_ban_refusal())
+
+    def test_insert_is_tried_again_when_the_config_changes(self):
+        self.destinations = FORBIDDEN_A
+        self.insert_breaks_config = True
+        with self.assertLogs("app.services.haproxy_manager", level="ERROR"):
+            self.manager.apply_config(MIXED)
+        self.insert_breaks_config = False
+        self.manager.apply_config(MIXED + "# правка\n")
+        self.assertIn(USE_MIRROR, self.file())
+        self.assertIsNone(self.manager.dest_ban_refusal())
+
+    def test_rejection_is_forgotten_when_the_list_is_emptied_and_checked_again_when_it_returns(self):
+        self.destinations = FORBIDDEN_A
+        self.insert_breaks_config = True
+        with self.assertLogs("app.services.haproxy_manager", level="ERROR"):
+            self.manager.apply_config(MIXED)
+        self.destinations = frozenset()
+        self.manager.apply_config(MIXED)
+        self.assertIsNone(self.manager.dest_ban_refusal())
+        self.destinations = FORBIDDEN_A
+        self.manager.apply_config(MIXED)
+        self.assertEqual(self.file(), MIXED)
+        self.assertIsNotNone(self.manager.dest_ban_refusal())
+
+
 class RuleEditTests(DestBanFixture, unittest.TestCase):
     """Правка одиночного правила пишет файл мимо подготовки конфига панели."""
 
@@ -172,10 +276,19 @@ class DestBanGateTests(ManagerFixture, unittest.TestCase):
         manager = super().make_manager()
         manager._prepare_config = manager._with_dest_ban
         manager._haproxy_version = lambda: self.version
+        manager._config_text_valid = lambda text: (True, "")
         return manager
 
     def file(self) -> str:
         return self.config_path.read_text(encoding="utf-8")
+
+    def test_unknown_haproxy_version_keeps_the_insert_it_finds(self):
+        self.state.update(FORBIDDEN_A, set(), 1)
+        self.manager.apply_config(MIXED)
+        with_insert = self.file()
+        self.version = None
+        self.assertEqual(self.manager.apply_config(with_insert), UNCHANGED)
+        self.assertEqual((self.file(), self.reloads), (with_insert, 1))
 
     def test_list_from_the_state_reaches_the_config(self):
         self.state.update(FORBIDDEN_A, set(), 1)

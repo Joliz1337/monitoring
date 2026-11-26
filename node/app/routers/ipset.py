@@ -16,7 +16,9 @@ router = APIRouter(prefix="/api/ipset", tags=["ipset"])
 
 MAX_DEST_BAN_DESTINATIONS = 20000
 MAX_REPORTED_INVALID = 10
-_HOSTNAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+# Нестрого: имя сервера панель берёт из его URL как есть, а отказ из-за одного имени снимал бы
+# запрет со всех релеев сразу. Адреса списка только сравниваются и никуда не подставляются
+_HOSTNAME = re.compile(r"[A-Za-z0-9._-]{1,253}")
 
 
 def _destination(raw: str) -> str:

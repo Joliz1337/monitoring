@@ -91,6 +91,22 @@ class MixedRuleTest(unittest.TestCase):
             "    mode tcp\n    balance roundrobin\n\n    # запасной\n" + SERVER_B + SERVER_C + END,
         )
 
+    def test_comment_before_a_forbidden_last_server_does_not_grow_the_config(self):
+        # Хвост из комментариев и пустых строк, оставшись во втором наборе, не вырезался бы следующим проходом
+        tail = "    # server d 10.0.0.4:443 check\n\n"
+        config = HEAD + FRONTEND + "\n" + BACKEND_HEAD + SERVER_C + tail + SERVER_A + END
+        once = apply_dest_ban(config, {"10.0.0.1"}, ACL)
+        self.assertEqual(mirror_of(once), "    mode tcp\n    balance roundrobin\n" + SERVER_C + END)
+        self.assertEqual(apply_dest_ban(once, {"10.0.0.1"}, ACL), once)
+        self.assertEqual(strip_dest_ban(once), config)
+
+    def test_proxy_id_and_guid_are_not_copied(self):
+        # HAProxy требует уникальных id и guid: копия сделала бы рабочий конфиг непроходящим проверку
+        config = MIXED.replace("    balance roundrobin\n", "    balance roundrobin\n    id 77\n    guid lb-main\n")
+        result = apply_dest_ban(config, {"10.0.0.1"}, ACL)
+        self.assertEqual(mirror_of(result), "    mode tcp\n    balance roundrobin\n" + SERVER_B + SERVER_C + END)
+        self.assertEqual(apply_dest_ban(result, {"10.0.0.1"}, ACL), result)
+
     def test_two_frontends_share_one_mirror(self):
         second = FRONTEND.replace("tcp_lb", "tcp_lb2").replace("*:443", "*:8443").replace("backend_tcp_lb2", "backend_tcp_lb")
         config = HEAD + FRONTEND + "\n" + second + "\n" + BACKEND_HEAD + SERVER_A + SERVER_C + END
@@ -127,6 +143,11 @@ class SkippedRulesTest(unittest.TestCase):
         config = MIXED.replace(SERVER_C, "    server-template pool 3 10.0.1.1:443 check\n")
         self.assert_untouched(config, {"10.0.0.1"})
 
+    def test_backend_with_use_server_is_skipped(self):
+        # use-server на запрещённый сервер во втором наборе ссылался бы на строку, которой там нет
+        config = MIXED.replace(SERVER_C, SERVER_C + "    use-server a if { src 192.0.2.0/24 }\n")
+        self.assert_untouched(config, {"10.0.0.1"})
+
     def test_listen_section_is_skipped(self):
         config = HEAD + "listen tcp_lb\n    bind *:443\n" + SERVER_A + SERVER_C + END
         self.assert_untouched(config, {"10.0.0.1"})
@@ -155,6 +176,7 @@ class AddressTest(unittest.TestCase):
     def test_normalize_destination(self):
         self.assertEqual(normalize_destination(" 2001:0DB8::0001 "), "2001:db8::1")
         self.assertEqual(normalize_destination("Node.Example.COM"), "node.example.com")
+        self.assertEqual(normalize_destination("node.example.com."), "node.example.com")
 
 
 class GuardedFrontendsTest(unittest.TestCase):

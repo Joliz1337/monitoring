@@ -63,6 +63,35 @@ NON_PUBLIC_NETS = tuple(ipaddress.ip_network(n) for n in (
 ))
 
 
+# Сеть IPv4: адрес числом и длина префикса
+NetworkKey = tuple[int, int]
+IPV4_BITS = 32
+
+
+def _network_key(entry: str) -> Optional[NetworkKey]:
+    try:
+        network = ipaddress.ip_network(entry, strict=False)
+    except ValueError:
+        return None
+    if network.version != 4:
+        return None
+    return int(network.network_address), network.prefixlen
+
+
+def _covered(entry: str, trusted: frozenset[NetworkKey]) -> bool:
+    """Лежит ли адрес или сеть целиком в одной из сетей `trusted`. Перебираются надсети записи —
+    не больше 33 проверок: проход по белому списку в тысячи записей на каждый адрес занимал секунды."""
+    key = _network_key(entry)
+    if key is None:
+        return False
+    address, prefix = key
+    for length in range(prefix, -1, -1):
+        shift = IPV4_BITS - length
+        if ((address >> shift) << shift, length) in trusted:
+            return True
+    return False
+
+
 def is_public_range(ip: str) -> bool:
     """True, если IP/CIDR не пересекается с приватными/служебными диапазонами."""
     try:
@@ -197,6 +226,8 @@ class IpsetManager:
         # Мутации сетов сериализуются: эндпоинты выполняются в threadpool,
         # параллельные sync с панели не должны перемешивать diff-ы.
         self._mutate_lock = threading.Lock()
+        # Белый список входящих на момент последнего удачного чтения (см. allowlisted)
+        self._trusted_snapshot: Optional[frozenset[NetworkKey]] = None
     
     def _run_cmd(self, cmd: list[str], timeout: int = 30) -> tuple[bool, str, str]:
         if self._use_nsenter:
@@ -789,22 +820,22 @@ class IpsetManager:
                 normalized.add(ip)
         return normalized, invalid, skipped_non_public
 
-    def allowlisted(self, ips: Collection[str]) -> set[str]:
-        """Записи из `ips`, целиком лежащие в белом списке входящих. Сет не прочитался — пусто:
-        отказать в бане из-за сбоя чтения хуже, чем один раз не отсеять доверенный адрес."""
+    def allowlisted(self, ips: Collection[str]) -> Optional[set[str]]:
+        """Записи из `ips`, целиком лежащие в белом списке входящих. None — белый список неизвестен:
+        сет не прочитался сейчас и ни разу не был прочитан раньше."""
+        trusted = self._trusted_networks()
+        if trusted is None:
+            return None
+        return {ip for ip in ips if _covered(ip, trusted)}
+
+    def _trusted_networks(self) -> Optional[frozenset[NetworkKey]]:
         members = self._list_members(self._get_allow_cfg("in")["set"])
-        if not members:
-            return set()
-        trusted = []
-        for member in members:
-            try:
-                trusted.append(ipaddress.ip_network(member, strict=False))
-            except ValueError:
-                continue
-        return {
-            ip for ip in ips
-            if any(ipaddress.ip_network(ip, strict=False).subnet_of(network) for network in trusted)
-        }
+        if members is None:
+            # Сбой чтения — не «белый список пуст»: отвечает последний прочитанный
+            return self._trusted_snapshot
+        keys = (_network_key(member) for member in members)
+        self._trusted_snapshot = frozenset(key for key in keys if key is not None)
+        return self._trusted_snapshot
 
     def bulk_add(self, ips: list[str], permanent: bool = True, direction: str = "in", timeout: int | None = None) -> tuple[int, int, list[str]]:
         set_name = self._resolve_set(permanent, direction)

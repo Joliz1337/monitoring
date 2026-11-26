@@ -86,9 +86,10 @@ class ServiceFixture(unittest.TestCase):
 
 
 class BanTests(ServiceFixture):
-    def test_new_destinations_reapply_the_config_then_the_client_list(self):
+    def test_client_list_is_written_before_the_config_is_rebuilt(self):
+        # Reload читает список из файла: клиент, записанный после reload, остался бы вне списка
         self.service.ban([CLIENT], FORBIDDEN, 600)
-        self.assertEqual(self.enforcer.calls, [("destinations",), ("clients", {CLIENT}), ("close", {CLIENT})])
+        self.assertEqual(self.enforcer.calls, [("clients", {CLIENT}), ("destinations",), ("close", {CLIENT})])
 
     def test_new_client_is_listed_before_its_connections_are_closed(self):
         self.service.ban([], FORBIDDEN, 1)
@@ -123,7 +124,7 @@ class BanTests(ServiceFixture):
         self.enforcer.rebuilt = True
         self.service.ban([OTHER], FORBIDDEN + ["10.0.0.2"], 600)
         self.assertEqual(self.enforcer.calls, [
-            ("destinations",), ("clients", {CLIENT, OTHER}), ("close", {CLIENT, OTHER}),
+            ("clients", {CLIENT, OTHER}), ("destinations",), ("close", {CLIENT, OTHER}),
         ])
 
     def test_changed_config_without_new_clients_keeps_the_list_and_closes_the_active(self):
@@ -138,6 +139,17 @@ class BanTests(ServiceFixture):
         report = self.service.ban([CLIENT, RELAY], FORBIDDEN, 600)
         self.assertEqual((report.added, report.skipped_allowlisted, report.total_clients), (1, 1, 1))
         self.assertEqual(self.state.active_clients(), frozenset({CLIENT}))
+
+    def test_unreadable_allowlist_adds_nobody(self):
+        # Белый список не прочитался: вышестоящий релей нечем отличить от клиента
+        self.service = DestBan(
+            self.state, [self.enforcer],
+            prepare_ips=im.IpsetManager().prepare_block_ips, allowlisted=lambda ips: None,
+        )
+        with self.assertLogs("app.services.dest_ban", level="ERROR"):
+            report = self.service.ban([CLIENT], FORBIDDEN, 600)
+        self.assertEqual((report.added, report.total_clients, report.destinations), (0, 0, 1))
+        self.assertEqual(self.enforcer.calls, [("destinations",)])
 
     def test_private_and_invalid_addresses_are_dropped(self):
         report = self.service.ban(["10.1.1.1", "nonsense", CLIENT], FORBIDDEN, 600)
@@ -161,20 +173,28 @@ class RoundTests(ServiceFixture):
         self.enforcer.calls.clear()
         self.clock.now += 601
         self.service.tick()
-        self.assertEqual(self.enforcer.calls, [("clients", {OTHER}), ("retry", {OTHER})])
+        self.assertEqual(self.enforcer.calls, [("clients", {OTHER}), ("destinations",), ("retry", {OTHER})])
 
-    def test_tick_without_changes_only_retries(self):
+    def test_tick_without_changes_checks_the_insert_and_retries(self):
         self.service.ban([CLIENT], FORBIDDEN, 600)
         self.enforcer.calls.clear()
         self.service.tick()
-        self.assertEqual(self.enforcer.calls, [("retry", {CLIENT})])
+        self.assertEqual(self.enforcer.calls, [("destinations",), ("retry", {CLIENT})])
+
+    def test_tick_that_restored_the_insert_closes_active_clients(self):
+        # Вставку вернул круг (обновили HAProxy, конфиг переписала раскатка): клиенты могли сидеть на запрещённых
+        self.service.ban([CLIENT], FORBIDDEN, 600)
+        self.enforcer.calls.clear()
+        self.enforcer.rebuilt = True
+        self.service.tick()
+        self.assertEqual(self.enforcer.calls, [("destinations",), ("close", {CLIENT}), ("retry", {CLIENT})])
 
     def test_sync_brings_enforcers_to_the_saved_state(self):
         self.service.ban([CLIENT], FORBIDDEN, 600)
         self.enforcer.calls.clear()
         self.state = DestBanState(self.state_path, self.clock)
         self.make_service().sync()
-        self.assertEqual(self.enforcer.calls, [("clients", {CLIENT})])
+        self.assertEqual(self.enforcer.calls, [("clients", {CLIENT}), ("destinations",)])
 
     def test_start_syncs_first_and_stop_ends_the_round(self):
         async def scenario() -> None:
@@ -183,7 +203,7 @@ class RoundTests(ServiceFixture):
             await self.service.stop()
 
         asyncio.run(scenario())
-        self.assertEqual(self.enforcer.calls, [("clients", set())])
+        self.assertEqual(self.enforcer.calls, [("clients", set()), ("destinations",)])
 
     def test_failed_round_does_not_stop_the_loop(self):
         def broken(active: frozenset[str]) -> None:
@@ -203,21 +223,54 @@ class RoundTests(ServiceFixture):
 
 
 class AllowlistedTests(unittest.TestCase):
+    LISTING = "Name: allowlist\nType: hash:net\nMembers:\n9.9.9.9\n45.0.0.0/8\n"
+
     def manager(self, listing: tuple[bool, str, str]) -> im.IpsetManager:
         manager = im.IpsetManager()
-        manager._run_cmd = lambda cmd, timeout=30: listing
+        self.listing = listing
+        manager._run_cmd = lambda cmd, timeout=30: self.listing
         return manager
 
     def test_addresses_and_ranges_inside_the_allowlist(self):
-        listing = "Name: allowlist\nType: hash:net\nMembers:\n9.9.9.9\n45.0.0.0/8\n"
-        manager = self.manager((True, listing, ""))
-        asked = {"9.9.9.9", "45.1.2.3", "45.1.0.0/16", "8.8.4.4", "44.0.0.0/7"}
-        self.assertEqual(manager.allowlisted(asked), {"9.9.9.9", "45.1.2.3", "45.1.0.0/16"})
+        manager = self.manager((True, self.LISTING, ""))
+        asked = {"9.9.9.9", "45.1.2.3", "45.1.0.0/16", "45.0.0.0/8", "8.8.4.4", "44.0.0.0/7", "9.9.9.8/31"}
+        self.assertEqual(manager.allowlisted(asked), {"9.9.9.9", "45.1.2.3", "45.1.0.0/16", "45.0.0.0/8"})
 
-    def test_unreadable_allowlist_filters_nothing(self):
+    def test_whole_internet_in_the_allowlist_covers_everyone(self):
+        manager = self.manager((True, "Members:\n0.0.0.0/0\n", ""))
+        self.assertEqual(manager.allowlisted({"8.8.4.4", "1.0.0.0/8"}), {"8.8.4.4", "1.0.0.0/8"})
+
+    def test_empty_allowlist_covers_nobody(self):
+        manager = self.manager((True, "Name: allowlist\nMembers:\n", ""))
+        self.assertEqual(manager.allowlisted({"9.9.9.9"}), set())
+
+    def test_thousands_of_entries_are_not_walked_for_every_address(self):
+        # 2000 нод дают белый список в тысячи записей: перебор «адрес × запись» с разбором занимал секунды
+        entries = "\n".join(f"10.{n // 250}.{n % 250}.1" for n in range(6000))
+        manager = self.manager((True, f"Members:\n{entries}\n", ""))
+        caught = {f"8.8.{n // 250}.{n % 250}" for n in range(500)} | {"10.3.7.1"}
+        parsed: list[str] = []
+        real = im.ipaddress.ip_network
+
+        def counting(value, strict=True):
+            parsed.append(value)
+            return real(value, strict=strict)
+
+        with mock.patch.object(im.ipaddress, "ip_network", counting):
+            self.assertEqual(manager.allowlisted(caught), {"10.3.7.1"})
+        self.assertLessEqual(len(parsed), 6000 + len(caught))
+
+    def test_unreadable_allowlist_is_unknown(self):
         manager = self.manager((False, "", "Kernel error"))
         with self.assertLogs("app.services.ipset_manager", level="ERROR"):
-            self.assertEqual(manager.allowlisted({"9.9.9.9"}), set())
+            self.assertIsNone(manager.allowlisted({"9.9.9.9"}))
+
+    def test_unreadable_allowlist_falls_back_to_the_last_one_read(self):
+        manager = self.manager((True, self.LISTING, ""))
+        manager.allowlisted({"9.9.9.9"})
+        self.listing = (False, "", "Kernel error")
+        with self.assertLogs("app.services.ipset_manager", level="ERROR"):
+            self.assertEqual(manager.allowlisted({"9.9.9.9", "8.8.4.4"}), {"9.9.9.9"})
 
 
 class RequestModelTests(unittest.TestCase):
@@ -228,11 +281,16 @@ class RequestModelTests(unittest.TestCase):
         self.assertEqual(DestBanRequest(destinations=[], timeout=1).destinations, [])
 
     def test_destinations_are_normalized_and_deduplicated(self):
-        request = DestBanRequest(destinations=[" 2001:0DB8::1 ", "Node.Example.com", "node.example.COM"], timeout=1)
+        request = DestBanRequest(destinations=[" 2001:0DB8::1 ", "Node.Example.com", "node.example.COM."], timeout=1)
         self.assertEqual(request.destinations, ["2001:db8::1", "node.example.com"])
 
+    def test_unusual_but_real_host_names_do_not_fail_the_whole_list(self):
+        # Имя сервера панель берёт из его URL как есть; отказ из-за одного имени снял бы запрет со всех релеев
+        names = ["node_1.example.com", "-edge.example.com", "xn--e1afmkfd.xn--p1ai"]
+        self.assertEqual(DestBanRequest(destinations=names, timeout=1).destinations, names)
+
     def test_bad_destination_is_rejected(self):
-        for bad in ("", "has space", "semi;colon", "-lead.example", "trail-", "a" * 254, "$(reboot)", "10.0.0.1:443"):
+        for bad in ("", "has space", "semi;colon", "tab\there", "a" * 254, "$(reboot)", "10.0.0.1:443", "пример.рф"):
             with self.subTest(destination=bad), self.assertRaises(ValidationError):
                 DestBanRequest(destinations=[bad], timeout=1)
 

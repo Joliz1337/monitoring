@@ -27,6 +27,11 @@ FRONTEND = "frontend"
 BACKEND = "backend"
 ADDRESS_FAMILY_PREFIXES = ("ipv4@", "ipv6@")
 ACCEPT_PROXY = "accept-proxy"
+# Правило с этими строками не делится на два набора: шаблон не раскладывается по адресам, а
+# use-server во втором наборе сослался бы на сервер, которого там нет
+UNSPLITTABLE = frozenset({"server-template", "use-server"})
+# HAProxy требует, чтобы эти значения не повторялись между секциями, — во второй набор они не копируются
+UNIQUE_PER_PROXY = frozenset({"id", "guid"})
 # server <имя> <адрес> — короче это не строка сервера
 MIN_SERVER_WORDS = 3
 MAX_PORT = 65535
@@ -55,7 +60,7 @@ def normalize_destination(host: str) -> str:
     try:
         return ipaddress.ip_address(host).compressed
     except ValueError:
-        return host.lower()
+        return host.lower().removesuffix(".")
 
 
 def server_host(address: str) -> str:
@@ -140,14 +145,20 @@ def _mirror_lines(lines: list[str], block: _Block, destinations: Collection[str]
     forbidden = allowed = 0
     for index in range(block.start + 1, _content_end(lines, block)):
         words = _words(lines[index])
-        if words and words[0] == "server-template":
+        if words and words[0] in UNSPLITTABLE:
             return None
+        if words and words[0] in UNIQUE_PER_PROXY:
+            continue
         if len(words) >= MIN_SERVER_WORDS and words[0] == "server":
             if server_host(words[2]) in destinations:
                 forbidden += 1
                 continue
             allowed += 1
         kept.append(lines[index])
+    # Комментарии и пустые строки, стоявшие перед убранным последним сервером: вырезание снимает
+    # второй набор только до его последней содержательной строки, и этот хвост копился бы
+    while kept and not _words(kept[-1]):
+        kept.pop()
     return kept if forbidden and allowed else None
 
 
