@@ -33,6 +33,7 @@ Where it does not work:
 - A server in the balancer is written as a domain. It only matches when it is the same domain as in the server's address in the panel.
 - The balancer leads to an intermediate relay. The ban of the final node behind it is not visible: the relay judges by the setting of the intermediate server itself.
 - The client arrives through another relay with PROXY protocol. New connections go to the allowed servers, while the ones already open are not dropped and run out on their own.
+- The relay's kernel is built without `CONFIG_INET_DIAG_DESTROY` and cannot close other processes' connections. The ban covers new connections, open ones run out on their own; the node says so in its log.
 
 ## How the warning works
 

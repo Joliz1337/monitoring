@@ -78,15 +78,22 @@ class FakeManager:
         return "New version created: 7\n" if command.startswith("prepare acl") else "\n"
 
 
+TWO_SOCKETS = "ESTAB 0 0 198.51.100.1:443 203.0.113.5:50001\nESTAB 0 0 198.51.100.1:443 203.0.113.5:50002\n"
+
+
 class FakeHost:
+    """`ss` на хосте: open_sockets — что он показывает по фильтру, closed — что печатает `ss -K`."""
+
     def __init__(self):
         self.commands: list[str] = []
-        self.stdout = ""
+        self.open_sockets = TWO_SOCKETS
+        self.closed = TWO_SOCKETS
         self.success = True
 
     def execute_sync(self, command: str, timeout: int = 30) -> SimpleNamespace:
         self.commands.append(command)
-        return SimpleNamespace(success=self.success, stdout=self.stdout, stderr="" if self.success else "boom")
+        stdout = self.closed if " -K " in command else self.open_sockets
+        return SimpleNamespace(success=self.success, stdout=stdout, stderr="" if self.success else "boom")
 
 
 class EnforcerFixture(unittest.TestCase):
@@ -192,17 +199,34 @@ class ClientListTests(EnforcerFixture):
 
 class CloseConnectionsTests(EnforcerFixture):
     def test_close_targets_only_guarded_ports(self):
-        self.host.stdout = "ESTAB 0 0 198.51.100.1:443 203.0.113.5:50001\nESTAB 0 0 198.51.100.1:443 203.0.113.5:50002\n"
         self.assertEqual(self.enforcer.close_connections({CLIENT}), 2)
-        self.assertEqual(self.host.commands, ["ss -K -H -t '( dst 203.0.113.5 ) and ( sport = :443 )'"])
+        self.assertEqual(self.host.commands, [
+            "ss -H -t '( dst 203.0.113.5 ) and ( sport = :443 )'",
+            "ss -K -H -t '( dst 203.0.113.5 ) and ( sport = :443 )'",
+        ])
 
     def test_port_ranges_and_several_clients(self):
         self.manager.config = self.manager.config.replace("bind *:443", "bind *:443\n    bind *:9000-9010")
         self.enforcer.close_connections({"203.0.113.6", CLIENT})
-        self.assertEqual(self.host.commands, [
+        self.assertEqual(self.host.commands[1], (
             "ss -K -H -t '( dst 203.0.113.5 or dst 203.0.113.6 ) and "
-            "( sport = :443 or ( sport >= :9000 and sport <= :9010 ) )'",
-        ])
+            "( sport = :443 or ( sport >= :9000 and sport <= :9010 ) )'"
+        ))
+
+    def test_client_without_open_connections_is_not_touched(self):
+        self.host.open_sockets = ""
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            self.assertEqual(self.enforcer.close_connections({CLIENT}), 0)
+        self.assertEqual(self.host.commands, ["ss -H -t '( dst 203.0.113.5 ) and ( sport = :443 )'"])
+
+    def test_kernel_that_cannot_destroy_sockets_is_warned_once(self):
+        # Ядро без CONFIG_INET_DIAG_DESTROY: ss -K завершается успешно и ничего не закрывает
+        self.host.closed = ""
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            self.assertEqual(self.enforcer.close_connections({CLIENT}), 0)
+            self.assertEqual(self.enforcer.close_connections({CLIENT}), 0)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("CONFIG_INET_DIAG_DESTROY", logs.output[0])
 
     def test_accept_proxy_only_rule_closes_nothing(self):
         self.manager.config = self.manager.config.replace("bind *:443", "bind *:443 accept-proxy")

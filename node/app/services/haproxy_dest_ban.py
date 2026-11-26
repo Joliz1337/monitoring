@@ -11,6 +11,7 @@ HAProxy применяет список только к новым соедин�
 import logging
 import os
 from collections.abc import Collection, Iterator
+from typing import Optional
 from uuid import uuid4
 
 from app.services.dest_ban import EnforcerStatus
@@ -51,6 +52,7 @@ class HAProxyDestBan:
         self._config_pending = False
         self._list_failing = False
         self._close_failing = False
+        self._destroy_unsupported_logged = False
 
     def destinations_changed(self) -> bool:
         result = self._manager.reapply_dest_ban()
@@ -94,18 +96,35 @@ class HAProxyDestBan:
         closed = 0
         for batch in _batches(sorted(clients), CLOSE_BATCH):
             client_filter = " or ".join(f"dst {client}" for client in batch)
-            result = self._executor.execute_sync(
-                f"ss -K -H -t '( {client_filter} ) and ( {port_filter} )'", timeout=SS_TIMEOUT_SEC,
-            )
-            if not result.success:
-                if not self._close_failing:
-                    logger.warning("Open connections of caught clients were not closed, the ban covers new "
-                                   "connections only: %s", (result.stderr or result.stdout).strip())
-                self._close_failing = True
-                continue
-            self._close_failing = False
-            closed += sum(1 for line in result.stdout.splitlines() if line.strip())
+            closed += self._close_matching(f"'( {client_filter} ) and ( {port_filter} )'")
         return closed
+
+    def _close_matching(self, socket_filter: str) -> int:
+        """Сколько соединений по фильтру закрыто. Сначала просмотр: на ядре без
+        CONFIG_INET_DIAG_DESTROY `ss -K` завершается успешно и молча ничего не закрывает — без
+        просмотра это не отличить от клиента, у которого открытых соединений нет."""
+        if not self._count_sockets(f"ss -H -t {socket_filter}"):
+            return 0
+        closed = self._count_sockets(f"ss -K -H -t {socket_filter}")
+        if closed is None:
+            return 0
+        if closed == 0 and not self._destroy_unsupported_logged:
+            self._destroy_unsupported_logged = True
+            logger.warning("The kernel did not close open connections of caught clients (CONFIG_INET_DIAG_DESTROY "
+                           "is off?): the ban covers new connections only")
+        return closed
+
+    def _count_sockets(self, command: str) -> Optional[int]:
+        """Число строк вывода `ss`; None — команда не выполнилась."""
+        result = self._executor.execute_sync(command, timeout=SS_TIMEOUT_SEC)
+        if not result.success:
+            if not self._close_failing:
+                logger.warning("Open connections of caught clients were not closed, the ban covers new "
+                               "connections only: %s", (result.stderr or result.stdout).strip())
+            self._close_failing = True
+            return None
+        self._close_failing = False
+        return sum(1 for line in result.stdout.splitlines() if line.strip())
 
     def retry(self, active: frozenset[str]) -> None:
         if self._config_pending and self.destinations_changed():
