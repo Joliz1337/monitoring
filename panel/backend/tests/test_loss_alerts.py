@@ -21,7 +21,7 @@ from pydantic import ValidationError  # noqa: E402
 
 from app.models import AlertSettings  # noqa: E402
 from app.routers import alerts  # noqa: E402
-from app.services import server_alerter  # noqa: E402
+from app.services import backend_quarantine_runner, server_alerter  # noqa: E402
 from app.services.latest_metrics import LatestMetrics  # noqa: E402
 from app.services.loss_alerts import (  # noqa: E402
     MIN_SAMPLES,
@@ -841,6 +841,138 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(sorted(record.quiet for record in history_records(events, {}, "ru")), [False, True])
 
 
+class AutoDisableTests(unittest.TestCase):
+    """Об адресе, о котором пишет сводка автоотключения, алерт в Telegram молчит: одна
+    авария — одно сообщение. Эпизод ведётся и идёт в историю, а о том, чего сводка не
+    называла, алерт говорит по-прежнему. Сообщения 2026-11-23: «потери снизились» в 7:28
+    и «адрес снова работает» в 7:33 — про одни и те же адреса."""
+
+    DEAD_ADDRESS = {TARGET: None}
+    DOWN = crowd(6, 6, loss=100)
+    BACK = crowd(0, 6)
+
+    def dead_address(self, policy: LossPolicy = POLICY) -> LossTracker:
+        """Сводка объявила адрес неработающим раньше, чем у алерта прошло удержание."""
+        tracker = LossTracker()
+        tracker.evaluate(self.DOWN, policy, 0, spoken=self.DEAD_ADDRESS)
+        self.opened = tracker.evaluate(self.DOWN, policy, 300, spoken=self.DEAD_ADDRESS)
+        return tracker
+
+    def test_dead_address_opens_in_history_only(self):
+        tracker = self.dead_address()
+        self.assertEqual(told(self.opened), [(EventKind.NEW, True)])
+        self.assertEqual(format_digest(self.opened, {}, POLICY, "ru"), [])
+        self.assertTrue(history_records(self.opened, {}, "ru")[0].quiet)
+        self.assertIn(TARGET, tracker.episodes)
+
+    def test_dead_address_ends_in_history_only(self):
+        tracker = self.dead_address()
+        tracker.evaluate(self.BACK, POLICY, 360, spoken=self.DEAD_ADDRESS)
+        ended = tracker.evaluate(self.BACK, POLICY, 1260, spoken=self.DEAD_ADDRESS)
+        self.assertEqual(told(ended), [(EventKind.RECOVERED, True)])
+        self.assertEqual(format_digest(ended, {}, POLICY, "ru"), [])
+
+    def test_ending_stays_silent_when_the_summary_said_alive_first(self):
+        # «Снова работает» пришло, пока у алерта ещё шло затишье
+        tracker = self.dead_address()
+        tracker.evaluate(self.BACK, POLICY, 360, spoken=self.DEAD_ADDRESS)
+        self.assertEqual(tracker.evaluate(self.BACK, POLICY, 960), [])
+        self.assertEqual(told(tracker.evaluate(self.BACK, POLICY, 1260)), [(EventKind.RECOVERED, True)])
+
+    def test_episode_told_before_the_summary_is_handed_over_to_it(self):
+        # Алерт успел написать первым. Дальше пишет сводка: ни «усилились», ни напоминаний,
+        # ни «снизились» вторым концом к её «снова работает»
+        policy = replace(POLICY, reminder_sec=3600)
+        tracker = LossTracker()
+        tracker.evaluate(crowd(6, 6), policy, 0)
+        self.assertEqual(told(tracker.evaluate(crowd(6, 6), policy, 300)), [(EventKind.NEW, False)])
+        tracker.evaluate(self.DOWN, policy, 360, spoken=self.DEAD_ADDRESS)
+        worse = tracker.evaluate(self.DOWN, policy, 660, spoken=self.DEAD_ADDRESS)
+        self.assertEqual(told(worse), [(EventKind.WORSE, True)])
+        for now in range(720, 8000, 60):
+            self.assertEqual(tracker.evaluate(self.DOWN, policy, now, spoken=self.DEAD_ADDRESS), [], msg=f"t={now}")
+        tracker.evaluate(self.BACK, policy, 8000, spoken=self.DEAD_ADDRESS)
+        self.assertEqual(told(tracker.evaluate(self.BACK, policy, 8900)), [(EventKind.RECOVERED, True)])
+
+    def test_loss_left_after_the_summary_is_told_with_the_current_level(self):
+        # Сводка сказала «снова работает», а половина релеев теряет треть подключений: автоотключению
+        # этого мало, сказать должен алерт — «потери», а не «почти не отвечает» от начала эпизода
+        tracker = self.dead_address()
+        self.assertEqual(tracker.episodes[TARGET].level, TOTAL_LEVEL)
+        self.assertEqual(tracker.evaluate(crowd(3, 6, loss=30), POLICY, 360, spoken=self.DEAD_ADDRESS), [])
+        left = tracker.evaluate(crowd(3, 6, loss=30), POLICY, 420)
+        self.assertEqual([(e.kind, e.level, e.quiet) for e in left], [(EventKind.NEW, 1, False)])
+        tracker.evaluate(self.BACK, POLICY, 480)
+        self.assertEqual(told(tracker.evaluate(self.BACK, POLICY, 1380)), [(EventKind.RECOVERED, False)])
+
+    def test_loss_left_below_the_threshold_is_not_news(self):
+        tracker = self.dead_address()
+        for now in range(360, 3000, 60):
+            self.assertEqual(tracker.evaluate(crowd(3, 6, loss=15), POLICY, now), [], msg=f"t={now}")
+
+    def test_other_addresses_are_told_as_usual(self):
+        other = observe(relay(100, ip="45.145.56.96"))
+        tracker = LossTracker()
+        tracker.evaluate({**self.DOWN, **other}, POLICY, 0, spoken=self.DEAD_ADDRESS)
+        events = tracker.evaluate({**self.DOWN, **other}, POLICY, 300, spoken=self.DEAD_ADDRESS)
+        self.assertEqual(sorted((e.target, e.quiet) for e in events), [("45.145.56.96:8443", False), (TARGET, True)])
+
+    def test_relays_named_by_the_summary_keep_the_address_silent(self):
+        # «Снова работает, отключён на 2 из 6 релеев»: оба релея в сводке названы
+        named = {TARGET: frozenset({1, 2})}
+        tracker = LossTracker()
+        tracker.evaluate(crowd(2, 6, loss=100), POLICY, 0, spoken=named)
+        opened = tracker.evaluate(crowd(2, 6, loss=100), POLICY, 300, spoken=named)
+        self.assertEqual(told(opened), [(EventKind.NEW, True)])
+        for now in range(360, 3000, 60):
+            self.assertEqual(tracker.evaluate(crowd(2, 6, loss=100), POLICY, now, spoken=named), [], msg=f"t={now}")
+
+    def test_relay_the_summary_did_not_name_is_told_after_the_hold(self):
+        # Третий релей начал терять адрес: всплеск — не новость, всё удержание — новость
+        named = {TARGET: frozenset({1, 2})}
+        tracker = LossTracker()
+        tracker.evaluate(crowd(2, 6, loss=100), POLICY, 0, spoken=named)
+        tracker.evaluate(crowd(2, 6, loss=100), POLICY, 300, spoken=named)
+        for now in (360, 600):
+            self.assertEqual(tracker.evaluate(crowd(3, 6, loss=100), POLICY, now, spoken=named), [], msg=f"t={now}")
+        self.assertEqual(told(tracker.evaluate(crowd(3, 6, loss=100), POLICY, 660, spoken=named)),
+                         [(EventKind.NEW, False)])
+
+    def test_loss_is_told_once_the_named_relays_return_the_address(self):
+        # Автоотключение вернуло адрес на всех релеях, а потери остались ниже его порога
+        named = {TARGET: frozenset({1, 2})}
+        tracker = LossTracker()
+        tracker.evaluate(crowd(2, 6, loss=100), POLICY, 0, spoken=named)
+        tracker.evaluate(crowd(2, 6, loss=100), POLICY, 300, spoken=named)
+        self.assertEqual(tracker.evaluate(crowd(2, 6, loss=30), POLICY, 360, spoken=named), [])
+        self.assertEqual([(e.kind, e.level, e.quiet) for e in tracker.evaluate(crowd(2, 6, loss=30), POLICY, 420)],
+                         [(EventKind.NEW, 1, False)])
+
+    def test_episode_told_before_the_disable_keeps_its_ending(self):
+        # Отключение на части релеев объявленный эпизод у алерта не забирает
+        named = {TARGET: frozenset({1})}
+        tracker = LossTracker()
+        tracker.evaluate(crowd(1, 6), POLICY, 0)
+        self.assertEqual(told(tracker.evaluate(crowd(1, 6), POLICY, 300)), [(EventKind.NEW, False)])
+        tracker.evaluate(self.BACK, POLICY, 360, spoken=named)
+        self.assertEqual(told(tracker.evaluate(self.BACK, POLICY, 1260, spoken=named)), [(EventKind.RECOVERED, False)])
+
+    def test_relay_problem_made_of_named_addresses_goes_to_history_only(self):
+        # Режим «все события»: автоотключение вывело на релее все три адреса и о каждом написало
+        named = {f"10.0.0.{n}:8443": frozenset({VK[0]}) for n in range(1, 4)}
+        tracker = LossTracker()
+        tracker.evaluate(relay_losing(3, 10), POLICY, 0, spoken=named)
+        events = tracker.evaluate(relay_losing(3, 10), POLICY, 300, spoken=named)
+        self.assertEqual(relay_told(events), [(RelayEventKind.OPEN, 3, True)])
+
+    def test_relay_problem_with_an_address_the_summary_did_not_name_is_told(self):
+        named = {f"10.0.0.{n}:8443": frozenset({VK[0]}) for n in range(1, 3)}
+        tracker = LossTracker()
+        tracker.evaluate(relay_losing(3, 10), POLICY, 0, spoken=named)
+        events = tracker.evaluate(relay_losing(3, 10), POLICY, 300, spoken=named)
+        self.assertEqual(relay_told(events), [(RelayEventKind.OPEN, 3, False)])
+
+
 class TotalOnlyEpisodeTests(unittest.TestCase):
     """Адрес с галочкой «только полные потери»: молчит до 95%, открывается сразу
     уровнем «почти не отвечает», снижается, как только все релеи ниже 95%."""
@@ -1116,6 +1248,18 @@ class AlerterWiringTests(unittest.IsolatedAsyncioTestCase):
         for now in (0, 300):
             self.feed(now, (1, "VK", 40.0), (2, "Timeweb", 0.0), (3, "Selectel", 0.0))
             await self.alerter._check_packet_loss(self.settings, set(), now)
+        events = self.alerter._send_loss_digest.await_args.args[1]
+        self.assertEqual(told(events), [(EventKind.NEW, True)])
+
+    async def test_address_the_auto_disable_summary_speaks_for_goes_to_history_only(self):
+        quarantine = SimpleNamespace(
+            tracker=SimpleNamespace(reserve_pairs=lambda: frozenset()),
+            spoken_targets=lambda: {"62.50.146.225:8443": None},
+        )
+        with mock.patch.object(backend_quarantine_runner, "get_quarantine_runner", return_value=quarantine):
+            for now in (0, 300):
+                self.feed(now, (1, "VK", 100.0), (2, "Timeweb", 100.0))
+                await self.alerter._check_packet_loss(self.settings, set(), now)
         events = self.alerter._send_loss_digest.await_args.args[1]
         self.assertEqual(told(events), [(EventKind.NEW, True)])
 

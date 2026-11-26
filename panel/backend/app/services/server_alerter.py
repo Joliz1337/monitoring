@@ -1174,11 +1174,11 @@ class ServerAlerter:
         policy = self._loss_policy(settings)
         rules = registry.target_rules()
         from app.services.backend_quarantine_runner import get_quarantine_runner
-        on_reserve = get_quarantine_runner().tracker.reserve_pairs()
-        observations = collect_observations(registry.fresh(), excluded, rules, on_reserve)
+        quarantine = get_quarantine_runner()
+        observations = collect_observations(registry.fresh(), excluded, rules, quarantine.tracker.reserve_pairs())
         events = self._loss.evaluate(
             observations, policy, now, total_only_targets(observations, rules),
-            held_targets(observations, held_ips),
+            held_targets(observations, held_ips), quarantine.spoken_targets(),
         )
         await self._save_loss_episodes()
         if events:

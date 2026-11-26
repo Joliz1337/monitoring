@@ -218,6 +218,61 @@ class RevivalTests(DeadTestCase):
         self.assertEqual(revive_hold(QuarantinePolicy(sustained_sec=1800)), 3600)
 
 
+class SpokenTests(DeadTestCase):
+    """О чём сводка уже говорит: об этих адресах алерт о потерях в Telegram молчит,
+    иначе одна авария приходит двумя сообщениями."""
+
+    def partly_revive(self) -> None:
+        """«Снова работает, отключён на 1 из 3 релеев»."""
+        self.die(1, 2, 3)
+        self.observe(pairs(1), votes(1, 2, 3), advance=60)
+        self.observe(pairs(1), votes(1, 2, 3), advance=REVIVE_HOLD_SEC)
+
+    def test_dead_address_is_spoken_for_whole(self):
+        self.assertEqual(self.tracker.spoken(), {})
+        self.die(1, 2, 3)
+        self.assertEqual(self.tracker.spoken(), {TARGET: None})
+
+    def test_address_below_the_threshold_is_not_spoken_for(self):
+        # Отключён на 2 из 10: в режиме умерших сводка о нём не писала
+        self.observe(pairs(1, 2), votes(*range(1, 11)))
+        self.assertEqual(self.tracker.spoken(), {})
+
+    def test_address_stays_spoken_for_until_it_is_announced_alive(self):
+        self.die(1, 2, 3)
+        healthy = votes(1, 2, 3)
+
+        self.observe(voters=healthy, advance=60)
+        self.assertEqual(self.tracker.spoken(), {TARGET: None})
+        self.observe(voters=healthy, advance=REVIVE_HOLD_SEC)
+        self.assertEqual(self.tracker.spoken(), {})
+
+    def test_partly_revived_address_names_the_relays_still_holding_it(self):
+        self.partly_revive()
+        self.assertEqual(self.tracker.spoken(), {TARGET: frozenset({1})})
+
+    def test_relay_that_disabled_the_address_later_is_not_named(self):
+        # О третьем релее сводка не говорила: его потери — дело алерта
+        self.partly_revive()
+        self.assertEqual(self.observe(pairs(1, 3), votes(1, 2, 3), advance=60), [])
+        self.assertEqual(self.tracker.spoken(), {TARGET: frozenset({1})})
+
+    def test_story_ends_when_the_named_relays_return_the_address(self):
+        self.partly_revive()
+        self.observe(pairs(3), votes(1, 2, 3), advance=60)
+        self.assertEqual(self.tracker.spoken(), {})
+
+    def test_address_that_dies_again_is_spoken_for_whole_again(self):
+        self.partly_revive()
+        self.assertEqual(kinds(self.observe(pairs(1, 2, 3), votes(1, 2, 3), advance=60)), [EventKind.DEAD])
+        self.assertEqual(self.tracker.spoken(), {TARGET: None})
+
+    def test_clear_forgets_what_was_spoken(self):
+        self.partly_revive()
+        self.tracker.clear()
+        self.assertEqual(self.tracker.spoken(), {})
+
+
 class NodeTests(DeadTestCase):
     def both(self, *relay_ids: int) -> tuple[list[Pair], dict[str, set[int]]]:
         failing = pairs(*relay_ids) + pairs(*relay_ids, target=SECOND)
@@ -341,15 +396,28 @@ class StorageTests(DeadTestCase):
 
         self.assertEqual(sorted(event.node_total for event in events), [2, 2])
 
+    def test_partly_revived_address_stays_spoken_for_across_a_restart(self):
+        self.die(1, 2, 3)
+        self.observe(pairs(1), votes(1, 2, 3), advance=60)
+        self.observe(pairs(1), votes(1, 2, 3), advance=REVIVE_HOLD_SEC)
+
+        self.restart()
+
+        self.assertEqual(self.tracker.spoken(), {TARGET: frozenset({1})})
+        self.assertEqual(self.observe(pairs(1), votes(1)), [])
+        self.assertEqual(self.tracker.spoken(), {TARGET: frozenset({1})})
+
     def test_unreadable_stored_row_is_skipped(self):
         self.die(1)
         rows = {**self.tracker.stored(), "1.1.1.1:443": {"holders": "many"}, "2.2.2.2:443": "garbage",
-                "3.3.3.3:443": {"holders": [1], "dead": {"relay_name": "no id"}}}
+                "3.3.3.3:443": {"holders": [1], "dead": {"relay_name": "no id"}},
+                "4.4.4.4:443": {"holders": [1], "dead": None, "partly_back": ["first"]}}
 
         restarted = DeadTracker()
         restarted.restore(rows, self.now)
 
         self.assertEqual(set(restarted.dead), {TARGET})
+        self.assertEqual(restarted.spoken(), {TARGET: None})
 
 
 if __name__ == "__main__":
