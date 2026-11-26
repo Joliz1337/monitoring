@@ -17,6 +17,23 @@ Click a server in the list to choose how it bans: the mode default («Don't ban�
 
 A whole folder can get ports too — use the settings button in its row: they apply to the folder's servers that have no setting of their own. A server's own setting wins over the folder; when it differs, the folder shows a warning icon naming those servers.
 
+## Mixed balancer
+
+A relay may have, behind one port, both servers where torrents are forbidden and servers where they are allowed. Banning ports does not fit here: it closes the whole port for the client, allowed servers included.
+
+That is what the «Keep caught clients off servers where torrents are forbidden» switch is for. A caught client stays on the relay but only reaches the servers without the ban. Its open connections are dropped the moment it is caught, and the term is the same «Ban duration». If every allowed server of the balancer is down, the caught client is refused.
+
+A server counts as forbidden when the blocker bans the whole IP on it according to «Where to ban». Nothing has to be marked by hand: the relay compares the server addresses in the balancer with the addresses of the panel's servers. A rule where every server is forbidden, or every server is allowed, is left alone — for the first case port bans remain.
+
+It works on relays with HAProxy; DNAT forwards are not covered yet. It requires node 10.36.3 and HAProxy 2.8 or newer. Relays on an older node are named under the switch.
+
+Where it does not work:
+
+- The balancer has an address that belongs to none of the panel's servers. Such an address counts as allowed.
+- A server in the balancer is written as a domain. It only matches when it is the same domain as in the server's address in the panel.
+- The balancer leads to an intermediate relay. The ban of the final node behind it is not visible: the relay judges by the setting of the intermediate server itself.
+- The client arrives through another relay with PROXY protocol. New connections go to the allowed servers, while the ones already open are not dropped and run out on their own.
+
 ## How the warning works
 
 With the webhook enabled the panel first sends a request to your endpoint (a bot that messages the user in Telegram, for example), waits the configured delay and only then bans. A failed webhook does not cancel the ban — the block happens regardless.
