@@ -2412,6 +2412,25 @@ async def _migrate_torrent_blocker_server_mode(conn):
         logger.warning(f"Could not migrate torrent_blocker_settings.excluded_server_ids: {e}")
 
 
+async def _migrate_torrent_blocker_dest_ban(conn):
+    """Выключатель запрета назначений блокировщика торрентов (services/torrent_dest_ban)."""
+    result = await conn.execute(text("""
+        SELECT column_name FROM information_schema.columns
+        WHERE table_name = 'torrent_blocker_settings'
+    """))
+    columns = {row[0] for row in result.fetchall()}
+    if not columns or "dest_ban_enabled" in columns:
+        return
+    try:
+        await conn.execute(text(
+            'ALTER TABLE torrent_blocker_settings ADD COLUMN "dest_ban_enabled" BOOLEAN DEFAULT FALSE'
+        ))
+        logger.info("Added column: torrent_blocker_settings.dest_ban_enabled")
+    except Exception as e:
+        if "already exists" not in str(e).lower():
+            logger.warning(f"Could not add torrent_blocker_settings.dest_ban_enabled: {e}")
+
+
 async def _migrate_node_update_step(conn):
     """Этап обновления ноды для статуса на «Обновлениях» — таблица старше колонки."""
     try:
@@ -2554,6 +2573,7 @@ async def init_db():
         await _migrate_haproxy_profile_options(conn)
         await _migrate_source_pool_manual(conn)
         await _migrate_torrent_blocker_server_mode(conn)
+        await _migrate_torrent_blocker_dest_ban(conn)
         await _migrate_node_update_step(conn)
         await _migrate_widen_secret_columns(conn)
         await _migrate_encrypt_secrets(conn)

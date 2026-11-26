@@ -26,6 +26,7 @@ from app.services.torrent_ban_scope import (
     server_rules_to_list,
 )
 from app.services.torrent_blocker import get_torrent_blocker_service
+from app.services.torrent_dest_ban import MIN_NODE_VERSION_DEST_BAN, dest_ban_unsupported_server_ids
 
 router = APIRouter(prefix="/torrent-blocker", tags=["torrent-blocker"])
 
@@ -69,6 +70,7 @@ class UpdateSettings(BaseModel):
     included_servers: Optional[list[ServerBanRule]] = Field(None, max_length=MAX_LISTED_SERVERS)
     excluded_folders: Optional[list[FolderBanRule]] = Field(None, max_length=MAX_LISTED_SERVERS)
     included_folders: Optional[list[FolderBanRule]] = Field(None, max_length=MAX_LISTED_SERVERS)
+    dest_ban_enabled: Optional[bool] = None
     webhook_enabled: Optional[bool] = None
     webhook_url: Optional[str] = Field(None, max_length=2000)
     webhook_secret: Optional[str] = Field(None, max_length=500)
@@ -95,6 +97,7 @@ def _settings_to_dict(s: TorrentBlockerSettings) -> dict:
         "included_servers": server_rules_to_list(parse_server_rules(s.included_servers)),
         "excluded_folders": folder_rules_to_list(parse_folder_rules(s.excluded_folders)),
         "included_folders": folder_rules_to_list(parse_folder_rules(s.included_folders)),
+        "dest_ban_enabled": bool(s.dest_ban_enabled),
         "webhook_enabled": s.webhook_enabled,
         "webhook_url": s.webhook_url or "",
         "webhook_secret": s.webhook_secret or "",
@@ -111,6 +114,7 @@ DEFAULTS = {
     "included_servers": [],
     "excluded_folders": [],
     "included_folders": [],
+    "dest_ban_enabled": False,
     "webhook_enabled": False,
     "webhook_url": "",
     "webhook_secret": "",
@@ -122,6 +126,8 @@ async def _settings_response(db: AsyncSession, settings: Optional[TorrentBlocker
     body = _settings_to_dict(settings) if settings else dict(DEFAULTS)
     body["port_ban_min_node_version"] = MIN_NODE_VERSION_PORT_BAN
     body["port_ban_unsupported_server_ids"] = await port_ban_unsupported_server_ids(db)
+    body["dest_ban_min_node_version"] = MIN_NODE_VERSION_DEST_BAN
+    body["dest_ban_unsupported_server_ids"] = await dest_ban_unsupported_server_ids(db)
     return body
 
 
@@ -163,6 +169,8 @@ async def update_settings(
         settings.excluded_folders = dump_folder_rules(_folder_rules_from_request(body.excluded_folders))
     if body.included_folders is not None:
         settings.included_folders = dump_folder_rules(_folder_rules_from_request(body.included_folders))
+    if body.dest_ban_enabled is not None:
+        settings.dest_ban_enabled = body.dest_ban_enabled
     if body.webhook_enabled is not None:
         settings.webhook_enabled = body.webhook_enabled
     if body.webhook_url is not None:

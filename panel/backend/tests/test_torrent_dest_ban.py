@@ -12,6 +12,7 @@ import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -178,6 +179,78 @@ class UnsupportedRelaysTest(unittest.TestCase):
         self.assertEqual(asyncio.run(dest_ban_unsupported_server_ids(Db())), [3, 5])
         self.assertIn("active_haproxy_profile_id IS NOT NULL", statements[0])
         self.assertIn("is_active", statements[0])
+
+
+class SettingsSchemaTest(unittest.TestCase):
+    def setUp(self):
+        try:
+            from app.routers import torrent_blocker as router
+        except ImportError as e:
+            self.skipTest(f"torrent_blocker router requires the panel runtime: {e}")
+        self.router = router
+
+    @staticmethod
+    def stored(dest_ban_enabled) -> SimpleNamespace:
+        return SimpleNamespace(
+            enabled=True, poll_interval_minutes=5, ban_duration_minutes=30, server_mode="exclude",
+            excluded_servers=None, included_servers=None, excluded_folders=None, included_folders=None,
+            dest_ban_enabled=dest_ban_enabled, webhook_enabled=False, webhook_url=None, webhook_secret=None,
+            webhook_delay_seconds=60,
+        )
+
+    def test_defaults_keep_the_switch_off(self):
+        self.assertIs(self.router.DEFAULTS["dest_ban_enabled"], False)
+
+    def test_settings_dict_carries_the_switch(self):
+        self.assertIs(self.router._settings_to_dict(self.stored(True))["dest_ban_enabled"], True)
+        # Строка настроек, созданная до миграции: в колонке NULL
+        self.assertIs(self.router._settings_to_dict(self.stored(None))["dest_ban_enabled"], False)
+
+    def test_update_schema_accepts_the_switch(self):
+        self.assertIs(self.router.UpdateSettings(dest_ban_enabled=True).dest_ban_enabled, True)
+        self.assertIsNone(self.router.UpdateSettings().dest_ban_enabled)
+
+    def test_response_names_the_gate_and_the_outdated_relays(self):
+        with mock.patch.object(self.router, "port_ban_unsupported_server_ids", mock.AsyncMock(return_value=[])), \
+                mock.patch.object(self.router, "dest_ban_unsupported_server_ids", mock.AsyncMock(return_value=[4])):
+            body = asyncio.run(self.router._settings_response(object(), None))
+        self.assertEqual(
+            (body["dest_ban_enabled"], body["dest_ban_min_node_version"], body["dest_ban_unsupported_server_ids"]),
+            (False, "10.36.3", [4]),
+        )
+
+    def test_model_column_is_off_by_default(self):
+        from app.models import TorrentBlockerSettings
+        self.assertIs(TorrentBlockerSettings.__table__.c.dest_ban_enabled.default.arg, False)
+
+
+class MigrationTest(unittest.TestCase):
+    class Conn:
+        def __init__(self, columns: list[str]):
+            self.columns = columns
+            self.statements: list[str] = []
+
+        async def execute(self, statement):
+            self.statements.append(str(statement))
+            return SimpleNamespace(fetchall=lambda: [(column,) for column in self.columns])
+
+    def migrate(self, columns: list[str]) -> list[str]:
+        try:
+            from app.database import _migrate_torrent_blocker_dest_ban
+        except ImportError as e:
+            self.skipTest(f"database requires the panel runtime: {e}")
+        conn = self.Conn(columns)
+        asyncio.run(_migrate_torrent_blocker_dest_ban(conn))
+        return [statement for statement in conn.statements if "ALTER" in statement]
+
+    def test_column_is_added_once(self):
+        self.assertEqual(self.migrate(["id", "enabled"]), [
+            'ALTER TABLE torrent_blocker_settings ADD COLUMN "dest_ban_enabled" BOOLEAN DEFAULT FALSE',
+        ])
+        self.assertEqual(self.migrate(["id", "enabled", "dest_ban_enabled"]), [])
+
+    def test_missing_table_is_left_to_create_all(self):
+        self.assertEqual(self.migrate([]), [])
 
 
 if __name__ == "__main__":

@@ -753,6 +753,9 @@ class TorrentBlockerSettings(Base):
     included_servers = Column(Text, nullable=True)
     excluded_folders = Column(Text, nullable=True)
     included_folders = Column(Text, nullable=True)
+    # Запрет назначений (services/torrent_dest_ban): в балансере релея, где есть серверы и с запретом
+    # торрентов, и без него, пойманный клиент попадает только на серверы без запрета
+    dest_ban_enabled = Column(Boolean, default=False)
 
     # Вебхук-предупреждение: панель уведомляет внешний сервис (бота) о грядущем бане,
     # ждёт webhook_delay_seconds (грейс-период для пользователя), затем банит IP.
