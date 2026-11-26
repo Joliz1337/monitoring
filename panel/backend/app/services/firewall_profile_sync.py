@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session, async_session_maker
 from app.models import Server, FirewallProfile, FirewallSyncLog
+from app.services.blocklist_manager import get_blocklist_manager
 from app.services.firewall_proxy_guard import proxy_lockout_message
 from app.services.haproxy_profile_sync import is_server_online
 from app.services.http_client import get_node_apply_client, node_auth_headers
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 MAX_CONCURRENT_SYNCS = 10
 APPLY_TIMEOUT_SECONDS = 120.0
 QUEUED_MESSAGE = "Сервер офлайн — синхронизация отложена до восстановления"
+ALLOWLIST_FIRST_MESSAGE = "Белый список не доставлен на ноду ({reason}) — профиль не применён"
 
 
 @dataclass
@@ -150,6 +152,17 @@ async def _sync_single_server(
         lockout = await proxy_lockout_message(server, rules, default_in)
         if lockout:
             return await _log_failure(db, server, profile_id, lockout, rules_hash)
+
+        # Белый список — раньше профиля: запрет входящих пропускает только свои
+        # правила и его. Без списка профиль отрезал бы от ноды панель и соседние
+        # ноды, и довезти список после этого было бы уже некому
+        allowlist_refusal = await get_blocklist_manager().deliver_allowlist(server)
+        if allowlist_refusal:
+            return await _log_failure(
+                db, server, profile_id,
+                ALLOWLIST_FIRST_MESSAGE.format(reason=allowlist_refusal), rules_hash,
+                retryable=queue_failures,
+            )
 
         try:
             client = get_node_apply_client(server)

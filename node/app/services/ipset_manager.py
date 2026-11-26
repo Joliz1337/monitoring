@@ -428,16 +428,32 @@ class IpsetManager:
         адреса мимо UFW и мимо запасного DROP в INPUT/OUTPUT (тот исключения не
         несёт). Вызывается после операций, способных поставить запасной DROP
         выше (init_sets, set_timeout)."""
-        cfg = self._get_allow_cfg(direction)
-        rule = ["-m", "set", "--match-set", cfg["set"], cfg["match"], "-j", "ACCEPT"]
+        chain, rule = self._allow_accept_rule(direction)
         # idempotent: снимаем дубликаты, затем ставим единственное правило на верх
-        while self._run_iptables(["-C", cfg["chain"]] + rule)[0]:
-            self._run_iptables(["-D", cfg["chain"]] + rule)
-        success, _, stderr = self._run_iptables(["-I", cfg["chain"], "1"] + rule)
+        while self._run_iptables(["-C", chain] + rule)[0]:
+            self._run_iptables(["-D", chain] + rule)
+        success, _, stderr = self._run_iptables(["-I", chain, "1"] + rule)
         if success:
-            logger.info(f"Allowlist ACCEPT rule on top of {cfg['chain']} ({direction})")
+            logger.info(f"Allowlist ACCEPT rule on top of {chain} ({direction})")
         else:
             logger.error(f"Failed to add allowlist ACCEPT rule ({direction}): {stderr}")
+
+    def _allow_accept_rule(self, direction: str) -> tuple[str, list[str]]:
+        cfg = self._get_allow_cfg(direction)
+        return cfg["chain"], ["-m", "set", "--match-set", cfg["set"], cfg["match"], "-j", "ACCEPT"]
+
+    def _restore_allow_rule(self, direction: str) -> None:
+        """Вернуть ACCEPT белого списка, если его сняли в обход агента.
+
+        `iptables -F` или чужой скрипт оставляют набор без правила: он перестаёт
+        на что-либо влиять, а панель по-прежнему считает список доставленным.
+        Правило на месте не трогаем: снять и поставить заново — на миг
+        пропустить доверенный адрес мимо него, прямо под запрет UFW."""
+        chain, rule = self._allow_accept_rule(direction)
+        if self._run_iptables(["-C", chain] + rule)[0]:
+            return
+        logger.warning(f"Allowlist ACCEPT rule is missing in {chain} — putting it back")
+        self._ensure_allow_rule_priority(direction)
 
     # ── ping (ICMP echo-request) ──
 
@@ -562,8 +578,11 @@ class IpsetManager:
         if not success:
             logger.error(f"Failed to set up port ban: {msg}")
 
-        self._load_permanent_ips()
+        # Белый список — первым: после ребута хоста UFW уже поднят со своим
+        # запретом, и до этой строки панель и соседние ноды до ноды не достают.
+        # Блок-лист на сотни тысяч адресов грузится секундами — ждать его им незачем
         self._load_allow_ips()
+        self._load_permanent_ips()
 
         self._initialized = True
         logger.info("IpsetManager initialized successfully (in + out, block + allow)")
@@ -940,6 +959,8 @@ class IpsetManager:
                 invalid_ips.append(ip)
 
         with self._mutate_lock:
+            self._restore_allow_rule(direction)
+
             members = self._list_members(set_name)
             if members is None:
                 return False, f"Cannot read current contents of {set_name}", {}

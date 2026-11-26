@@ -49,6 +49,11 @@ ALLOW_SYNC_TIMEOUT = 20.0
 # их не соблюдает и держало бы рассылку белого списка бесконечно.
 # Три запроса: белый список in, out и настройка ping
 ALLOW_PUSH_BUDGET = 3 * ALLOW_SYNC_TIMEOUT + 5
+# Доставка по требованию — те же два запроса белого списка, без ping
+ALLOW_DELIVERY_BUDGET = 2 * ALLOW_SYNC_TIMEOUT + 5
+# Раскатка профиля идёт по ноде, а сборка белого списка обходит адреса всего
+# парка. Снимок живёт недолго: адрес ноды меняется и без правок в панели
+ALLOW_SNAPSHOT_TTL_SECONDS = 30
 SYNC_TIMEOUT_IPS_PER_SEC = 40_000  # +1 сек к таймауту синка на каждые 40k IP
 SYNC_BUDGET_SLACK = 10.0  # запас бюджета ноды поверх суммы таймаутов её запросов
 # Сколько живут собранные общие списки: ожившие ноды синхронизируются по одной,
@@ -63,6 +68,7 @@ DIRECTIONS = ("in", "out")
 QUEUED_MESSAGE = "Сервер офлайн — синхронизация отложена до восстановления"
 DENIED_MESSAGE = "Нода закрыла блокировку IP в своих настройках"
 ALLOW_FAILED_MESSAGE = "Нода не приняла белый список"
+BLOCK_HELD_MESSAGE = "Нода не приняла белый список — блок-лист не отправлен"
 UNCHANGED_MESSAGE = "Список не менялся — нода уже его приняла"
 
 DEFAULT_SOURCES = [
@@ -185,6 +191,12 @@ class BlocklistManager:
         self._shared_cache: Optional[dict] = None
         self._shared_expiry: Optional[asyncio.TimerHandle] = None
         self._shared_build: Optional[asyncio.Task] = None
+        # Снимок белого списка для доставки по требованию: срок годности и
+        # политика. Номер растёт при каждом сбросе — по нему сборка узнаёт,
+        # что началась до правки
+        self._allow_snapshot: Optional[tuple[float, AllowPolicy]] = None
+        self._allow_snapshot_lock = asyncio.Lock()
+        self._allow_snapshot_version = 0
         # Парку причитается полный синк: источник сменился либо прошлый синк
         # сорвался целиком (недоступен источник, сбой БД), и до нод это ещё
         # не дошло — суточный цикл досинхронизирует
@@ -558,6 +570,8 @@ class BlocklistManager:
         if self._shared_expiry is not None:
             self._shared_expiry.cancel()
             self._shared_expiry = None
+        self._allow_snapshot = None
+        self._allow_snapshot_version += 1
 
     @staticmethod
     def _sync_timeout(ip_count: int) -> float:
@@ -744,7 +758,12 @@ class BlocklistManager:
         block_digests: dict[str, str],
         known: DeliveredLists,
     ) -> dict:
-        """Отправить ноде списки, которых на ней ещё нет, и настройку ping."""
+        """Отправить ноде списки, которых на ней ещё нет, и настройку ping.
+
+        Белый список обоих направлений — раньше блок-листа: в блок-листе может
+        оказаться сеть панели или соседней ноды, и пока исключать из запрета
+        нечего, нода отрезала бы и их, и доставку самого белого списка.
+        Направление, чей белый список нода не приняла, блок-лист не получает."""
         server_result = {
             "server_id": server.id,
             "server_name": server.name,
@@ -753,22 +772,29 @@ class BlocklistManager:
             "out": {},
         }
 
+        allow_replies: dict[str, tuple[bool, str, dict]] = {}
+        for direction in DIRECTIONS:
+            lists = shared[direction]
+            allow_replies[direction] = await self._send_if_changed(
+                known.allow, direction, lists["allow_digest"],
+                partial(self.sync_allow_to_node, server, lists["allow"], direction=direction),
+            )
+
         for direction in DIRECTIONS:
             lists = shared[direction]
             extra = extras[direction]
-            allow_ips = lists["allow"]
+            allow_ok, allow_msg, allow_data = allow_replies[direction]
             try:
-                success, message, data = await self._send_if_changed(
-                    known.block, direction, block_digests[direction],
-                    partial(self._send_block, server, lists, extra, direction),
-                )
-                allow_ok, allow_msg, allow_data = await self._send_if_changed(
-                    known.allow, direction, lists["allow_digest"],
-                    partial(self.sync_allow_to_node, server, allow_ips, direction=direction),
-                )
+                if allow_ok:
+                    success, message, data = await self._send_if_changed(
+                        known.block, direction, block_digests[direction],
+                        partial(self._send_block, server, lists, extra, direction),
+                    )
+                else:
+                    success, message, data = False, BLOCK_HELD_MESSAGE, {}
 
                 server_result[direction] = {
-                    "success": success and allow_ok,
+                    "success": success,
                     "message": message,
                     "ip_count": lists["count"] + len(extra),
                     "added": data.get("added", 0),
@@ -776,12 +802,12 @@ class BlocklistManager:
                     "allow": {
                         "success": allow_ok,
                         "message": allow_msg,
-                        "ip_count": len(allow_ips),
+                        "ip_count": len(lists["allow"]),
                         "added": allow_data.get("added", 0),
                         "removed": allow_data.get("removed", 0),
                     },
                 }
-                if not (success and allow_ok):
+                if not success:
                     server_result["success"] = False
             except Exception as e:
                 logger.error(f"Failed to sync {direction} to {server.name}: {e}")
@@ -1191,6 +1217,70 @@ class BlocklistManager:
         if not ok:
             logger.warning(f"Ping block to {server.name} failed: {message}")
         return ok
+
+    async def deliver_allowlist(self, server: Server) -> Optional[str]:
+        """Положить на ноду белый список и дождаться её подтверждения.
+
+        Зовётся перед тем, что режет входящий трафик (firewall-профиль): пока
+        списка на ноде нет, запрет входящих отрезал бы от неё панель и соседние
+        ноды, и довезти список было бы уже некому. Отправляется всегда, даже
+        если нода этот список уже подтверждала: её набор мог опустеть без
+        ведома панели (пересозданный volume), а лишний запрос дешевле
+        отрезанной ноды.
+
+        None — список на ноде, иначе причина, по которой его там нет. Нода,
+        закрывшая раздел ipset, белый список от панели не принимает вовсе —
+        препятствием это не считается."""
+        if not server_allows(server, Capability.IPSET, write=True):
+            return None
+        try:
+            policy = await self._fresh_allow_policy()
+        except Exception as e:  # noqa: BLE001 — сборка ходит в БД и DNS; отказом должна стать любая её ошибка
+            logger.error(f"Allowlist for {server.name} was not built: {e}")
+            return f"белый список не собран: {e}"
+
+        known = self._delivered[server.id]
+        async with self._allow_http_sem:
+            try:
+                refusal = await asyncio.wait_for(
+                    self._resend_allow_lists(server, policy, known), timeout=ALLOW_DELIVERY_BUDGET
+                )
+            except asyncio.TimeoutError:
+                refusal = "Timeout"
+        if refusal is None:
+            # Снимок мог оказаться не тем списком, что разослан парку
+            self._note_allow_sent(policy.digest())
+        return refusal
+
+    async def _resend_allow_lists(
+        self, server: Server, policy: AllowPolicy, known: DeliveredLists
+    ) -> Optional[str]:
+        for direction in DIRECTIONS:
+            # Прежнее подтверждение не в счёт — список уходит заново
+            known.allow.pop(direction, None)
+            accepted, message, _ = await self._send_if_changed(
+                known.allow, direction, policy.list_digests[direction],
+                partial(self.sync_allow_to_node, server, policy.ips[direction], direction=direction),
+            )
+            if not accepted:
+                return message
+        return None
+
+    async def _fresh_allow_policy(self) -> AllowPolicy:
+        """Белый список для доставки по одной ноде — один на всех, кто просит разом.
+
+        Раскатка профиля на весь парк запрашивает его для каждой ноды, а
+        сборка обходит адреса всех серверов: на 2000 нод это 2000 обходов."""
+        async with self._allow_snapshot_lock:
+            snapshot = self._allow_snapshot
+            if snapshot is not None and time.monotonic() < snapshot[0]:
+                return snapshot[1]
+            version = self._allow_snapshot_version
+            policy = await self.build_allow_policy()
+            # Сборка, начатая до правки, могла прочитать старые правила — не храним
+            if version == self._allow_snapshot_version:
+                self._allow_snapshot = (time.monotonic() + ALLOW_SNAPSHOT_TTL_SECONDS, policy)
+            return policy
 
     async def _allowlist_loop(self) -> None:
         await asyncio.sleep(ALLOWLIST_START_DELAY)

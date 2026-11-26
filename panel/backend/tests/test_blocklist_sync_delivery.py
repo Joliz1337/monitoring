@@ -107,6 +107,8 @@ class DeliveryTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.sent: list[tuple] = []
         self.block_reply = (True, "Synced", {})
+        # Направления, чей белый список нода сейчас не принимает
+        self.refused_allow: set[str] = set()
 
         self.manager = bm.BlocklistManager()
         self.manager.build_allow_policy = self._allow_policy
@@ -175,6 +177,8 @@ class DeliveryTestCase(unittest.IsolatedAsyncioTestCase):
 
     async def _send_allow(self, server, ips: list[str], direction: str = "in") -> tuple[bool, str, dict]:
         self.sent.append(("allow", server.id, direction))
+        if direction in self.refused_allow:
+            return False, "HTTP 500", {}
         return True, "Synced", {}
 
     async def _send_ping(self, server, block: bool) -> tuple[bool, str]:
@@ -260,7 +264,8 @@ class QueueWaitTest(DeliveryTestCase):
 
 BLOCK_IN, ALLOW_IN = ("block", 1, "in"), ("allow", 1, "in")
 BLOCK_OUT, ALLOW_OUT = ("block", 1, "out"), ("allow", 1, "out")
-ALL_LISTS = [BLOCK_IN, ALLOW_IN, BLOCK_OUT, ALLOW_OUT]
+# Белый список обоих направлений — раньше блок-листа
+ALL_LISTS = [ALLOW_IN, ALLOW_OUT, BLOCK_IN, BLOCK_OUT]
 
 
 class UnchangedListsTest(DeliveryTestCase):
@@ -368,6 +373,181 @@ class UnchangedListsTest(DeliveryTestCase):
         del self.manager._sync_budget
         await self.deliver()
         self.assertEqual(self.lists_sent(), [BLOCK_IN])
+
+
+class AllowlistBeforeBlocklistTest(DeliveryTestCase):
+    """Белый список ложится на ноду раньше блок-листа.
+
+    В блок-листе может оказаться сеть панели или соседней ноды. Пока белого
+    списка на ноде нет, исключать из запрета нечего: нода отрезала бы и их,
+    и доставку самого белого списка."""
+
+    async def asyncSetUp(self) -> None:
+        self.server = self.add_node(1)
+
+    async def test_both_allow_lists_go_before_any_block_list(self):
+        await self.manager.sync_all_nodes()
+        self.assertEqual(self.sent, [*ALL_LISTS, ("ping", 1, False)])
+
+    async def test_block_list_is_held_back_while_its_allow_list_is_refused(self):
+        self.refused_allow = {"in"}
+        results = await self.manager.sync_all_nodes()
+
+        self.assertEqual(self.lists_sent(), [ALLOW_IN, ALLOW_OUT, BLOCK_OUT])
+        self.assertFalse(results[1]["success"])
+        self.assertEqual(results[1]["in"]["message"], bm.BLOCK_HELD_MESSAGE)
+        self.assertFalse(results[1]["in"]["allow"]["success"])
+        self.assertTrue(results[1]["out"]["success"])
+
+    async def test_held_back_block_list_follows_the_accepted_allow_list(self):
+        self.refused_allow = {"in"}
+        await self.manager.sync_all_nodes()
+        self.sent.clear()
+
+        self.refused_allow = set()
+        results = await self.manager.sync_all_nodes()
+        self.assertEqual(self.lists_sent(), [ALLOW_IN, BLOCK_IN])
+        self.assertTrue(results[1]["success"])
+
+    async def test_debt_names_the_allow_list_as_the_reason(self):
+        self.refused_allow = {"in"}
+        self.assertEqual(await self.manager.sync_nodes_by_ids([1]), {1: bm.BLOCK_HELD_MESSAGE})
+
+
+class DeliverAllowlistTest(DeliveryTestCase):
+    """Белый список по требованию — перед тем, что режет входящий трафик.
+
+    Firewall-профиль с запретом входящих пропускает только свои правила и
+    белый список. Пока списка на ноде нет, профиль отрезал бы от неё панель,
+    и довезти список после этого было бы уже некому."""
+
+    SHORT_TTL = 0.05
+
+    async def asyncSetUp(self) -> None:
+        self.server = self.add_node(1)
+        self.policy_builds = 0
+        self.manager.build_allow_policy = self._counted_policy
+
+    async def _counted_policy(self) -> "bm.AllowPolicy":
+        self.policy_builds += 1
+        return self.policy
+
+    async def test_node_confirms_both_directions(self):
+        self.assertIsNone(await self.manager.deliver_allowlist(self.server))
+        self.assertEqual(self.sent, [ALLOW_IN, ALLOW_OUT])
+
+    async def test_list_goes_even_to_a_node_that_already_confirmed_it(self):
+        # Набор на ноде мог опустеть без ведома панели (пересозданный volume):
+        # лишний запрос дешевле ноды, отрезанной от панели
+        await self.manager.sync_all_nodes()
+        self.sent.clear()
+
+        self.assertIsNone(await self.manager.deliver_allowlist(self.server))
+        self.assertEqual(self.sent, [ALLOW_IN, ALLOW_OUT])
+
+    async def test_delivered_list_is_not_sent_again_by_the_full_sync(self):
+        await self.manager.deliver_allowlist(self.server)
+        self.sent.clear()
+
+        await self.manager.sync_all_nodes()
+        self.assertEqual(self.lists_sent(), [BLOCK_IN, BLOCK_OUT])
+
+    async def test_refusal_is_reported_with_its_reason(self):
+        self.refused_allow = {"in"}
+        self.assertEqual(await self.manager.deliver_allowlist(self.server), "HTTP 500")
+        self.assertEqual(self.sent, [ALLOW_IN])
+
+    async def test_refused_list_is_forgotten(self):
+        # Часть списка могла лечь на ноду до отказа — что на ней, неизвестно
+        await self.manager.sync_all_nodes()
+        self.refused_allow = {"in"}
+        await self.manager.deliver_allowlist(self.server)
+        self.sent.clear()
+
+        self.refused_allow = set()
+        await self.manager.sync_all_nodes()
+        self.assertEqual(self.lists_sent(), [ALLOW_IN])
+
+    async def test_hung_node_is_cut_off(self):
+        # Повисшее SOCKS-рукопожатие таймауты httpx не соблюдает, а раскатка
+        # профиля держит на этой ноде один из десяти своих слотов
+        async def hang(server, ips, direction="in"):
+            await asyncio.sleep(30)
+
+        self.manager.sync_allow_to_node = hang
+        with mock.patch.object(bm, "ALLOW_DELIVERY_BUDGET", 0.05):
+            self.assertEqual(await self.manager.deliver_allowlist(self.server), "Timeout")
+
+    async def test_node_that_closed_the_section_is_not_an_obstacle(self):
+        # Такая нода белый список от панели не принимает вовсе — её профиль
+        # применяется как раньше
+        closed = self.add_node(2, capabilities='{"ipset":"no"}')
+        self.assertIsNone(await self.manager.deliver_allowlist(closed))
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.policy_builds, 0)
+
+    async def test_fleet_rollout_builds_the_policy_once(self):
+        # Профиль раскатывается по ноде, а сборка политики обходит адреса
+        # всего парка: на 2000 нод это были бы 2000 обходов
+        nodes = [self.add_node(server_id) for server_id in range(2, 202)]
+        refusals = await asyncio.gather(*(self.manager.deliver_allowlist(n) for n in nodes))
+        self.assertEqual(set(refusals), {None})
+        self.assertEqual(self.policy_builds, 1)
+
+    async def test_changed_allow_list_is_built_anew(self):
+        await self.manager.deliver_allowlist(self.server)
+        self.manager.request_allowlist_push()
+        await self.manager.deliver_allowlist(self.server)
+        self.assertEqual(self.policy_builds, 2)
+
+    async def test_snapshot_is_not_kept_past_its_ttl(self):
+        # Адрес ноды меняется и без правок в панели — долгая раскатка не
+        # должна развозить список, собранный в её начале
+        with mock.patch.object(bm, "ALLOW_SNAPSHOT_TTL_SECONDS", self.SHORT_TTL):
+            await self.manager.deliver_allowlist(self.server)
+            await asyncio.sleep(self.SHORT_TTL * 3)
+            await self.manager.deliver_allowlist(self.server)
+        self.assertEqual(self.policy_builds, 2)
+
+    async def test_snapshot_built_across_a_change_is_not_kept(self):
+        release = asyncio.Event()
+
+        async def slow_policy() -> "bm.AllowPolicy":
+            self.policy_builds += 1
+            await release.wait()
+            return self.policy
+
+        self.manager.build_allow_policy = slow_policy
+        first = asyncio.create_task(self.manager.deliver_allowlist(self.server))
+        await asyncio.sleep(0.01)
+        self.manager.request_allowlist_push()
+        release.set()
+        await first
+
+        await self.manager.deliver_allowlist(self.server)
+        self.assertEqual(self.policy_builds, 2)
+
+    async def test_list_the_fleet_has_not_seen_yet_requests_a_push(self):
+        # Иначе у этой ноды список оказался бы новее, чем у остального парка,
+        # а рассылка считала бы, что всем уже всё разослано
+        self.manager._allowlist_pushed_hash = "the list pushed before"
+        await self.manager.deliver_allowlist(self.server)
+        self.assertTrue(self.manager._allowlist_requested.is_set())
+
+    async def test_list_the_fleet_already_has_requests_nothing(self):
+        self.manager._allowlist_pushed_hash = self.policy.digest()
+        await self.manager.deliver_allowlist(self.server)
+        self.assertFalse(self.manager._allowlist_requested.is_set())
+
+    async def test_policy_that_cannot_be_built_is_a_refusal(self):
+        async def broken() -> "bm.AllowPolicy":
+            raise RuntimeError("database is down")
+
+        self.manager.build_allow_policy = broken
+        with self.assertLogs(bm.logger, level="ERROR"):
+            refusal = await self.manager.deliver_allowlist(self.server)
+        self.assertIn("database is down", refusal)
+        self.assertEqual(self.sent, [])
 
 
 class OneDeliveryPerNodeTest(DeliveryTestCase):
@@ -660,7 +840,7 @@ class DailyTickTest(DeliveryTestCase):
         await self.manager._refresh_and_sync()
         self.assertEqual(
             self.lists_sent(),
-            [("block", 2, "in"), ("allow", 2, "in"), ("block", 2, "out"), ("allow", 2, "out")],
+            [("allow", 2, "in"), ("allow", 2, "out"), ("block", 2, "in"), ("block", 2, "out")],
         )
 
     async def test_offline_node_is_left_to_its_return(self):

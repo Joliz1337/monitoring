@@ -8,6 +8,7 @@
 правило, не уничтожается.
 """
 
+import json
 import sys
 import tempfile
 import unittest
@@ -97,10 +98,10 @@ class BlockRulesTestCase(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.addCleanup(self.tmp.cleanup)
 
-    def start_agent(self, host: FakeHost) -> im.IpsetManager:
+    def start_agent(self, host: FakeHost, restore=None) -> im.IpsetManager:
         manager = im.IpsetManager()
         manager._run_cmd = host.run
-        manager._run_ipset_restore = lambda lines, timeout=180: (True, "", "")
+        manager._run_ipset_restore = restore or (lambda lines, timeout=180: (True, "", ""))
         ok, message = manager.init_sets()
         self.assertTrue(ok, message)
         return manager
@@ -160,6 +161,67 @@ class PlacementTest(BlockRulesTestCase):
         for table, rules in host.rules.items():
             with self.subTest(table=table):
                 self.assertCountEqual(rules, before[table])
+
+
+ACCEPT_RULES = {
+    "in": ["INPUT", "-m", "set", "--match-set", im.SET_ALLOW, "src", "-j", "ACCEPT"],
+    "out": ["OUTPUT", "-m", "set", "--match-set", im.SET_ALLOW_OUT, "dst", "-j", "ACCEPT"],
+}
+
+
+class AllowlistFirstTest(BlockRulesTestCase):
+    """Белый список вступает в силу раньше блок-листа и не теряет своё правило.
+
+    После ребута хоста сетов нет, а UFW уже поднят со своим запретом входящих:
+    пока агент не вернёт белый список, панель до ноды не достаёт — и ждала бы,
+    пока загрузится блок-лист на сотни тысяч адресов."""
+
+    def test_saved_allow_lists_are_loaded_before_the_block_lists(self):
+        Path(im.PERSISTENT_FILE).write_text(json.dumps({
+            "in_permanent": ["1.2.3.4"], "out_permanent": ["5.6.7.8"],
+            "in_allow": ["9.9.9.9"], "out_allow": ["8.8.4.4"],
+        }))
+        loaded: list[str] = []
+
+        def restore(lines: list[str], timeout: int = 180) -> tuple[bool, str, str]:
+            loaded.extend(line.split()[1] for line in lines)
+            return True, "", ""
+
+        self.start_agent(FakeHost(), restore)
+        self.assertEqual(
+            loaded, [im.SET_ALLOW, im.SET_ALLOW_OUT, im.SET_PERMANENT, im.SET_OUT_PERMANENT],
+        )
+
+    def test_allowlist_sync_puts_back_a_lost_accept_rule(self):
+        # iptables -F или чужой скрипт сняли правило: набор на месте, но уже
+        # ни на что не влияет, а до перезапуска агента его никто не вернёт
+        for direction, accept in ACCEPT_RULES.items():
+            with self.subTest(direction=direction):
+                host = FakeHost()
+                manager = self.start_agent(host)
+                host.rules["filter"].remove(accept)
+
+                ok, message, _ = manager.sync_allow(["9.9.9.9"], direction=direction)
+
+                self.assertTrue(ok, message)
+                self.assertEqual(host.chain("filter", accept[0])[:1], [accept])
+
+    def test_allowlist_sync_leaves_a_rule_that_is_in_place(self):
+        # Снять и поставить заново — на миг пропустить доверенный адрес мимо
+        # правила, прямо под запрет UFW
+        host = FakeHost()
+        manager = self.start_agent(host)
+        changes: list[list[str]] = []
+
+        def recording(cmd: list[str], timeout: int = 30) -> tuple[bool, str, str]:
+            if cmd[0] == "iptables" and {"-I", "-D"} & set(cmd):
+                changes.append(cmd)
+            return host.run(cmd, timeout)
+
+        manager._run_cmd = recording
+        for direction in ACCEPT_RULES:
+            manager.sync_allow(["9.9.9.9"], direction=direction)
+        self.assertEqual(changes, [])
 
 
 class UpgradeTest(BlockRulesTestCase):

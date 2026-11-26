@@ -1043,7 +1043,7 @@ function RulesTab({
         <div className="flex items-start gap-3 p-3 rounded-xl bg-yellow-500/10 border border-yellow-500/30 text-yellow-300">
           <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
           <div className="text-sm">
-            Нет правила allow для порта API ноды ({profile.node_api_port}/tcp) — после sync панель потеряет связь с серверами. Добавьте правило или применяйте с force=true только если уверены.
+            Нет правила allow для порта API ноды ({profile.node_api_port}/tcp) — под таким профилем панель дойдёт до сервера только по белому списку «Блокировки IP». Список доставляется на ноду перед профилем; проверьте, что в нём есть адрес панели (у сервера за прокси — адрес прокси), либо добавьте правило. Без правила профиль применяется только с force=true.
           </div>
         </div>
       )}
