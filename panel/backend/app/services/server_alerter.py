@@ -90,7 +90,7 @@ PROXY_FAULT_REASONS = {
 
 logger = logging.getLogger(__name__)
 
-# Ниже этого steal в CPU-алерте не упоминается: пара процентов — фон любой ВМ
+# Ниже этого steal в алертах CPU и Load Average не упоминается: пара процентов — фон любой ВМ
 STEAL_NOTE_MIN_PERCENT = 5.0
 
 STEAL_ALERT_TYPES = {
@@ -172,6 +172,19 @@ EMA_WINDOW = 30
 EMA_ALPHA = 2.0 / (EMA_WINDOW + 1)
 
 MIN_EMA_SAMPLES = 5
+
+
+def load_without_steal(load_avg: float, steal: Optional[float]) -> float:
+    """Load Average, каким он был бы без steal.
+
+    Пока гипервизор держит vCPU, готовые к работе процессы стоят в очереди и
+    попадают в Load Average: работа идёт в (1 − steal) раз медленнее, и очередь
+    во столько же раз длиннее. Эту долю создал хостер, а не сервер.
+    """
+    if steal is None:
+        return load_avg
+    share = min(max(steal, 0.0), 100.0) / 100
+    return load_avg * (1 - share)
 
 
 class ServerAlertState:
@@ -685,15 +698,16 @@ class ServerAlerter:
         if not is_online or not metrics:
             return
 
+        steal_val = node_steal_percent(metrics)
+
         # --- Load Average (не зависит от EMA, проверяем сразу) ---
         if settings.load_avg_enabled and srv.id not in tex.get("load_avg", set()):
-            await self._check_load_avg(srv, state, settings, now, metrics)
+            await self._check_load_avg(srv, state, settings, now, metrics, steal_val)
 
         # --- Anti-DDoS (состояние, не ресурс — EMA не нужна) ---
         await self._check_antiddos(srv, state, settings, now, metrics)
 
         cpu_val = self._extract_cpu(metrics)
-        steal_val = node_steal_percent(metrics)
         ram_val = self._extract_ram(metrics)
         tcp = self._extract_tcp(metrics)
 
@@ -973,6 +987,14 @@ class ServerAlerter:
         if self._lang(settings) == "ru":
             return f"Load Average высокий на {srv.name}: {load_avg:.2f} (порог {threshold:.1f}, ядер: {cores})"
         return f"Load Average high on {srv.name}: {load_avg:.2f} (threshold {threshold:.1f}, cores: {cores})"
+
+    def _load_steal_note(self, settings: AlertSettings, steal: Optional[float], own_load: float) -> str:
+        """Приписка к алерту Load Average: часть очереди создал не сервер, а steal."""
+        if steal is None or steal < STEAL_NOTE_MIN_PERCENT:
+            return ""
+        if self._lang(settings) == "ru":
+            return f" — steal {steal:.0f}% забирает хостер, без него около {own_load:.2f}"
+        return f" — {steal:.0f}% steal is taken by the hoster, about {own_load:.2f} without it"
 
     def _msg_digest(self, settings: AlertSettings, alert_type: str, names: list[str]) -> str:
         """Сводка вместо сообщения на каждый сервер; подробности по серверам остаются в истории."""
@@ -1357,26 +1379,34 @@ class ServerAlerter:
         settings: AlertSettings,
         now: float,
         metrics: dict,
+        steal: Optional[float],
     ):
         cpu = metrics.get("cpu", {})
         cores = cpu.get("cores_logical", 1)
         load_avg_1 = cpu.get("load_avg_1", 0)
+        # С порогом сравнивается своя очередь сервера: ту, что создал steal,
+        # сервер не разгрузит, и сообщает о ней триггер steal
+        own_load = load_without_steal(load_avg_1, steal)
 
         offset = settings.load_avg_threshold_offset if settings.load_avg_threshold_offset is not None else 1.0
         threshold = cores + offset
         required_checks = settings.load_avg_sustained_checks or 3
         cooldown = settings.alert_cooldown or 1800
 
-        if load_avg_1 > threshold:
+        if own_load > threshold:
             state.load_avg_fail_count += 1
             if state.load_avg_fail_count >= required_checks:
                 if self._cooldown_ok(state, "load_avg_high", now, cooldown):
                     state.last_alert["load_avg_high"] = now
                     state.load_avg_fail_count = 0
+                    details = {"load_avg_1": round(load_avg_1, 2), "threshold": round(threshold, 2), "cores": cores}
+                    if steal is not None:
+                        details |= {"steal": round(steal, 1), "load_without_steal": round(own_load, 2)}
                     await self._send_and_save(
                         srv, settings, "load_avg_high", "warning",
-                        self._msg_load_avg(srv, settings, load_avg_1, threshold, cores),
-                        {"load_avg_1": round(load_avg_1, 2), "threshold": round(threshold, 2), "cores": cores},
+                        self._msg_load_avg(srv, settings, load_avg_1, threshold, cores)
+                        + self._load_steal_note(settings, steal, own_load),
+                        details,
                     )
         else:
             state.load_avg_fail_count = 0
