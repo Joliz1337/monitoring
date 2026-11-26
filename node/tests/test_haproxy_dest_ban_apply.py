@@ -97,6 +97,25 @@ class DestBanApplyTests(DestBanFixture, unittest.TestCase):
         self.manager.apply_config(MIXED + "# заметка\n")
         self.assertEqual(self.manager.dest_ban_acl_path.read_text(encoding="utf-8"), "")
 
+    def test_reapply_applies_a_changed_list(self):
+        self.manager.apply_config(MIXED)
+        self.destinations = FORBIDDEN_A
+        success, _message, reloaded = self.manager.reapply_dest_ban()
+        self.assertEqual((success, reloaded), (True, True))
+        self.assertIn(USE_MIRROR, self.file())
+        self.assertIsNone(self.manager.reapply_dest_ban())
+
+    def test_reapply_without_a_text_change_leaves_haproxy_alone(self):
+        # Файл правили руками, загруженный конфиг неизвестен: apply_config перезагрузил бы HAProxy
+        self.config_path.write_text(MIXED, encoding="utf-8")
+        self.assertIsNone(self.manager.reapply_dest_ban())
+        self.assertEqual(self.reloads, 0)
+
+    def test_reapply_without_a_config_file_writes_nothing(self):
+        self.destinations = FORBIDDEN_A
+        self.assertIsNone(self.manager.reapply_dest_ban())
+        self.assertFalse(self.config_path.exists())
+
     def test_existing_acl_file_is_not_emptied(self):
         self.manager.dest_ban_acl_path.write_text("203.0.113.5\n", encoding="utf-8")
         self.destinations = FORBIDDEN_A

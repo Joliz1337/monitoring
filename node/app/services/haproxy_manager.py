@@ -1773,6 +1773,16 @@ backend {backend_name}
             self.dest_ban_acl_path.touch()
         return content
 
+    def reapply_dest_ban(self) -> Optional[tuple[bool, str, bool]]:
+        """Привести конфиг на диске к текущему списку адресов запрета назначений; ответ — как у
+        apply_config. None — вставки и так на месте: apply_config при неизвестном загруженном
+        конфиге перезагрузил бы HAProxy впустую, а на ноде без конфига создал бы пустой."""
+        with self._config_change_lock:
+            current = self._read_config()
+            if not current or self._with_dest_ban(current) == current:
+                return None
+            return self.apply_config(current)
+
     def loaded_config(self) -> Optional[str]:
         """Конфиг, с которым работает HAProxy: его загрузил сам агент, и файл на диске с тех
         пор тот же. None — неизвестно: в том числе пока новый файл записан, а проверен или
