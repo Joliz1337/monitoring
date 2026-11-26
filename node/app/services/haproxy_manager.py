@@ -26,8 +26,11 @@ import psutil
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 
+from app.capabilities import Access, Domain, get_policy
 from app.config import get_settings
 from app.services import cpu_affinity
+from app.services.dest_ban_state import get_dest_ban_state
+from app.services.haproxy_dest_ban_config import ACL_FILE_NAME, ACL_NAME, apply_dest_ban
 from app.services.haproxy_live_apply import (
     LIVE_MIN_HAPROXY,
     LivePlan,
@@ -1476,7 +1479,7 @@ backend {backend_name}
 """
 
             content = content.replace(RULES_END_MARKER, new_block + RULES_END_MARKER)
-            self._write_config(content)
+            self._write_config(self._with_dest_ban(content))
 
             is_valid, error = self.check_config()
             if not is_valid:
@@ -1516,7 +1519,8 @@ backend {backend_name}
             )
             content = re.sub(r'\n{3,}', '\n\n', content)
 
-            self._write_config(content)
+            # Второй набор удалённого правила остался бы в файле секцией без хозяина
+            self._write_config(self._with_dest_ban(content))
 
             is_valid, error = self.check_config()
             if not is_valid:
@@ -1622,7 +1626,7 @@ backend {backend_name}
                         lines[i] = line.replace('send-proxy', 'send-proxy check-send-proxy')
                 content = '\n'.join(lines)
 
-            self._write_config(content)
+            self._write_config(self._with_dest_ban(content))
 
             is_valid, error = self.check_config()
             if not is_valid:
@@ -1726,11 +1730,48 @@ backend {backend_name}
 
     def _prepare_config(self, content: str) -> str:
         """Конфиг панели с поправками под этот сервер — ровно то, что ляжет на диск."""
+        # Первым: остальные поправки (resolvers у доменов) достаются и строкам второго набора
+        content = self._with_dest_ban(content)
         content = self._patch_dns_resolvers(content)
         content = self._ensure_global_maxconn(content)
         content = self._ensure_global_pipesize(content)
         content = cpu_affinity.apply(content, psutil.cpu_count() or 1)
         return self._normalize_config(self._add_silent_drop_rst_ttl(content))
+
+    @property
+    def dest_ban_acl_path(self) -> Path:
+        """Список пойманных клиентов для ACL запрета назначений: лежит рядом с конфигом."""
+        return self.config_path.with_name(ACL_FILE_NAME)
+
+    def dest_ban_refusal(self) -> Optional[str]:
+        """Почему запрет назначений в конфиг не вставляется; None — вставляется."""
+        policy = get_policy()
+        # Запрет приходит через раздел ipset; без этой проверки он менял бы конфиг в обход закрытого haproxy
+        if not policy.unrestricted and policy.grants.get(Domain.HAPROXY, Access.NONE) is not Access.WRITE:
+            return "HAProxy changes are closed by NODE_CAPABILITIES"
+        version = self._haproxy_version()
+        if version is None:
+            return "HAProxy is not installed or its version is unknown"
+        if version < LIVE_MIN_HAPROXY:
+            return (f"HAProxy {'.'.join(map(str, version))} is older than "
+                    f"{'.'.join(map(str, LIVE_MIN_HAPROXY))}")
+        return None
+
+    def _dest_ban_destinations(self) -> frozenset[str]:
+        destinations = get_dest_ban_state().destinations
+        # Нода без списка версию HAProxy не спрашивает: таких большинство, а это вызов на хост
+        if not destinations or self.dest_ban_refusal() is not None:
+            return frozenset()
+        return destinations
+
+    def _with_dest_ban(self, content: str) -> str:
+        """Конфиг со вставками запрета назначений; без списка адресов прежние вставки вырезаются."""
+        content = apply_dest_ban(content, self._dest_ban_destinations(), self.dest_ban_acl_path.as_posix())
+        if ACL_NAME in content and not self.dest_ban_acl_path.exists():
+            # HAProxy не загрузит конфиг со ссылкой на отсутствующий файл; адреса в него пишет исполнитель
+            self.dest_ban_acl_path.parent.mkdir(parents=True, exist_ok=True)
+            self.dest_ban_acl_path.touch()
+        return content
 
     def loaded_config(self) -> Optional[str]:
         """Конфиг, с которым работает HAProxy: его загрузил сам агент, и файл на диске с тех
