@@ -6,6 +6,7 @@ IP collection via Remnawave Panel API, HWID device tracking.
 import json
 import logging
 import re
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -25,7 +26,8 @@ from app.services.known_clients import build_ua_pattern, default_ua_text
 from app.services.remnawave_api import get_remnawave_api
 from app.services.remnawave_geo_ingest import DEFAULT_IP_HISTORY_DAYS
 from app.services.remnawave_geo_queries import (
-    IpTableQuery, ips_table, map_data, parse_bbox, split_place_key, summary_extra, user_geo,
+    SUBNET_SIZE, IpTableQuery, ips_table, map_data, parse_bbox, split_place_key, subnets_table, summary_extra,
+    user_geo,
 )
 from app.services.xray_stats_collector import get_xray_stats_collector
 
@@ -527,8 +529,7 @@ async def get_geo_map(
     return await map_data(db, node or None, _utcnow())
 
 
-@router.get("/geo/ips")
-async def get_geo_ips(
+def geo_table_query(
     bbox: Optional[str] = Query(None, max_length=120),
     place: Optional[str] = Query(None, max_length=130),
     node: Optional[str] = Query(None, max_length=64),
@@ -537,11 +538,9 @@ async def get_geo_ips(
     sort: str = Query("last_seen", pattern="^(last_seen|ip|city|provider)$"),
     dir: str = Query("desc", pattern="^(asc|desc)$"),
     offset: int = Query(0, ge=0),
-    limit: int = Query(50, ge=1, le=200),
-    db: AsyncSession = Depends(get_db),
-    _: dict = Depends(verify_auth),
-):
-    query = IpTableQuery(
+    limit: int = Query(50, ge=1, le=SUBNET_SIZE),
+) -> IpTableQuery:
+    return IpTableQuery(
         bbox=parse_bbox(bbox),
         place=split_place_key(place),
         node=node or None,
@@ -552,7 +551,27 @@ async def get_geo_ips(
         offset=offset,
         limit=limit,
     )
+
+
+@router.get("/geo/ips")
+async def get_geo_ips(
+    subnet: Optional[str] = Query(None, max_length=64),
+    query: IpTableQuery = Depends(geo_table_query),
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(verify_auth),
+):
+    if subnet:
+        query = replace(query, subnets=(subnet,))
     return await ips_table(db, query, _utcnow())
+
+
+@router.get("/geo/subnets")
+async def get_geo_subnets(
+    query: IpTableQuery = Depends(geo_table_query),
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(verify_auth),
+):
+    return await subnets_table(db, query, _utcnow())
 
 
 @router.get("/geo/status")

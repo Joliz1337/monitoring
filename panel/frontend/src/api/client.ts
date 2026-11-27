@@ -2126,11 +2126,18 @@ export interface RemnawaveGeoIpRow {
   relay: string | null
 }
 
+export type RemnawaveGeoSubnetRow = Omit<RemnawaveGeoIpRow, 'ip' | 'lat' | 'lon'> & {
+  subnet: string
+  ips: number
+  nodes_total: number
+}
+
 export interface RemnawaveGeoIpsParams {
   bbox?: string
   place?: string
   node?: string
   search?: string
+  subnet?: string
   active_only?: boolean
   sort?: 'last_seen' | 'ip' | 'city' | 'provider'
   dir?: 'asc' | 'desc'
@@ -2264,6 +2271,8 @@ export const remnawaveApi = {
     api.get<RemnawaveGeoMap>('/remnawave/geo/map', { params: { node } }),
   getGeoIps: (params: RemnawaveGeoIpsParams) =>
     api.get<{ rows: RemnawaveGeoIpRow[]; total: number }>('/remnawave/geo/ips', { params }),
+  getGeoSubnets: (params: Omit<RemnawaveGeoIpsParams, 'subnet'>) =>
+    api.get<{ rows: RemnawaveGeoSubnetRow[]; total: number; ips_total: number }>('/remnawave/geo/subnets', { params }),
   getGeoStatus: () => api.get<RemnawaveGeoStatus>('/remnawave/geo/status'),
   updateGeoDb: () => api.post<{ started: boolean }>('/remnawave/geo/update'),
   clearStats: () =>

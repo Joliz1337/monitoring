@@ -4,7 +4,8 @@ Integration with the Remnawave panel: where clients connect from, their devices 
 
 ## What's on the page
 
-- **Overview** — summary, nodes, the client map and the IP table: activity, user, node, city, provider. The table shows what's currently visible on the map; clicking a node keeps only its clients, clicking a table row opens the user card.
+- **Overview** — summary, nodes, the client map and the IP table: activity, user, node, city, provider. The table shows what's currently visible on the map; clicking a node keeps only its clients.
+- **/24 subnets** — every IP list on the page (the Overview table, the user card, the anomaly card) folds addresses into /24 subnets: a row is a subnet and the number of its addresses. A mobile carrier keeps moving a client between addresses of one subnet, and without folding a single person would take a dozen rows. Clicking a subnet expands its addresses, clicking an address in the Overview table opens the user card. A folded row lists users and nodes from all addresses of the subnet, and takes the city and provider from the address seen last. IPv6 addresses are not folded.
 - **Map** — countries from afar, cities closer in. Circle size is how many clients are online now, color compares with the same hour yesterday: yellow — noticeably fewer, red — far fewer, red outline — there were clients yesterday and none now. Clicking a city fans out its clients, clicking a dot opens the IP card.
 - **Users** — the user card with a mini map: where they connect from now and before, through which nodes, which providers, and their traffic over the last 24 hours.
 - Connection settings and the ignore list.

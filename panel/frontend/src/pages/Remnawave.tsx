@@ -3,7 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import {
   Radio, Settings, Users, BarChart3, Check, X,
   Search, Server, Trash2, Eye, EyeOff, ChevronDown, ChevronUp,
-  Loader2, Smartphone, Globe, ArrowUp, ArrowDown, AlertTriangle, Shield, ExternalLink,
+  Loader2, Smartphone, Globe, ArrowUp, ArrowDown, AlertTriangle, Shield,
   Download, Plus, Save, Terminal
 } from 'lucide-react'
 import { remnawaveApi, serversApi, remnawaveInstallApi, remnawaveInstallStreamUrl, nodeImageApi } from '../api/client'
@@ -28,6 +28,7 @@ import SshCredsFields, {
 } from '../components/servers/SshCredsFields'
 import OverviewTab from '../components/remnawave/OverviewTab'
 import UserGeoDetails from '../components/remnawave/UserGeoDetails'
+import SubnetIpList from '../components/remnawave/SubnetIpList'
 import GeoDbStatus from '../components/remnawave/GeoDbStatus'
 
 type TabType = 'overview' | 'users' | 'anomalies' | 'install' | 'settings'
@@ -683,37 +684,7 @@ function AnomaliesTab() {
                                   <Globe className="w-3.5 h-3.5" />
                                   {t('remnawave.ipAddresses')}
                                 </div>
-                                {userDetails.ips.map((ip: any) => (
-                                  <div key={ip.source_ip} className="flex items-center justify-between py-2 px-3 bg-dark-800/40 rounded-xl group transition-colors hover:bg-dark-800/60">
-                                    <div className="flex items-center gap-2">
-                                      <span className="text-dark-100 font-mono text-sm">{ip.source_ip}</span>
-                                      <a
-                                        href={`https://check-host.net/ip-info?host=${ip.source_ip}`}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        onClick={e => e.stopPropagation()}
-                                        className="text-dark-500 hover:text-accent-400 transition-colors"
-                                      >
-                                        <ExternalLink className="w-3.5 h-3.5" />
-                                      </a>
-                                    </div>
-                                    <div className="flex items-center gap-3">
-                                      {ip.last_seen && (
-                                        <span className="text-dark-500 text-xs">
-                                          {new Date(ip.last_seen).toLocaleString()}
-                                        </span>
-                                      )}
-                                      <Tooltip label={t('common.delete')}>
-                                        <button
-                                          onClick={(e) => { e.stopPropagation(); deleteIp(a.email!, ip.source_ip) }}
-                                          className="opacity-60 group-hover:opacity-100 p-1.5 hover:bg-danger/20 rounded-lg text-danger transition-all"
-                                        >
-                                          <Trash2 className="w-4 h-4" />
-                                        </button>
-                                      </Tooltip>
-                                    </div>
-                                  </div>
-                                ))}
+                                <SubnetIpList ips={userDetails.ips} onDeleteIp={ip => deleteIp(a.email!, ip)} />
                               </div>
                             )}
 
