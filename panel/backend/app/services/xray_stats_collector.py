@@ -51,11 +51,17 @@ IP_POLL_INTERVAL_SHARE = 0.5
 
 VERSION_PATTERN = re.compile(r'\d')
 
+BYTES_PER_SEC_IN_MBIT = 125_000
+
 
 def ip_poll_concurrency(node_count: int, collection_interval: float) -> int:
     polling_budget = collection_interval * IP_POLL_INTERVAL_SHARE
     needed = math.ceil(node_count * IP_POLL_SECONDS_PER_NODE / polling_budget)
     return max(IP_POLL_MIN_CONCURRENCY, min(needed, IP_POLL_MAX_CONCURRENCY))
+
+
+def average_mbit_per_sec(byte_count: int, seconds: float) -> float:
+    return byte_count / seconds / BYTES_PER_SEC_IN_MBIT
 
 
 class XrayStatsCollector:
@@ -86,6 +92,9 @@ class XrayStatsCollector:
 
         # Traffic аномалии: снапшот used_traffic_bytes между циклами
         self._traffic_snapshot: dict[int, int] = {}
+        # Синхронизация кэша, из которой взят снапшот. Окно между снапшотами меряется по ней:
+        # оно длиннее получаса на время самой синхронизации, а после сорвавшейся — вдвое
+        self._traffic_snapshot_synced_at: Optional[datetime] = None
         self._traffic_anomaly_streak: dict[int, int] = {}
         self._traffic_snapshot_initialized: bool = False
 
@@ -928,6 +937,7 @@ class XrayStatsCollector:
         ignored = await self._get_ignored_user_ids()
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         COOLDOWN_SECONDS = 86400
+        synced_at = self._last_user_cache_update
 
         async with async_session() as db:
             rows = (await db.execute(
@@ -947,10 +957,12 @@ class XrayStatsCollector:
 
         if not self._traffic_snapshot_initialized:
             self._traffic_snapshot = current_snapshot
+            self._traffic_snapshot_synced_at = synced_at
             self._traffic_snapshot_initialized = True
             logger.info(f"Traffic snapshot initialized: {len(current_snapshot)} users")
             return
 
+        window_seconds = self._traffic_window_seconds(synced_at)
         active_emails: set[int] = set()
         for email, current_bytes in current_snapshot.items():
             if email in ignored:
@@ -976,6 +988,7 @@ class XrayStatsCollector:
                     self._traffic_anomaly_streak.pop(email, None)
 
                     delta_gb = round(delta / (1024 ** 3), 2)
+                    speed_mbit = average_mbit_per_sec(delta, window_seconds)
                     uname = username_map.get(email)
                     keyboard = [[
                         {"text": "\U0001f6ab Игнор", "callback_data": f"rw_ignore:all:{email}"},
@@ -985,7 +998,8 @@ class XrayStatsCollector:
                         bot_token, chat_id,
                         f"\U0001f4ca <b>Аномалия: Трафик превышает лимит</b>\n\n"
                         f"\U0001f464 <code>{uname or f'#{email}'}</code> (ID: <code>{email}</code>)\n"
-                        f"\U0001f4e6 Дельта: <b>{delta_gb} GB</b> за 30 мин\n"
+                        f"\U0001f4e6 Дельта: <b>{delta_gb} GB</b> за {window_seconds / 60:.0f} мин"
+                        f" (в среднем ≈{speed_mbit:.0f} Мбит/с)\n"
                         f"\u2699\ufe0f Порог: {threshold_gb} GB",
                         reply_markup={"inline_keyboard": keyboard},
                     )
@@ -995,6 +1009,13 @@ class XrayStatsCollector:
                 del self._traffic_anomaly_streak[email]
 
         self._traffic_snapshot = current_snapshot
+        self._traffic_snapshot_synced_at = synced_at
+
+    def _traffic_window_seconds(self, synced_at: Optional[datetime]) -> float:
+        previous = self._traffic_snapshot_synced_at
+        if synced_at and previous and synced_at > previous:
+            return (synced_at - previous).total_seconds()
+        return float(self._user_cache_interval)
 
     def get_traffic_anomalies(self) -> list[dict]:
         return [
