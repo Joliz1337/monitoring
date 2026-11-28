@@ -3,8 +3,9 @@
 Доставка не меняет docker-compose.yml ноды, а compose по нему и по .env решает,
 из какого образа запускать агента и пересоздавать ли контейнер. Скрипты исполняет
 настоящий sh, docker подставной — он ведёт себя как compose на ноде, у которой тег
-образа вписан в файл, .env кончается без перевода строки или плагин compose не
-замечает смену образа под прежним именем.
+образа вписан в файл, .env кончается без перевода строки, плагин compose не
+замечает смену образа под прежним именем или (compose 5) не пересоздаёт контейнер,
+потому что у доставленного образа то же содержимое под новым Id.
 """
 
 import os
@@ -25,11 +26,22 @@ OLD_IMAGE = "sha256:old"
 NEW_IMAGE = "sha256:new"
 FAILURE_LINE = "[node] контейнер агента не работает на доставленном образе"
 
-# Состояние ноды — файлы в $FAKE_STATE: tags («имя id» построчно), container (id
-# образа, на котором работает агент), calls (журнал вызовов)
+# Состояние ноды — файлы в $FAKE_STATE: tags («имя id» построчно), content («id
+# содержимое» — у разных id оно может совпадать, так CI публикует тот же образ с
+# новой аттестацией сборки), container (id образа, на котором работает агент),
+# calls (журнал вызовов)
 FAKE_DOCKER = r"""#!/bin/sh
 echo "$*" >> "$FAKE_STATE/calls"
-image_id() { awk -v name="$1" '$1 == name { print $2 }' "$FAKE_STATE/tags"; }
+image_id() {
+    case "$1" in
+        sha256:*) echo "$1" ;;
+        *) awk -v name="$1" '$1 == name { print $2 }' "$FAKE_STATE/tags" ;;
+    esac
+}
+image_content() {
+    found=$(awk -v id="$1" '$1 == id { print $2 }' "$FAKE_STATE/content" 2>/dev/null)
+    echo "${found:-content-of-$1}"
+}
 drop_name() {
     awk -v name="$1" '$1 != name' "$FAKE_STATE/tags" > "$FAKE_STATE/tags.new"
     mv "$FAKE_STATE/tags.new" "$FAKE_STATE/tags"
@@ -47,7 +59,10 @@ case "$1 $2" in
     "image inspect")
         id=$(image_id "$5")
         [ -n "$id" ] || exit 1
-        echo "$id" ;;
+        case "$4" in
+            *RootFS*) image_content "$id" ;;
+            *) echo "$id" ;;
+        esac ;;
     "inspect -f")
         case "$3" in
             *State.Running*) echo "true $(cat "$FAKE_STATE/container")" ;;
@@ -103,9 +118,13 @@ class NodeScriptTestCase(unittest.TestCase):
         self.env_file = self.node_dir / ".env"
         self.scratch = base
 
-    def put_node(self, tags: dict[str, str], running: str = OLD_IMAGE, env: str = "NODE_API_PORT=9100\n") -> None:
+    def put_node(
+        self, tags: dict[str, str], running: str = OLD_IMAGE, env: str = "NODE_API_PORT=9100\n",
+        content: dict[str, str] | None = None,
+    ) -> None:
         self.env_file.write_text(env)
         (self.state / "tags").write_text("".join(f"{name} {image}\n" for name, image in tags.items()))
+        (self.state / "content").write_text("".join(f"{image} {body}\n" for image, body in (content or {}).items()))
         (self.state / "container").write_text(running + "\n")
 
     def tags(self) -> dict[str, str]:
@@ -137,10 +156,23 @@ class StartOnDeliveredImageTest(NodeScriptTestCase):
             FAKE_FORCE_RECREATE_WORKS="1" if force_recreate_works else "0",
         )
 
-    def assert_started(self, result: subprocess.CompletedProcess) -> None:
+    def assert_started(self, result: subprocess.CompletedProcess, running: str = NEW_IMAGE) -> None:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.running(), NEW_IMAGE)
+        self.assertEqual(self.running(), running)
         self.assertEqual(result.stdout.splitlines()[-1], "[node] нода поднята на доставленном образе")
+
+    def recreated(self) -> bool:
+        return any("--force-recreate" in call for call in self.calls())
+
+    def test_same_image_republished_under_new_id_is_success_without_restart(self):
+        # Боевой случай: CI выложил тот же образ с новой аттестацией сборки, compose 5
+        # сравнил содержимое и контейнер не пересоздал. Агент уже на доставленном образе
+        self.put_node({DELIVERED: NEW_IMAGE}, env="MON_IMAGE_TAG=dev\n",
+                      content={OLD_IMAGE: "same-build", NEW_IMAGE: "same-build"})
+
+        self.assert_started(self.start(sees_new_image=False), running=OLD_IMAGE)
+
+        self.assertFalse(self.recreated())
 
     def test_node_of_current_version_is_recreated_by_plain_up(self):
         self.put_node({DELIVERED: NEW_IMAGE}, env="NODE_API_PORT=9100\nMON_IMAGE_TAG=dev\n")
@@ -148,7 +180,7 @@ class StartOnDeliveredImageTest(NodeScriptTestCase):
         self.assert_started(self.start())
 
         self.assertEqual(self.tags(), {DELIVERED: NEW_IMAGE})
-        self.assertFalse([call for call in self.calls() if "--force-recreate" in call])
+        self.assertFalse(self.recreated())
 
     def test_tag_written_into_compose_file_gets_the_delivered_image(self):
         self.put_node({f"{REPO}:latest": OLD_IMAGE, DELIVERED: NEW_IMAGE})

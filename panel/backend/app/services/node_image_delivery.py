@@ -264,44 +264,54 @@ def _load_command(remote_tar: str) -> str:
 # Запуск ноды на доставленном образе. $1 — каталог ноды, $2 — тег, $3 — доставленный
 # образ, $4 — репозитории образов ноды.
 #
+# Образ сверяется по содержимому — настройкам и слоям, а не по Id. CI публикует
+# образ с аттестацией сборки, и Id (отпечаток индекса) меняется при каждой
+# публикации, даже когда код ноды тот же. compose 5 сравнивает содержимое и такой
+# контейнер не пересоздаёт — по Id это выглядело провалом, хотя агент уже работал
+# на доставленном образе.
+#
 # Файлы на диске ноды доставка не меняет, а какой образ запускать и пересоздавать
 # ли контейнер, compose решает по ним. У ноды, чей docker-compose.yml называет образ
 # иначе (тег вписан в файл, либо тег из .env до compose не доходит), он не видит
 # перемен: печатает «Healthy» у прежнего контейнера и выходит с кодом 0. Поэтому
 # доставленный образ получает и то имя, которого ждёт compose, а контейнер,
-# оставшийся на прежнем образе, пересоздаётся принудительно.
+# оставшийся на образе с другим содержимым, пересоздаётся принудительно.
 #
 # Итог — по факту, а не по коду compose: `up -d` ждёт healthy у api и на медленной
 # ноде выходит с ошибкой, хотя агент поднялся (тогда контейнеры стартуют напрямую,
 # как в apply-update.sh). Успех — контейнер агента работает на доставленном образе
-_START_SCRIPT = """cd "$1" || exit 1
-image=$3
-delivered=$(docker image inspect -f "{{.Id}}" "$image" 2>/dev/null)
+_START_SCRIPT = """dir=$1 tag=$2 image=$3 repos=$4
+cd "$dir" || exit 1
+content() {
+    docker image inspect -f "{{.Created}} {{json .RootFS.Layers}} {{json .Config}}" "$1" 2>/dev/null
+}
+delivered=$(content "$image")
 if [ -z "$delivered" ]; then
     echo "[node] образа $image на ноде нет — запускать нечего, нода не тронута"
     exit 1
 fi
 if grep -q "^MON_IMAGE_TAG=" .env; then
-    sed -i "s|^MON_IMAGE_TAG=.*|MON_IMAGE_TAG=$2|" .env || exit 1
+    sed -i "s|^MON_IMAGE_TAG=.*|MON_IMAGE_TAG=$tag|" .env || exit 1
 else
     # Последняя строка без перевода строки склеилась бы с тегом в одну и потеряла значение
     [ -z "$(tail -c 1 .env 2>/dev/null)" ] || echo >> .env || exit 1
-    echo "MON_IMAGE_TAG=$2" >> .env || exit 1
+    echo "MON_IMAGE_TAG=$tag" >> .env || exit 1
 fi
-expected=$(docker compose config --images 2>/dev/null | grep -m1 -E "^($4)"'(:|$)')
+expected=$(docker compose config --images 2>/dev/null | grep -m1 -E "^($repos)"'(:|$)')
 if [ -n "$expected" ] && [ "$expected" != "$image" ]; then
     echo "[node] compose ноды запускает агента из $expected — доставленный образ получает и это имя"
     docker tag "$image" "$expected" || exit 1
 fi
 on_delivered() {
-    [ "$(docker inspect -f "{{.State.Running}} {{.Image}}" monitoring-api 2>/dev/null)" = "true $delivered" ]
+    set -- $(docker inspect -f "{{.State.Running}} {{.Image}}" monitoring-api 2>/dev/null)
+    [ "$1" = true ] && [ "$(content "$2")" = "$delivered" ]
 }
 start() {
     docker compose up -d "$@" || docker compose start || docker start monitoring-api monitoring-nginx
 }
 start
 if ! on_delivered; then
-    echo "[node] compose оставил агента на прежнем образе — пересоздаю контейнер"
+    echo "[node] compose оставил агента на образе с другим содержимым — пересоздаю контейнер"
     start --force-recreate api
 fi
 for i in $(seq 1 30); do """ + AGENT_HEALTH_PROBE + """ && break; sleep 2; done
