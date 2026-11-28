@@ -29,6 +29,7 @@ from app.services.ip_search import (  # noqa: E402
 
 TEST_CONNECT_TIMEOUT_SECONDS = 0.3
 CALLER_TIMEOUT_SECONDS = 30
+ACCEPT_POLL_SECONDS = 0.05
 CLOUD_URL = "https://cloud.invalid/v3/auth/tokens"
 
 
@@ -39,8 +40,13 @@ class SilentProxy:
         self._listener = socket.socket()
         self._listener.bind(("127.0.0.1", 0))
         self._listener.listen()
+        # Ждём с таймаутом, а не бесконечно: close() не будит accept() в другом
+        # потоке, и выйти до закрытия сокета поток может только сам
+        self._listener.settimeout(ACCEPT_POLL_SECONDS)
         self._clients: list[socket.socket] = []
-        threading.Thread(target=self._accept_forever, daemon=True).start()
+        self._closing = threading.Event()
+        self._acceptor = threading.Thread(target=self._accept_until_closed, daemon=True)
+        self._acceptor.start()
 
     @property
     def address(self) -> str:
@@ -51,18 +57,32 @@ class SilentProxy:
     def connections(self) -> int:
         return len(self._clients)
 
-    def _accept_forever(self) -> None:
-        while True:
+    def _accept_until_closed(self) -> None:
+        while not self._closing.is_set():
             try:
                 client, _ = self._listener.accept()
-            except OSError:
-                return
+            except TimeoutError:
+                continue
             self._clients.append(client)
 
     def close(self) -> None:
+        self._closing.set()
+        self._acceptor.join()
         self._listener.close()
         for client in self._clients:
             client.close()
+
+
+class SilentProxyLifetimeTest(unittest.TestCase):
+    def test_close_leaves_no_thread_behind(self) -> None:
+        """Поток, переживший close(), забирал соединения у сервера следующего теста.
+
+        Номер закрытого дескриптора сразу достаётся новому слушающему сокету, и
+        застрявший accept() продолжал ждать уже на нём.
+        """
+        threads_before = set(threading.enumerate())
+        SilentProxy().close()
+        self.assertEqual(set(threading.enumerate()) - threads_before, set())
 
 
 class SilentProxyTest(unittest.TestCase):

@@ -4028,7 +4028,7 @@ DDoS-Guard («Защита сети») фильтрует трафик защи�
 - `panel/backend/app/routers/ip_search.py`, `panel/backend/app/services/ip_search/`, `panel/backend/ext/`
 - `panel/frontend/src/pages/IPSearch.tsx`, `stores/ipSearch{Vk,Yandex,Cloudru,Selectel}Store.ts`, `api/ipSearch{Vk,Yandex,Cloudru,Selectel}.ts`
 - `panel/backend/tests/test_ip_search_router.py` — состав маршрутов провайдеров и проверка источника служебных запросов
-- `panel/backend/tests/test_ip_search_manual_http.py` — молчащий прокси (настоящий сокет): одно соединение у каждого провайдера при любом таймауте вызывающего, первый шаг называет причиной прокси
+- `panel/backend/tests/test_ip_search_manual_http.py` — молчащий прокси (настоящий сокет): одно соединение у каждого провайдера при любом таймауте вызывающего, первый шаг называет причиной прокси. Поток прокси ждёт соединений с таймаутом и завершается до закрытия сокета: `close()` не будит `accept()` в другом потоке, а оставшийся поток ждал бы на освободившемся номере дескриптора и забирал соединения у сервера следующего теста
 
 ## Канал Cloud.ru
 
