@@ -613,6 +613,11 @@ setup_env() {
             return 1
         }
     fi
+    # .env без перевода строки в конце: первая дописанная переменная склеилась бы
+    # с его последней строкой
+    if [ -n "$(tail -c 1 .env 2>/dev/null)" ]; then
+        echo >> .env
+    fi
 
     if grep -q "^PANEL_IP=" .env 2>/dev/null; then
         sed -i "s/^PANEL_IP=.*/PANEL_IP=$PANEL_IP/" .env

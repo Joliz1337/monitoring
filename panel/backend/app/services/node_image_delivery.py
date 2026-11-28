@@ -50,6 +50,7 @@ HOUSEKEEPING_TIMEOUT = 600
 # Не /tmp: на Debian 13 и Ubuntu 26.04 это tmpfs, и архив занял бы память ноды
 REMOTE_DIR = "/var/tmp"
 REMOTE_PREFIX = "mon-node-img-"
+NODE_DIR = "/opt/monitoring-node"
 # Архив от прежних версий панели: имя без отпечатка, докачать его нельзя
 LEGACY_REMOTE_TAR = "/tmp/mon-node-img.tar.gz"
 # Образы ноды на её диске (ERE для grep): из реестра и локальная сборка старых
@@ -149,7 +150,9 @@ def _sh(script: str, *args: str) -> str:
 # имён архивов: чужие, от других образов, уже никто не докачает; $5 — доставляемый
 # образ, $6 — репозитории образов ноды. Образ ноды под другим тегом (сменили канал,
 # локальная сборка старой версии) image prune не видит — он снимается по имени;
-# занятый контейнером образ docker rmi не удаляет
+# занятый контейнером образ docker rmi не удаляет. Имена образа, на котором агент
+# работает, остаются все: если у образа их два, docker rmi снял бы и то, под которым
+# его ждёт compose ноды, и следующий `docker compose up` полез бы за ним в реестр
 _CLEANUP_SCRIPT = """archive=$1
 upload_dir=$(dirname "$archive")
 docker_root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
@@ -160,8 +163,12 @@ before=$(free_mb "$docker_root")
 rm -f "$3"
 find "$upload_dir" -maxdepth 1 -type f -name "$4" ! -name "$(basename "$archive")" -delete 2>/dev/null
 docker image prune -f >/dev/null 2>&1
+running=$(docker inspect -f '{{.Image}}' monitoring-api 2>/dev/null)
 docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -E "^($6):" | grep -vxF "$5" |
-    while read -r stale; do docker rmi "$stale" >/dev/null 2>&1; done
+    while read -r stale; do
+        [ -n "$running" ] && [ "$(docker image inspect -f '{{.Id}}' "$stale" 2>/dev/null)" = "$running" ] && continue
+        docker rmi "$stale" >/dev/null 2>&1
+    done
 docker builder prune -f --keep-storage=500MB >/dev/null 2>&1
 same=0
 [ "$(stat -c %d "$docker_root" 2>/dev/null)" = "$(stat -c %d "$upload_dir" 2>/dev/null)" ] && same=1
@@ -254,33 +261,62 @@ def _load_command(remote_tar: str) -> str:
     return _sh('docker load -i "$1" || { rc=$?; rm -f "$1"; exit $rc; }', remote_tar)
 
 
-def _start_command(tag: str) -> str:
-    """Поднять ноду на доставленном образе. Тег в .env приводится к доставленному,
-    иначе compose полез бы в реестр.
+# Запуск ноды на доставленном образе. $1 — каталог ноды, $2 — тег, $3 — доставленный
+# образ, $4 — репозитории образов ноды.
+#
+# Файлы на диске ноды доставка не меняет, а какой образ запускать и пересоздавать
+# ли контейнер, compose решает по ним. У ноды, чей docker-compose.yml называет образ
+# иначе (тег вписан в файл, либо тег из .env до compose не доходит), он не видит
+# перемен: печатает «Healthy» у прежнего контейнера и выходит с кодом 0. Поэтому
+# доставленный образ получает и то имя, которого ждёт compose, а контейнер,
+# оставшийся на прежнем образе, пересоздаётся принудительно.
+#
+# Итог — по факту, а не по коду compose: `up -d` ждёт healthy у api и на медленной
+# ноде выходит с ошибкой, хотя агент поднялся (тогда контейнеры стартуют напрямую,
+# как в apply-update.sh). Успех — контейнер агента работает на доставленном образе
+_START_SCRIPT = """cd "$1" || exit 1
+image=$3
+delivered=$(docker image inspect -f "{{.Id}}" "$image" 2>/dev/null)
+if [ -z "$delivered" ]; then
+    echo "[node] образа $image на ноде нет — запускать нечего, нода не тронута"
+    exit 1
+fi
+if grep -q "^MON_IMAGE_TAG=" .env; then
+    sed -i "s|^MON_IMAGE_TAG=.*|MON_IMAGE_TAG=$2|" .env || exit 1
+else
+    # Последняя строка без перевода строки склеилась бы с тегом в одну и потеряла значение
+    [ -z "$(tail -c 1 .env 2>/dev/null)" ] || echo >> .env || exit 1
+    echo "MON_IMAGE_TAG=$2" >> .env || exit 1
+fi
+expected=$(docker compose config --images 2>/dev/null | grep -m1 -E "^($4)"'(:|$)')
+if [ -n "$expected" ] && [ "$expected" != "$image" ]; then
+    echo "[node] compose ноды запускает агента из $expected — доставленный образ получает и это имя"
+    docker tag "$image" "$expected" || exit 1
+fi
+on_delivered() {
+    [ "$(docker inspect -f "{{.State.Running}} {{.Image}}" monitoring-api 2>/dev/null)" = "true $delivered" ]
+}
+start() {
+    docker compose up -d "$@" || docker compose start || docker start monitoring-api monitoring-nginx
+}
+start
+if ! on_delivered; then
+    echo "[node] compose оставил агента на прежнем образе — пересоздаю контейнер"
+    start --force-recreate api
+fi
+for i in $(seq 1 30); do """ + AGENT_HEALTH_PROBE + """ && break; sleep 2; done
+if ! on_delivered; then
+    created_from=$(docker inspect -f "{{.Config.Image}}" monitoring-api 2>/dev/null)
+    echo "[node] контейнер агента не работает на доставленном образе:" \\
+        "compose ждёт ${expected:-неизвестно что}, контейнер создан из ${created_from:-неизвестно чего}"
+    exit 1
+fi
+echo "[node] нода поднята на доставленном образе"
+"""
 
-    Итог — по факту, а не по коду compose: `up -d` ждёт healthy у api и на медленной
-    ноде выходит с ошибкой, хотя агент поднялся (тогда контейнеры стартуют напрямую,
-    как в apply-update.sh), а на забитом диске он может не пересоздать контейнер, и
-    прежний агент продолжит отвечать. Успех — контейнер агента работает на
-    доставленном образе.
-    """
-    return _sh(
-        "cd /opt/monitoring-node || exit 1\n"
-        'if grep -q "^MON_IMAGE_TAG=" .env; then\n'
-        f'    sed -i "s|^MON_IMAGE_TAG=.*|MON_IMAGE_TAG={tag}|" .env || exit 1\n'
-        "else\n"
-        f'    echo "MON_IMAGE_TAG={tag}" >> .env || exit 1\n'
-        "fi\n"
-        "docker compose up -d || docker compose start || docker start monitoring-api monitoring-nginx\n"
-        f"for i in $(seq 1 30); do {AGENT_HEALTH_PROBE} && break; sleep 2; done\n"
-        f'delivered=$(docker image inspect -f "{{{{.Id}}}}" {image_ref(tag)} 2>/dev/null)\n'
-        'running=$(docker inspect -f "{{.State.Running}} {{.Image}}" monitoring-api 2>/dev/null)\n'
-        'if [ -z "$delivered" ] || [ "$running" != "true $delivered" ]; then\n'
-        '    echo "[node] контейнер агента не работает на доставленном образе"\n'
-        "    exit 1\n"
-        "fi\n"
-        'echo "[node] нода поднята на доставленном образе"'
-    )
+
+def _start_command(tag: str) -> str:
+    return _sh(_START_SCRIPT, NODE_DIR, tag, image_ref(tag), NODE_IMAGE_REPOS)
 
 
 @dataclass

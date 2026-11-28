@@ -345,6 +345,11 @@ if [ -f "$PANEL_DIR/backend/.env.backup" ]; then
     log_success "backend/.env restored"
 fi
 
+# .env без перевода строки в конце: дописанная ниже переменная склеилась бы с его
+# последней строкой — та потеряла бы значение, а новая не появилась бы вовсе
+if [ -f "$PANEL_DIR/.env" ] && [ -n "$(tail -c 1 "$PANEL_DIR/.env")" ]; then
+    echo >> "$PANEL_DIR/.env"
+fi
 if [ -n "$IMAGE_TAG" ] && [ -f "$PANEL_DIR/.env" ]; then
     if grep -q '^MON_IMAGE_TAG=' "$PANEL_DIR/.env"; then
         sed -i "s|^MON_IMAGE_TAG=.*|MON_IMAGE_TAG=$IMAGE_TAG|" "$PANEL_DIR/.env"

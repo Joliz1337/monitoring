@@ -753,6 +753,11 @@ case "$TARGET_REF" in
     main) IMAGE_TAG="latest" ;;
     *)    IMAGE_TAG=$(resolve_pinned_tag "$NEW_VERSION") ;;
 esac
+# .env без перевода строки в конце: дописанная переменная склеилась бы с его
+# последней строкой — та потеряла бы значение, а новая не появилась бы вовсе
+if [ -f "$NODE_DIR/.env" ] && [ -n "$(tail -c 1 "$NODE_DIR/.env")" ]; then
+    echo >> "$NODE_DIR/.env"
+fi
 if [ -n "$IMAGE_TAG" ] && [ -f "$NODE_DIR/.env" ]; then
     if grep -q '^MON_IMAGE_TAG=' "$NODE_DIR/.env"; then
         sed -i "s|^MON_IMAGE_TAG=.*|MON_IMAGE_TAG=$IMAGE_TAG|" "$NODE_DIR/.env"
