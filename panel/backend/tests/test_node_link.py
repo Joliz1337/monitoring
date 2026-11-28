@@ -73,6 +73,9 @@ MAC = "52:54:00:aa:bb:01"
 OTHER_MAC = "52:54:00:cc:dd:02"
 WALL_NOW = 1_800_000_000.0
 TEN_DAYS = 10 * 86400
+# Потолок ожидания фоновых поисков: исправный код укладывается в миллисекунды,
+# запас — на медленный раннер CI
+SEARCH_START_SECONDS = 10.0
 
 
 def interface(name: str, mac: str | None, *addresses: dict, virtual: bool = False) -> dict:
@@ -560,6 +563,8 @@ class DeadServerTest(LinkCase):
     async def test_mass_outage_finds_every_server_without_searching_for_all_at_once(self):
         # Упал хостер: поиски идут очередью, и никто не остаётся без своего раунда
         release = asyncio.Event()
+        queue_is_full = asyncio.Event()
+        asks_of_full_queue = SEARCH_CONCURRENCY * 2
         searching = 0
         peak = 0
 
@@ -569,6 +574,8 @@ class DeadServerTest(LinkCase):
                 return SILENT
             searching += 1
             peak = max(peak, searching)
+            if searching == asks_of_full_queue:
+                queue_is_full.set()
             await release.wait()
             searching -= 1
             return NodeAnswer(metrics=answer_of())
@@ -576,9 +583,12 @@ class DeadServerTest(LinkCase):
         fleet = [node(server_id) for server_id in range(1, 3 * SEARCH_CONCURRENCY + 1)]
         for server in fleet:
             await self.links.poll(server, known=answer_of(), failed_polls=1, ask=ask)
-        await asyncio.sleep(0.05)
+        # Ждём самого события, а не отведённое время: фоновые поиски доходят до ноды за
+        # несколько оборотов цикла, и на медленной машине за 50 мс не доходил ни один.
+        # Поиски сверх очереди стартовали бы тем же оборотом, что и первые, и попали бы в пик
+        await asyncio.wait_for(queue_is_full.wait(), SEARCH_START_SECONDS)
 
-        self.assertEqual(peak, SEARCH_CONCURRENCY * 2)
+        self.assertEqual(peak, asks_of_full_queue)
         release.set()
         await self.links.wait_idle()
         self.assertTrue(all(self.links.has_link(server.id) for server in fleet))
