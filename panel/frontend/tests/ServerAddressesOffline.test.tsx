@@ -18,7 +18,7 @@ const noCopy = () => Promise.reject({
 const server = (patch: Partial<HAProxyServerStatus> = {}): HAProxyServerStatus => ({
   server_id: 6, server_name: 'макс 6', server_url: 'https://203.0.113.6:9100', online: false,
   sync_status: 'synced', config_hash: null, last_sync_at: null, haproxy_running: true, metrics: null,
-  listen_ips: [], source_ips: [], addresses_supported: true, addresses_min_node_version: '10.29.0',
+  listen_ips: [], source_ips: [], public_addresses: {}, addresses_supported: true, addresses_min_node_version: '10.29.0',
   ...patch,
 })
 

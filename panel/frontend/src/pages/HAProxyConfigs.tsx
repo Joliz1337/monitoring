@@ -14,6 +14,7 @@ import { uniqueCopyName } from '../utils/ruleClone'
 import { copyToClipboard } from '../utils/clipboard'
 import { formatServerLines } from '../utils/haproxyServerLines'
 import { reuseUnchanged } from '../utils/reuseUnchanged'
+import { withPublicAddress } from '../utils/reserveLink'
 import {
   haproxyProfilesApi,
   proxyApi,
@@ -1161,7 +1162,12 @@ const LinkedServerRow = memo(function LinkedServerRow({
   const { t } = useTranslation()
   const m = s.metrics
   const laPercent = m?.la1 != null && m?.cores ? (m.la1 / m.cores * 100) : null
-  const hasAddresses = s.listen_ips.length > 0 || s.source_ips.length > 0
+  const addressSummary = [
+    { label: t('haproxy_configs.addresses_in'), ips: s.listen_ips },
+    { label: t('haproxy_configs.addresses_out'), ips: s.source_ips },
+  ]
+    .filter(part => part.ips.length > 0)
+    .map(part => `${part.label} ${part.ips.map(ip => withPublicAddress(ip, s.public_addresses)).join(', ')}`)
 
   // Кнопки строки (запуск, синхронизация, отвязка) делают своё и строку не раскрывают
   const handleRowClick = (e: React.MouseEvent) => {
@@ -1197,12 +1203,14 @@ const LinkedServerRow = memo(function LinkedServerRow({
           )}
           <SyncStatusBadge status={s.sync_status} online={s.online} />
           <DnatChip ranges={dnatRanges} rulePorts={rulePorts} />
-          {hasAddresses && (
-            <span className="hidden md:inline text-xs font-mono text-dark-400 truncate">
-              {s.listen_ips.length > 0 && `${t('haproxy_configs.addresses_in')} ${s.listen_ips.join(', ')}`}
-              {s.listen_ips.length > 0 && s.source_ips.length > 0 && ' · '}
-              {s.source_ips.length > 0 && `${t('haproxy_configs.addresses_out')} ${s.source_ips.join(', ')}`}
-            </span>
+          {/* С адресами в интернете сводка длиннее строки: сжимается она, а не имя сервера,
+              целиком её показывает подсказка */}
+          {addressSummary.length > 0 && (
+            <Tooltip label={<span className="font-mono whitespace-pre-line">{addressSummary.join('\n')}</span>} maxWidth={520}>
+              <span className="hidden md:inline flex-1 min-w-0 text-xs font-mono text-dark-400 truncate">
+                {addressSummary.join(' · ')}
+              </span>
+            </Tooltip>
           )}
         </div>
         <div className="flex items-center gap-3 shrink-0">

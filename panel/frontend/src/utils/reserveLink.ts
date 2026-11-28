@@ -40,3 +40,9 @@ export function publicAddressesOf(metrics: Pick<ServerMetrics, 'network'> | null
   }
   return found
 }
+
+/** «192.168.0.106 (89.232.163.73)»: локальный адрес вместе с его адресом в интернете, остальные — как есть */
+export function withPublicAddress(address: string, publicAddresses: Record<string, string>): string {
+  const publicAddress = publicAddresses[address]
+  return publicAddress ? `${address} (${publicAddress})` : address
+}

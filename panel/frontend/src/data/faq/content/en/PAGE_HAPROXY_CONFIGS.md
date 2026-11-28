@@ -31,6 +31,8 @@ When a target address belongs to a server in the panel, the IP is labelled with 
 
 If a server has several IPs, expand its row under "Linked Servers" and check which addresses HAProxy listens on and which it uses to reach the backends. For example, one IP only accepts clients while another only goes out. The setting covers every rule in the profile, and the profile itself stays shared: the panel builds a separate config for each server. With nothing checked, HAProxy listens on all addresses and the system picks the outgoing one.
 
+A local address (`192.168.x`, `10.x`) is followed in brackets by the address it is seen under on the internet — both in the list with checkboxes and in the server row after "in" and "out". This shows at a glance which IP the server uses to reach the backends: that is the one to add to allowlists on the other side. The server finds this address out itself, once a minute; no brackets means the address faces the internet directly, does not go out, or the server has not checked it yet.
+
 Before rolling out, the panel checks the selected IPs against the server's addresses. If one is gone, the server gets the Failed status with a clear reason instead of silently staying on the old config.
 
 ## SNI filter

@@ -42,6 +42,7 @@ from app.services.haproxy_load_weights import nic_speed_mbps
 from app.services.haproxy_load_weights_runner import get_load_weights_runner
 from app.services.haproxy_validator import validate_config
 from app.services.latest_metrics import get_latest_metrics
+from app.services.node_ips import nat_public_addresses
 from app.services.profile_rollouts import NO_PROGRESS, RolloutProgress
 from app.services.reserved_ports_sync import _version_tuple
 from app.services.server_ip_owners import load_ip_owners
@@ -1036,6 +1037,7 @@ async def get_servers_status(profile_id: int, db: AsyncSession = Depends(get_db)
             "metrics": metrics,
             "listen_ips": list(addresses.listen),
             "source_ips": list(addresses.source),
+            "public_addresses": nat_public_addresses(m),
             "addresses_supported": _addresses_supported(s),
             "addresses_min_node_version": MIN_NODE_VERSION_HAPROXY_ADDRESSES,
         })

@@ -3290,6 +3290,8 @@ export interface HAProxyServerStatus {
   } | null
   listen_ips: string[]
   source_ips: string[]
+  // Локальный адрес сервера → адрес в интернете, под которым он выходит через NAT
+  public_addresses: Record<string, string>
   addresses_supported: boolean
   addresses_min_node_version: string
 }

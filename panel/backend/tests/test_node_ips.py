@@ -10,7 +10,12 @@ from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from app.services.node_ips import MAX_METRIC_ADDRESSES_PER_NODE, collect_node_ips, public_interface_ipv4  # noqa: E402
+from app.services.node_ips import (  # noqa: E402
+    MAX_METRIC_ADDRESSES_PER_NODE,
+    collect_node_ips,
+    nat_public_addresses,
+    public_interface_ipv4,
+)
 
 
 def metrics_with(*interfaces: list[dict]) -> dict:
@@ -64,6 +69,32 @@ class PublicInterfaceIpv4Test(unittest.TestCase):
                         {"network": {"interfaces": ["eth0", {"addresses": ["5.9.0.10"]}]}}):
             with self.subTest(metrics=metrics):
                 self.assertEqual(public_interface_ipv4(metrics), [])
+
+
+class NatPublicAddressesTest(unittest.TestCase):
+    def test_local_address_maps_to_the_address_it_leaves_under(self):
+        metrics = metrics_with(
+            [{**ipv4("192.168.0.106"), "public_address": "89.232.163.73"}, ipv4("5.9.0.10")],
+            [{**ipv4("10.0.0.129"), "public_address": "87.242.95.121"}, ipv4("10.0.0.130")],
+        )
+
+        self.assertEqual(
+            nat_public_addresses(metrics),
+            {"192.168.0.106": "89.232.163.73", "10.0.0.129": "87.242.95.121"},
+        )
+
+    def test_non_public_or_broken_nat_address_is_skipped(self):
+        for public_address in (None, "10.0.0.1", "127.0.0.1", "garbage", 42, ["89.232.163.73"]):
+            with self.subTest(public_address=public_address):
+                metrics = metrics_with([{**ipv4("192.168.0.106"), "public_address": public_address}])
+                self.assertEqual(nat_public_addresses(metrics), {})
+
+    def test_missing_or_malformed_metrics_give_nothing(self):
+        for metrics in (None, {}, {"network": None}, {"network": {"interfaces": None}},
+                        {"network": {"interfaces": ["eth0", {"addresses": ["5.9.0.10"]}]}},
+                        metrics_with([{"type": "ipv4", "address": 42, "public_address": "89.232.163.73"}])):
+            with self.subTest(metrics=metrics):
+                self.assertEqual(nat_public_addresses(metrics), {})
 
 
 class CollectNodeIpsTest(unittest.IsolatedAsyncioTestCase):

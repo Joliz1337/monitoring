@@ -119,6 +119,17 @@ class ProfileServersStatusTest(NodeMetricsCase):
         )
         self.assertIsNone(second["metrics"])
 
+    async def test_internet_addresses_of_local_ones_come_from_memory(self):
+        self.latest.put(1, {"network": {"interfaces": [{"name": "eth0", "addresses": [
+            {"type": "ipv4", "address": "192.168.0.106", "public_address": "89.232.163.73"},
+            {"type": "ipv4", "address": "5.9.0.10", "public_address": None},
+        ]}]}})
+
+        first, second = await haproxy_profiles.get_servers_status(self.PROFILE_ID, db=self.profile_fleet(), _=None)
+
+        self.assertEqual(first["public_addresses"], {"192.168.0.106": "89.232.163.73"})
+        self.assertEqual(second["public_addresses"], {})
+
     async def test_saved_answers_are_not_read_from_the_database(self):
         db = self.profile_fleet()
         request = haproxy_profiles.ServerCoresRequest(profile_id=self.PROFILE_ID, addresses=["10.0.0.1"])

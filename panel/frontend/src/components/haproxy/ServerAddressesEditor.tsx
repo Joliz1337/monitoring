@@ -4,6 +4,8 @@ import { toast } from 'sonner'
 import { AlertTriangle, Loader2, Save } from 'lucide-react'
 import { haproxyProfilesApi, proxyApi, type HAProxyServerStatus } from '../../api/client'
 import { Checkbox } from '../ui/Checkbox'
+import { CopyableIp } from '../ui/CopyableIp'
+import { Tooltip } from '../ui/Tooltip'
 import { formatMoment, isAnswerCopyMissing } from '../servers/SavedAnswerNote'
 
 interface NodeAddress {
@@ -159,6 +161,13 @@ export default function ServerAddressesEditor({ profileId, server, onSaved }: {
               <div key={row.address} className="grid grid-cols-[1fr_4.5rem_4.5rem] gap-x-2 items-center px-3 py-2">
                 <span className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                   <span className={`font-mono text-sm ${row.missing ? 'text-dark-500 line-through' : 'text-dark-100'}`}>{row.address}</span>
+                  {server.public_addresses[row.address] && (
+                    <Tooltip label={t('server_details.network_public_address_hint')} maxWidth={320}>
+                      <span className="font-mono text-sm text-dark-300">
+                        (<CopyableIp value={server.public_addresses[row.address]} />)
+                      </span>
+                    </Tooltip>
+                  )}
                   {row.iface && <span className="text-xs text-dark-500">{row.iface}</span>}
                   {row.primary && (
                     <span className="text-2xs px-1.5 py-0.5 rounded bg-dark-700/60 text-dark-300">{t('haproxy_configs.addresses_primary')}</span>
