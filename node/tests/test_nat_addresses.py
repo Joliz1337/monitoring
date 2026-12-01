@@ -16,6 +16,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.services.nat_addresses import (  # noqa: E402
+    ECHO_SERVICES,
     MAX_PARALLEL_ADDRESSES,
     STALE_AFTER_SEC,
     UNREACHABLE_RETRY_SEC,
@@ -33,6 +34,13 @@ class ParsePublicIpTest(unittest.TestCase):
     def test_plain_and_quoted_answers(self):
         self.assertEqual(parse_public_ip("89.232.163.73\n"), "89.232.163.73")
         self.assertEqual(parse_public_ip('"89.232.163.73"'), "89.232.163.73")
+
+    def test_address_inside_html_page_skips_private_examples(self):
+        page = (
+            '<div class="title">Ваш IPv4-адрес</div><div class="value">'
+            '<span>999.1.1.1</span> 192.168.0.1 89.232.163.73</div>'
+        )
+        self.assertEqual(parse_public_ip(page), "89.232.163.73")
 
     def test_private_broken_and_empty_answers_give_nothing(self):
         for body in ("127.0.0.1", "192.168.0.106", "999.1.1.1", "<html>loading</html>", "", None):
@@ -75,6 +83,14 @@ class ConfirmedPublicIpTest(unittest.IsolatedAsyncioTestCase):
         })
 
         self.assertEqual(await confirmed_public_ip("192.168.0.106", fetch, SERVICES), "89.232.163.73")
+
+    async def test_address_open_only_to_russia_or_only_abroad_is_confirmed(self):
+        russian = {"ip.mail.ru", "ip.nic.ru"}
+        hosts = {host for host, _ in ECHO_SERVICES}
+        for reachable in (russian, hosts - russian):
+            with self.subTest(reachable=sorted(reachable)):
+                fetch, _ = fake_fetch(dict.fromkeys(reachable, "87.242.95.121"))
+                self.assertEqual(await confirmed_public_ip("192.168.0.127", fetch), "87.242.95.121")
 
     async def test_single_answer_or_none_is_not_enough(self):
         for answers in ({"c.example": "89.232.163.73"}, {}, {"a.example": "6.6.6.6", "b.example": "7.7.7.7"}):
