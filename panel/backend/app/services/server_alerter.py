@@ -10,7 +10,7 @@ from functools import partial
 from urllib.parse import urlparse
 from typing import Optional, Sequence
 
-from sqlalchemy import select, delete, func, update
+from sqlalchemy import select, delete, func, or_, update
 
 from app.database import async_session
 from app.models import Server, AlertSettings, AlertHistory, PacketLossEpisode, PacketLossRelayIncident
@@ -207,6 +207,9 @@ class ServerAlertState:
         # Нода лежит, а алерт об этом придержан кулдауном: уйдёт, как только тот истечёт
         self.offline_unannounced: bool = False
         self.offline_icmp_reachable: bool | None = None
+        # Последний алерт «недоступен» из истории, наивный UTC: по нему после рестарта
+        # видно, что об идущей аварии уже писали
+        self.offline_announced_at: Optional[datetime] = None
         # Об основном адресе, который молчит, уже сообщено
         self.reserve_link_alerted: bool = False
         self.samples: int = 0
@@ -337,7 +340,10 @@ class ServerAlerter:
 
         Состояние алертера живёт в памяти: при рестарте бэкенда оно обнулялось,
         и каждый рестарт заново слал алерты по всё ещё лежащим серверам —
-        при crash-loop панели это превращалось в спам одинаковых уведомлений."""
+        при crash-loop панели это превращалось в спам одинаковых уведомлений.
+
+        Кулдауны и открытые пары — по алертам за сутки. Алерт «недоступен» берётся
+        любой давности: сервер лежит и неделями."""
         try:
             cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1)
             async with async_session() as db:
@@ -347,7 +353,7 @@ class ServerAlerter:
                         AlertHistory.alert_type,
                         func.max(AlertHistory.created_at),
                     )
-                    .where(AlertHistory.created_at >= cutoff)
+                    .where(or_(AlertHistory.created_at >= cutoff, AlertHistory.alert_type == "offline"))
                     .group_by(AlertHistory.server_id, AlertHistory.alert_type)
                 )
                 rows = result.all()
@@ -361,6 +367,11 @@ class ServerAlerter:
                     continue
                 if created_at.tzinfo is not None:
                     created_at = created_at.replace(tzinfo=None)
+
+                if alert_type == "offline" and server_id is not None:
+                    self._states.setdefault(server_id, ServerAlertState()).offline_announced_at = created_at
+                if created_at < cutoff:
+                    continue
 
                 # server_id пуст у алертов о хосте самой панели
                 last_alert = (
@@ -1489,8 +1500,10 @@ class ServerAlerter:
                 return
 
             state.was_offline = True
-            state.offline_unannounced = True
+            state.offline_unannounced = not self._outage_already_announced(srv, state)
             state.offline_icmp_reachable = icmp_reachable
+            if not state.offline_unannounced:
+                logger.info(f"Server {srv.name} went offline before the panel restart, already reported")
 
         # Кулдаун глушит повторное падение, но не всю аварию: лежащая дольше него
         # нода обязана дать алерт, иначе о ней не узнают вовсе
@@ -1763,6 +1776,19 @@ class ServerAlerter:
         if not srv.last_seen:
             return 0
         return max(1, round(ServerAlerter._silent_seconds(srv) / 60))
+
+    @staticmethod
+    def _outage_already_announced(srv: Server, state: ServerAlertState) -> bool:
+        """Об этой аварии писали до рестарта панели: после алерта нода на связь не выходила.
+
+        Молчащая дольше, чем хранится история, — тоже: её алерт оттуда уже вычищен.
+        """
+        announced_at = state.offline_announced_at
+        if not srv.last_seen:
+            return announced_at is not None
+        if announced_at is not None and announced_at > srv.last_seen.replace(tzinfo=None):
+            return True
+        return ServerAlerter._silent_seconds(srv) > timedelta(days=ALERT_HISTORY_RETENTION_DAYS).total_seconds()
 
     @staticmethod
     def _server_is_online(srv: Server, settings: AlertSettings) -> bool:

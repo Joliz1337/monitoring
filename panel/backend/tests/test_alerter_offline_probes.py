@@ -28,6 +28,7 @@ from app.services.server_alerter import ServerAlertState, ServerAlerter  # noqa:
 
 PROBE_SECONDS = 0.05
 COOLDOWN = 1800
+DAY = 86400
 SETTINGS = SimpleNamespace(offline_enabled=True, check_interval=60, offline_fail_threshold=3, alert_cooldown=COOLDOWN)
 ALERTING = SimpleNamespace(**vars(SETTINGS), language="en", offline_recovery_notify=True)
 DEAD = (True, False)
@@ -326,6 +327,41 @@ class RestartTest(unittest.IsolatedAsyncioTestCase):
         state = alerter._states[1]
 
         await alerter._check_offline(silent(1), state, ALERTING, False, time.time())
+
+        self.assertEqual(sent.take(), [])
+        self.assertTrue(state.was_offline)
+
+    async def test_outage_announced_days_before_the_restart_is_not_announced_again(self):
+        alerter, sent = await self.restored([(1, "offline", ago(2 * DAY))])
+        state = alerter._states[1]
+        srv = node(1, silent_for_seconds=2 * DAY + 600)
+
+        await alerter._check_offline(srv, state, ALERTING, False, time.time(), DEAD)
+
+        self.assertEqual(sent.take(), [])
+        self.assertTrue(state.was_offline)
+
+    async def test_node_that_came_back_and_fell_again_since_an_old_alert_is_announced(self):
+        alerter, sent = await self.restored([(1, "offline", ago(2 * DAY))])
+        srv = node(1, silent_for_seconds=300)
+
+        await alerter._check_offline(srv, alerter._states[1], ALERTING, False, time.time(), DEAD)
+
+        self.assertEqual(sent.take(), [("offline", "Server node-1 is offline (API and ICMP unreachable)")])
+
+    async def test_old_alert_does_not_report_a_living_node_back_online(self):
+        alerter, sent = await self.restored([(1, "offline", ago(2 * DAY))])
+
+        await alerter._check_offline(alive(1), alerter._states[1], ALERTING, True, time.time())
+
+        self.assertEqual(sent.take(), [])
+
+    async def test_node_silent_longer_than_history_is_kept_is_not_announced(self):
+        alerter, sent = await self.restored([])
+        state = ServerAlertState()
+        srv = node(1, silent_for_seconds=(server_alerter.ALERT_HISTORY_RETENTION_DAYS + 1) * DAY)
+
+        await alerter._check_offline(srv, state, ALERTING, False, time.time(), DEAD)
 
         self.assertEqual(sent.take(), [])
         self.assertTrue(state.was_offline)
