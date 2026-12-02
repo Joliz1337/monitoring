@@ -16,17 +16,28 @@ const GROUPINGS: GroupBy[] = ['node', 'relay']
 // Мёртвый адрес отключён на каждом релее парка — карточек релеев бывают тысячи
 const CARDS_SHOWN = 30
 
+// «Не различать порты» действует и на блок, и на таблицу адресов страницы
+export function useMergePorts(): [boolean, (merge: boolean) => void] {
+  const [mergePorts, setMergePorts] = useState(() => readStorage(MERGE_PORTS_KEY) === '1')
+  const chooseMergePorts = (merge: boolean) => {
+    setMergePorts(merge)
+    writeStorage(MERGE_PORTS_KEY, merge ? '1' : '0')
+  }
+  return [mergePorts, chooseMergePorts]
+}
+
 interface Props extends AddressActions {
   view: QuarantineOverview | null
   // Таблица потерь той же страницы: по ней видно, на скольких релеях из всех адрес не работает
   targets: LossTarget[] | null
   // Порог потерь автоотключения; null, пока настройки не загружены
   lossThreshold: number | null
+  mergePorts: boolean
+  onMergePortsChange: (merge: boolean) => void
 }
 
-export default function QuarantineBlock({ view, targets, lossThreshold, ...actions }: Props) {
+export default function QuarantineBlock({ view, targets, lossThreshold, mergePorts, onMergePortsChange, ...actions }: Props) {
   const { t } = useTranslation()
-  const [mergePorts, setMergePorts] = useState(() => readStorage(MERGE_PORTS_KEY) === '1')
   const [groupBy, setGroupBy] = useState<GroupBy>(() => (readStorage(GROUP_BY_KEY) === 'relay' ? 'relay' : 'node'))
   const [showAllCards, setShowAllCards] = useState(false)
   const byRelay = groupBy === 'relay'
@@ -44,11 +55,6 @@ export default function QuarantineBlock({ view, targets, lossThreshold, ...actio
   const observing = view.mode === 'observe'
   const shownCards = showAllCards ? cards : cards.slice(0, CARDS_SHOWN)
   const now = Date.now() / 1000
-
-  const toggleMergePorts = (checked: boolean) => {
-    setMergePorts(checked)
-    writeStorage(MERGE_PORTS_KEY, checked ? '1' : '0')
-  }
 
   const chooseGroupBy = (mode: GroupBy) => {
     setGroupBy(mode)
@@ -89,11 +95,11 @@ export default function QuarantineBlock({ view, targets, lossThreshold, ...actio
                 ))}
               </div>
               <label
-                title={t('loss.quarantine_merge_ports_hint')}
+                title={t('loss.merge_ports_hint')}
                 className="flex items-center gap-2 text-xs text-dark-400 cursor-pointer"
               >
-                <Checkbox checked={mergePorts} onChange={e => toggleMergePorts(e.target.checked)} />
-                {t('loss.quarantine_merge_ports')}
+                <Checkbox checked={mergePorts} onChange={e => onMergePortsChange(e.target.checked)} />
+                {t('loss.merge_ports')}
               </label>
             </div>
           </>

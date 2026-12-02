@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import Loss from '../src/pages/Loss'
 import { lossApi, serversApi, type LossRelay, type LossTarget } from '../src/api/client'
 
@@ -46,10 +46,11 @@ const FLEET = [
 // Тесту нужны только data: остальные поля ответа axios страница не читает
 const respond = <T,>(data: T) => Promise.resolve({ data }) as never
 
-async function open(targets: LossTarget[] = FLEET) {
+// Без настроек они не загружаются никогда: кнопок, которым они нужны, в строках нет
+async function open(targets: LossTarget[] = FLEET, settings?: object) {
   vi.spyOn(lossApi, 'overview').mockImplementation(() => respond({ targets }))
   vi.spyOn(lossApi, 'quarantine').mockImplementation(() => respond({ mode: 'off', items: [], chronic: [], paused_relays: [] }))
-  vi.spyOn(lossApi, 'settings').mockImplementation(() => new Promise(() => {}) as never)
+  vi.spyOn(lossApi, 'settings').mockImplementation(() => (settings ? respond(settings) : new Promise(() => {}) as never))
   vi.spyOn(lossApi, 'jobs').mockImplementation(() => respond({ jobs: [] }))
   vi.spyOn(serversApi, 'list').mockImplementation(() => respond({ servers: [] }))
   render(<Loss />)
@@ -107,6 +108,132 @@ describe('Потери: таблица адресов упорядочивает
     fireEvent.click(screen.getByText('10.0.0.1:443'))
 
     expect(screen.getAllByText('по IP релея').length).toBeGreaterThan(0)
+  })
+})
+
+describe('Потери: «Не различать порты» склеивает и таблицу адресов', () => {
+  // Релей 1 не слышит IP на 8443, релей 2 — на 443, где адрес у него ещё и отключён
+  const TWO_PORTS = [
+    address('10.0.0.8:8443', 'тубо', [SILENT, 0, 0]),
+    address('10.0.0.8:443', 'тубо', [0, SILENT, 0], { quarantined: [2] }),
+    address('10.0.0.9:443', 'тубо', [30, 0, 0]),
+  ]
+  const MERGE_PORTS_KEY = 'loss_quarantine_merge_ports'
+  const mergePorts = () => fireEvent.click(screen.getByRole('checkbox', { name: 'Не различать порты' }))
+  const rowOf = (text: string) => screen.getByText(text).closest('tr') as HTMLElement
+
+  afterEach(() => localStorage.clear())
+
+  it('один IP — одна строка с его портами; релеи и отключения по всем портам, каждый релей один раз', async () => {
+    await open(TWO_PORTS)
+    expect(addresses()).toEqual(['10.0.0.8:8443', '10.0.0.8:443', '10.0.0.9:443'])
+
+    mergePorts()
+
+    expect(addresses()).toEqual([])
+    const row = rowOf('10.0.0.8').textContent
+    expect(row).toContain(':443, :8443')
+    expect(row).toContain('не отвечает')
+    expect(row).toContain('2 из 3')
+    expect(row).toContain('отключён на 1 релее')
+    expect(localStorage.getItem(MERGE_PORTS_KEY)).toBe('1')
+
+    fireEvent.click(screen.getByText('10.0.0.8'))
+    expect(screen.getAllByText('релей 1').map(cell => cell.textContent)).toEqual(['релей 1:8443', 'релей 1:443'])
+  })
+
+  it('галочка на строке IP отправляет в правку все его порты и переживает переключение', async () => {
+    await open(TWO_PORTS)
+    mergePorts()
+
+    fireEvent.click(within(rowOf('10.0.0.8')).getByRole('checkbox'))
+    mergePorts()
+    fireEvent.click(screen.getAllByRole('button', { name: 'Заменить списком' })[0])
+
+    const sent = within(screen.getByRole('list', { name: 'в правку' })).getAllByRole('listitem')
+    expect(sent.map(item => item.textContent)).toEqual(['10.0.0.8:8443', '10.0.0.8:443'])
+  })
+
+  it('«Скрыть» на строке IP скрывает адрес на всех портах', async () => {
+    const settings = { excluded_targets: [], quarantine: {} }
+    const save = vi.spyOn(lossApi, 'updateSettings').mockImplementation(() => respond(settings))
+    await open(TWO_PORTS, settings)
+    mergePorts()
+
+    fireEvent.click(await within(rowOf('10.0.0.8')).findByRole('button', { name: 'Скрыть' }))
+
+    await waitFor(() => expect(save).toHaveBeenCalled())
+    expect(save.mock.calls[0][0].excluded_targets).toEqual([{ target: '10.0.0.8', total_only: false }])
+  })
+})
+
+describe('Потери: кнопка «Нужно менять»', () => {
+  const replaceOnly = () => screen.getByRole('button', { name: /^Нужно менять/ })
+
+  it('оставляет только адреса, которые не работают почти везде; второе нажатие возвращает остальные', async () => {
+    await open()
+    // Из парка везде не работает один адрес; 4 релея из 6 — ещё не «больше 70%»
+    expect(replaceOnly().textContent).toContain('Нужно менять (1)')
+    expect(replaceOnly().getAttribute('aria-pressed')).toBe('false')
+
+    fireEvent.click(replaceOnly())
+    expect(addresses()).toEqual(['10.0.0.3:443'])
+    expect(replaceOnly().getAttribute('aria-pressed')).toBe('true')
+
+    fireEvent.click(replaceOnly())
+    expect(addresses()).toHaveLength(5)
+  })
+
+  it('менять нечего — вместо пустой таблицы об этом сказано', async () => {
+    await open([address('10.0.0.4:443', 'Тубо 2', [30, 30, 30])])
+
+    fireEvent.click(replaceOnly())
+
+    expect(screen.queryByRole('table')).toBeNull()
+    expect(screen.getByText('Адресов, которые пора менять, сейчас нет.')).toBeTruthy()
+  })
+})
+
+describe('Потери: тумблер «Автообновление»', () => {
+  const REFRESH_MS = 10_000
+  const toggle = () => screen.getByRole('button', { name: 'Автообновление' })
+  const reads = () => vi.mocked(lossApi.overview).mock.calls.length
+  const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms))
+
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('выключенный не перечитывает страницу; включённый обратно — сразу и дальше по времени', async () => {
+    await open()
+    const opened = reads()
+    await wait(REFRESH_MS + 100)
+    expect(reads()).toBe(opened + 1)
+
+    fireEvent.click(toggle())
+    await wait(REFRESH_MS * 3)
+    expect(reads()).toBe(opened + 1)
+
+    fireEvent.click(toggle())
+    expect(reads()).toBe(opened + 2)
+    await wait(REFRESH_MS + 100)
+    expect(reads()).toBe(opened + 3)
+  })
+
+  it('при новом заходе на страницу снова включён', async () => {
+    await open()
+    expect(toggle().getAttribute('aria-pressed')).toBe('true')
+    fireEvent.click(toggle())
+    expect(toggle().getAttribute('aria-pressed')).toBe('false')
+
+    cleanup()
+    await open()
+
+    expect(toggle().getAttribute('aria-pressed')).toBe('true')
   })
 })
 

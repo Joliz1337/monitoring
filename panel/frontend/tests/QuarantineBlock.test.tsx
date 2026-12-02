@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { toast } from 'sonner'
-import QuarantineBlock from '../src/components/loss/QuarantineBlock'
+import type { ComponentProps } from 'react'
+import QuarantineBlock, { useMergePorts } from '../src/components/loss/QuarantineBlock'
 import { spreadLevel } from '../src/components/loss/quarantineSpread'
 import { lossApi, type LossRelay, type LossTarget, type QuarantineItem, type QuarantineOverview } from '../src/api/client'
 
@@ -53,10 +54,16 @@ interface Probes {
   lossThreshold?: number | null
 }
 
+// Галочку «Не различать порты» страница делит между блоком и таблицей — здесь так же, через хук
+function Block(props: Omit<ComponentProps<typeof QuarantineBlock>, 'mergePorts' | 'onMergePortsChange'>) {
+  const [mergePorts, setMergePorts] = useMergePorts()
+  return <QuarantineBlock {...props} mergePorts={mergePorts} onMergePortsChange={setMergePorts} />
+}
+
 function show(view: QuarantineOverview, { targets = null, lossThreshold = LOSS_THRESHOLD }: Probes = {}) {
   const handlers = { onReleased: vi.fn(), onExempt: vi.fn(), onEdit: vi.fn() }
   const block = (shown: QuarantineOverview) => (
-    <QuarantineBlock
+    <Block
       view={shown} targets={targets} lossThreshold={lossThreshold} sustainedSeconds={180} canExempt {...handlers}
     />
   )

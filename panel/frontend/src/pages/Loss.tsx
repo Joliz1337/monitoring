@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormE
 import { motion } from 'framer-motion'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import { ArrowDown, ArrowUp, ArrowUpDown, ChevronDown, ChevronRight, EyeOff, ListChecks, Loader2, Radar, Search, Trash2 } from 'lucide-react'
+import { ArrowDown, ArrowUp, ArrowUpDown, ChevronDown, ChevronRight, EyeOff, ListChecks, Loader2, Radar, Replace, Search, Trash2 } from 'lucide-react'
 import {
   lossApi,
   type BackendEditJob,
@@ -17,21 +17,24 @@ import { useServersStore } from '../stores/serversStore'
 import { useAutoRefresh } from '../hooks/useAutoRefresh'
 import LossProbeBadge from '../components/ui/LossProbeBadge'
 import { Checkbox } from '../components/ui/Checkbox'
+import { Toggle } from '../components/ui/Toggle'
 import { ServerSelector } from '../components/ssh/ServerSelector'
 import BackendEditModal from '../components/loss/BackendEditModal'
 import BatchEditModal, { type BatchMode } from '../components/loss/BatchEditModal'
 import ActivityStrip, { isJobRunning, type RunningCheck } from '../components/loss/ActivityStrip'
 import LossSettings from '../components/loss/LossSettings'
-import QuarantineBlock from '../components/loss/QuarantineBlock'
+import QuarantineBlock, { useMergePorts } from '../components/loss/QuarantineBlock'
 import { RelayWaysCard } from '../components/loss/RelayWays'
 import type { BackendAddress, ExemptAddress } from '../components/loss/quarantineGroups'
 import {
+  REPLACE_PCT,
   describeTargets,
   isLossy,
   nextSort,
   reserveExitOf,
   sortTargets,
   type SortKey,
+  type TargetRow,
   type TargetSort,
 } from '../components/loss/targetSort'
 import TraceModal from '../components/loss/TraceModal'
@@ -88,8 +91,12 @@ export default function Loss() {
   const [targets, setTargets] = useState<LossTarget[] | null>(null)
   const [quarantine, setQuarantine] = useState<QuarantineOverview | null>(null)
   const [showAll, setShowAll] = useState(false)
-  // Только в памяти вкладки: сохранённый фильтр при следующем заходе молча спрятал бы новую проблему
+  const [mergePorts, setMergePorts] = useMergePorts()
+  // Только в памяти вкладки: сохранённый фильтр при следующем заходе молча спрятал бы новую проблему,
+  // а забытая остановка обновления показывала бы вчерашние потери
   const [sort, setSort] = useState<TargetSort | null>(null)
+  const [onlyReplace, setOnlyReplace] = useState(false)
+  const [autoRefresh, setAutoRefresh] = useState(true)
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
 
   const [checkTarget, setCheckTarget] = useState('')
@@ -152,9 +159,9 @@ export default function Loss() {
     }
   }
 
-  const hideTarget = async (target: LossTarget) => {
+  const hideTarget = async ({ target, members }: TargetRow) => {
     if (!settings) return
-    const endpoint = endpointText(target)
+    const endpoint = endpointText({ ip: target.ip, port: mergePorts ? null : target.port })
     // Строка с галочкой «только полные потери» скрывается целиком — запись заменяется
     const saved = await patchSettings(
       fresh => ({
@@ -169,7 +176,7 @@ export default function Loss() {
     if (!saved) return
     setPicked(prev => {
       const next = new Set(prev)
-      next.delete(target.target)
+      for (const member of members) next.delete(member.target)
       return next
     })
   }
@@ -189,7 +196,14 @@ export default function Loss() {
     )
   }
 
-  useAutoRefresh(fetchOverview, { customInterval: REFRESH_INTERVAL_MS })
+  // Остановка касается только обновления по времени: после своей правки страница перечитывается
+  useAutoRefresh(fetchOverview, { customInterval: REFRESH_INTERVAL_MS, enabled: autoRefresh })
+
+  const toggleAutoRefresh = () => {
+    // Включили обратно — свежие данные сразу, а не через интервал
+    if (!autoRefresh) fetchOverview()
+    setAutoRefresh(!autoRefresh)
+  }
 
   // Задания, которые видели идущими: их завершение — повод сразу перечитать таблицу
   const runningJobIds = useRef<Set<string>>(new Set())
@@ -245,13 +259,15 @@ export default function Loss() {
 
   const effectiveSelection = selectedIds ?? relayIds
   const rows = useMemo(
-    () => describeTargets((targets ?? []).filter(target => showAll || isLossy(target.worst_loss))),
-    [targets, showAll],
+    () => describeTargets((targets ?? []).filter(target => showAll || isLossy(target.worst_loss)), mergePorts),
+    [targets, showAll, mergePorts],
   )
-  const visible = useMemo(() => sortTargets(rows, sort), [rows, sort])
-  // Правка профилей — только IPv4: DNAT других адресов не держит
+  const replaceRows = useMemo(() => rows.filter(row => row.needsReplacing), [rows])
+  const visible = useMemo(() => sortTargets(onlyReplace ? replaceRows : rows, sort), [rows, replaceRows, onlyReplace, sort])
+  // Правка профилей — только IPv4: DNAT других адресов не держит. Галочки стоят на адресах ip:порт,
+  // поэтому переключение «Не различать порты» выбор не сбрасывает
   const editable = useMemo(
-    () => visible.map(row => row.target).filter(target => target.ip.includes('.')),
+    () => visible.flatMap(row => row.members).filter(target => target.ip.includes('.')),
     [visible],
   )
   // В правку уходит только отмеченное на экране. Адрес, ушедший из таблицы (потери прошли, а
@@ -259,11 +275,14 @@ export default function Loss() {
   const pickedTargets = useMemo(() => editable.filter(target => picked.has(target.target)), [editable, picked])
   const allPicked = editable.length > 0 && pickedTargets.length === editable.length
 
-  const togglePicked = (key: string) => {
+  const togglePicked = (members: LossTarget[]) => {
     setPicked(prev => {
       const next = new Set(prev)
-      if (next.has(key)) next.delete(key)
-      else next.add(key)
+      const allOn = members.every(({ target }) => next.has(target))
+      for (const { target } of members) {
+        if (allOn) next.delete(target)
+        else next.add(target)
+      }
       return next
     })
   }
@@ -322,6 +341,10 @@ export default function Loss() {
           <h1 className="text-2xl font-bold text-dark-100">{t('loss.title')}</h1>
           <p className="text-sm text-dark-400">{t('loss.subtitle')}</p>
         </div>
+        <span title={t('loss.auto_refresh_hint')} className="ml-auto flex items-center gap-2 text-xs text-dark-400">
+          {t('loss.auto_refresh')}
+          <Toggle on={autoRefresh} onClick={toggleAutoRefresh} title={t('loss.auto_refresh')} />
+        </span>
       </div>
 
       <ActivityStrip jobs={visibleJobs} check={runningCheck} onDismiss={dismissJob} />
@@ -332,6 +355,8 @@ export default function Loss() {
         lossThreshold={settings?.quarantine.loss_threshold ?? null}
         sustainedSeconds={settings?.quarantine.sustained_seconds ?? null}
         canExempt={settings !== null}
+        mergePorts={mergePorts}
+        onMergePortsChange={setMergePorts}
         onReleased={fetchOverview}
         onExempt={exemptFromQuarantine}
         onEdit={setEditing}
@@ -342,10 +367,27 @@ export default function Loss() {
           <h2 className="text-sm font-medium text-dark-200">{t('loss.overview_title')}</h2>
           <div className="flex items-center gap-4 flex-wrap">
             {targets && targets.length > 0 && (
-              <label className="flex items-center gap-2 text-xs text-dark-400 cursor-pointer">
-                <Checkbox checked={showAll} onChange={e => setShowAll(e.target.checked)} />
-                {t('loss.show_all', { count: targets.length })}
-              </label>
+              <>
+                <label title={t('loss.merge_ports_hint')} className="flex items-center gap-2 text-xs text-dark-400 cursor-pointer">
+                  <Checkbox checked={mergePorts} onChange={e => setMergePorts(e.target.checked)} />
+                  {t('loss.merge_ports')}
+                </label>
+                <label className="flex items-center gap-2 text-xs text-dark-400 cursor-pointer">
+                  <Checkbox checked={showAll} onChange={e => setShowAll(e.target.checked)} />
+                  {t('loss.show_all', { count: targets.length })}
+                </label>
+                <button
+                  type="button"
+                  aria-pressed={onlyReplace}
+                  title={t('loss.replace_needed_hint', { pct: REPLACE_PCT })}
+                  onClick={() => setOnlyReplace(!onlyReplace)}
+                  className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs transition-colors ${
+                    onlyReplace ? 'bg-danger/15 text-danger' : 'text-dark-400 hover:text-dark-200 hover:bg-dark-800/60'
+                  }`}
+                >
+                  <Replace className="w-3.5 h-3.5" /> {t('loss.replace_needed', { count: replaceRows.length })}
+                </button>
+              </>
             )}
             <button
               onClick={() => setBatch({ mode: 'replace', targets: pickedTargets })}
@@ -364,6 +406,8 @@ export default function Loss() {
           <p className="text-center text-sm text-dark-500 py-10 px-4">{t('loss.no_data')}</p>
         ) : rows.length === 0 ? (
           <p className="text-center text-sm text-dark-500 py-10 px-4">{t('loss.all_clean', { count: targets.length })}</p>
+        ) : visible.length === 0 ? (
+          <p className="text-center text-sm text-dark-500 py-10 px-4">{t('loss.replace_none')}</p>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
@@ -403,8 +447,10 @@ export default function Loss() {
                 </tr>
               </thead>
               <tbody>
-                {visible.map(({ target, lossyRelays, worstRelay, disabledRelays }) => {
+                {visible.map(row => {
+                  const { target, members, lossyRelays, relayCount, worstRelay, worstExit, disabledRelays } = row
                   const isOpen = expanded.has(target.target)
+                  const pickedCount = members.filter(member => picked.has(member.target)).length
                   return (
                     <Fragment key={target.target}>
                       <tr
@@ -416,14 +462,26 @@ export default function Loss() {
                       >
                         <td className="pl-4 py-2">
                           {target.ip.includes('.') && (
-                            <Checkbox checked={picked.has(target.target)} onChange={() => togglePicked(target.target)} onClick={e => e.stopPropagation()} />
+                            <Checkbox
+                              checked={pickedCount === members.length}
+                              indeterminate={pickedCount > 0 && pickedCount < members.length}
+                              onChange={() => togglePicked(members)}
+                              onClick={e => e.stopPropagation()}
+                            />
                           )}
                         </td>
                         <td className="px-4 py-2 whitespace-nowrap">
                           <div className="flex items-center gap-2">
                             {isOpen ? <ChevronDown className="w-4 h-4 text-dark-500" /> : <ChevronRight className="w-4 h-4 text-dark-500" />}
                             <div>
-                              <div className="font-mono text-dark-100">{target.target}</div>
+                              <div className="font-mono text-dark-100">
+                                {target.target}
+                                {mergePorts && (
+                                  <span className="ml-2 text-xs text-dark-500">
+                                    {members.map(member => member.port).sort((a, b) => a - b).map(port => `:${port}`).join(', ')}
+                                  </span>
+                                )}
+                              </div>
                               <div className="text-xs text-dark-500">
                                 {target.owner ?? t('loss.owner_unknown')}
                                 {target.total_only && <span title={t('loss.total_only_hint')}> · {t('loss.total_only_mark')}</span>}
@@ -436,9 +494,9 @@ export default function Loss() {
                             </div>
                           </div>
                         </td>
-                        <td className="px-4 py-2"><RelayLoss relay={worstRelay} exit={reserveExitOf(target, worstRelay)} /></td>
+                        <td className="px-4 py-2"><RelayLoss relay={worstRelay} exit={worstExit} /></td>
                         <td className="px-4 py-2 text-dark-300 whitespace-nowrap">
-                          {t('loss.relays_lossy', { lossy: lossyRelays, total: target.relays.length })}
+                          {t('loss.relays_lossy', { lossy: lossyRelays, total: relayCount })}
                         </td>
                         <td className="px-4 py-2 text-xs whitespace-nowrap">
                           {target.episode
@@ -455,14 +513,14 @@ export default function Loss() {
                             </button>
                           )}
                           <button
-                            onClick={() => prefillCheck(target.target)}
+                            onClick={() => prefillCheck(members[0].target)}
                             className="px-2.5 py-1 rounded-lg text-xs text-accent-400 hover:bg-accent-500/10 transition-colors"
                           >
                             {t('loss.check_this')}
                           </button>
                           {settings && (
                             <button
-                              onClick={() => hideTarget(target)}
+                              onClick={() => hideTarget(row)}
                               title={t('loss.hide_target_hint')}
                               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs text-dark-400 hover:text-dark-200 hover:bg-dark-800/60 transition-colors"
                             >
@@ -471,15 +529,18 @@ export default function Loss() {
                           )}
                         </td>
                       </tr>
-                      {isOpen && target.relays.map(relay => (
-                        <tr key={`${target.target}@${relay.server_id}`} className="bg-dark-900/30 text-xs">
+                      {isOpen && members.flatMap(member => member.relays.map(relay => (
+                        <tr key={`${member.target}@${relay.server_id}`} className="bg-dark-900/30 text-xs">
                           <td />
-                          <td className="px-4 py-1.5 pl-10 text-dark-300">{relay.name}</td>
-                          <td className="px-4 py-1.5"><RelayLoss relay={relay} exit={reserveExitOf(target, relay)} /></td>
+                          <td className="px-4 py-1.5 pl-10 text-dark-300">
+                            {relay.name}
+                            {mergePorts && <span className="ml-2 font-mono text-dark-500">:{member.port}</span>}
+                          </td>
+                          <td className="px-4 py-1.5"><RelayLoss relay={relay} exit={reserveExitOf(member, relay)} /></td>
                           <td className="px-4 py-1.5 text-dark-500" colSpan={2}>
                             <span className="inline-flex items-center gap-3 flex-wrap">
                               {t('loss.samples', { count: relay.samples })}
-                              <RelayWaysCard serverId={relay.server_id} serverName={relay.name} target={target.target}>
+                              <RelayWaysCard serverId={relay.server_id} serverName={relay.name} target={member.target}>
                                 <span className="text-dark-300 underline decoration-dotted decoration-dark-500 underline-offset-4 cursor-help">
                                   {t('loss.ways_open')}
                                 </span>
@@ -488,14 +549,14 @@ export default function Loss() {
                           </td>
                           <td className="px-4 py-1.5 text-right">
                             <button
-                              onClick={() => setTracing({ serverId: relay.server_id, serverName: relay.name, target: target.target })}
+                              onClick={() => setTracing({ serverId: relay.server_id, serverName: relay.name, target: member.target })}
                               className="px-2.5 py-1 rounded-lg text-xs text-accent-400 hover:bg-accent-500/10 transition-colors"
                             >
                               {t('loss.trace_open')}
                             </button>
                           </td>
                         </tr>
-                      ))}
+                      )))}
                     </Fragment>
                   )
                 })}

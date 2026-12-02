@@ -10,12 +10,18 @@ export interface TargetSort {
 }
 
 export interface TargetRow {
+  // Когда порты не различаются — строка IP: его худшие потери и старший алерт по всем портам
   target: LossTarget
+  // Адреса ip:порт за строкой: у строки IP — все его порты
+  members: LossTarget[]
   lossyRelays: number
-  // Релей для столбца худших потерь в строке адреса
+  relayCount: number
+  // Замер для столбца худших потерь в строке адреса
   worstRelay: LossRelay
+  worstExit: string | undefined
   // Релеи, где адрес выведен автоотключением и не переведён на запасной
   disabledRelays: number
+  needsReplacing: boolean
 }
 
 export function isLossy(lossPct: number): boolean {
@@ -26,17 +32,63 @@ export function reserveExitOf(target: LossTarget, relay: LossRelay): string | un
   return target.reserve[String(relay.server_id)]
 }
 
+function groupByIp(targets: LossTarget[]): LossTarget[][] {
+  const groups = new Map<string, LossTarget[]>()
+  for (const target of targets) groups.set(target.ip, [...(groups.get(target.ip) ?? []), target])
+  return [...groups.values()]
+}
+
+function ipRow(members: LossTarget[]): LossTarget {
+  const [first] = members
+  return {
+    ...first,
+    target: first.ip,
+    total_only: members.every(member => member.total_only),
+    worst_loss: Math.max(...members.map(member => member.worst_loss)),
+    episode: members.reduce<LossTarget['episode']>(
+      (top, { episode }) => (episode && (!top || episode.level > top.level) ? episode : top),
+      null,
+    ),
+  }
+}
+
+// Порог кнопки «Нужно менять», в процентах: и для потерь релея, и для доли таких релеев
+export const REPLACE_PCT = 70
+
+// Адрес пора менять, когда он не работает больше чем на 70% релеев (теряет больше 70%; тому, кто
+// не отвечает как клиент, панель ставит 100%) либо теряет больше 70% в среднем по релеям
+function needsReplacing(losses: number[]): boolean {
+  const broken = losses.filter(loss => loss > REPLACE_PCT).length
+  const total = losses.reduce((sum, loss) => sum + loss, 0)
+  return broken * 100 > losses.length * REPLACE_PCT || total > losses.length * REPLACE_PCT
+}
+
 // Релей, который ведёт сервер через запасной адрес, клиентов не теряет: ни потерей, ни отключением
 // он не считается. Релеи приходят худшими вперёд; если теряют только переведённые, в строке —
-// худший из них, иначе не было бы видно, почему адрес в таблице
-export function describeTargets(targets: LossTarget[]): TargetRow[] {
-  return targets.map(target => {
-    const lossy = target.relays.filter(relay => isLossy(relay.loss_pct) && reserveExitOf(target, relay) === undefined)
+// худший из них, иначе не было бы видно, почему адрес в таблице. У строки IP потери релея —
+// худшие из её портов, и считается он один раз
+export function describeTargets(targets: LossTarget[], mergePorts: boolean): TargetRow[] {
+  const groups = mergePorts ? groupByIp(targets) : targets.map(target => [target])
+  return groups.map(members => {
+    const probes = members.flatMap(member => member.relays.map(relay => ({ relay, exit: reserveExitOf(member, relay) })))
+    if (members.length > 1) probes.sort((left, right) => right.relay.loss_pct - left.relay.loss_pct)
+    const lossOfRelay = new Map<number, number>()
+    for (const { relay, exit } of probes) {
+      const loss = exit === undefined ? relay.loss_pct : 0
+      lossOfRelay.set(relay.server_id, Math.max(lossOfRelay.get(relay.server_id) ?? 0, loss))
+    }
+    const losses = [...lossOfRelay.values()]
+    const worst = probes.find(({ relay, exit }) => isLossy(relay.loss_pct) && exit === undefined) ?? probes[0]
+    const disabled = members.flatMap(member => member.quarantined.filter(relayId => !(String(relayId) in member.reserve)))
     return {
-      target,
-      lossyRelays: lossy.length,
-      worstRelay: lossy[0] ?? target.relays[0],
-      disabledRelays: target.quarantined.filter(relayId => !(String(relayId) in target.reserve)).length,
+      target: mergePorts ? ipRow(members) : members[0],
+      members,
+      lossyRelays: losses.filter(isLossy).length,
+      relayCount: losses.length,
+      worstRelay: worst.relay,
+      worstExit: worst.exit,
+      disabledRelays: new Set(disabled).size,
+      needsReplacing: needsReplacing(losses),
     }
   })
 }
@@ -65,7 +117,7 @@ const COMPARE: Record<SortKey, (left: TargetRow, right: TargetRow) => number> = 
   address: (left, right) => compareAddress(left.target, right.target),
   worst: (left, right) => left.target.worst_loss - right.target.worst_loss,
   relays: (left, right) =>
-    left.lossyRelays - right.lossyRelays || left.target.relays.length - right.target.relays.length,
+    left.lossyRelays - right.lossyRelays || left.relayCount - right.relayCount,
   episode: (left, right) =>
     (left.target.episode?.level ?? NO_EPISODE) - (right.target.episode?.level ?? NO_EPISODE),
 }
