@@ -170,6 +170,8 @@ describe('Потери: «Не различать порты» склеивае�
 describe('Потери: кнопка «Нужно менять»', () => {
   const replaceOnly = () => screen.getByRole('button', { name: /^Нужно менять/ })
 
+  afterEach(() => localStorage.clear())
+
   it('оставляет только адреса, которые не работают почти везде; второе нажатие возвращает остальные', async () => {
     await open()
     // Из парка везде не работает один адрес; 4 релея из 6 — ещё не «больше 70%»
@@ -182,6 +184,25 @@ describe('Потери: кнопка «Нужно менять»', () => {
 
     fireEvent.click(replaceOnly())
     expect(addresses()).toHaveLength(5)
+  })
+
+  it('список не зависит от «Не различать порты»: порт, мёртвый почти везде, держит свой IP в списке', async () => {
+    const silent = (count: number) => Array<Reading>(count).fill(SILENT)
+    const clean = (count: number) => Array<Reading>(count).fill(0)
+    // Порт 5443 мёртв на 8 релеях из 10; порт 8443 того же IP проверяют 16 релеев, и на половине он работает
+    await open([
+      address('10.0.0.8:5443', 'Тубо 2', [...silent(8), ...clean(2)]),
+      address('10.0.0.8:8443', 'Тубо 2', [...silent(8), ...clean(8)]),
+      address('10.0.0.9:443', 'тубо', [30, 0, 0]),
+    ])
+    fireEvent.click(replaceOnly())
+    expect(replaceOnly().textContent).toContain('Нужно менять (1)')
+    expect(addresses()).toEqual(['10.0.0.8:5443'])
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Не различать порты' }))
+
+    expect(replaceOnly().textContent).toContain('Нужно менять (1)')
+    expect(screen.getByText('10.0.0.8').closest('tr')?.textContent).toContain(':5443, :8443')
   })
 
   it('менять нечего — вместо пустой таблицы об этом сказано', async () => {

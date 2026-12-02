@@ -63,6 +63,24 @@ function needsReplacing(losses: number[]): boolean {
   return broken * 100 > losses.length * REPLACE_PCT || total > losses.length * REPLACE_PCT
 }
 
+interface Probe {
+  relay: LossRelay
+  exit: string | undefined
+}
+
+const probesOf = (member: LossTarget): Probe[] =>
+  member.relays.map(relay => ({ relay, exit: reserveExitOf(member, relay) }))
+
+// Потери каждого релея по набору замеров: худшие из них; на запасном клиентов он не теряет
+function relayLosses(probes: Probe[]): number[] {
+  const lossOfRelay = new Map<number, number>()
+  for (const { relay, exit } of probes) {
+    const loss = exit === undefined ? relay.loss_pct : 0
+    lossOfRelay.set(relay.server_id, Math.max(lossOfRelay.get(relay.server_id) ?? 0, loss))
+  }
+  return [...lossOfRelay.values()]
+}
+
 // Релей, который ведёт сервер через запасной адрес, клиентов не теряет: ни потерей, ни отключением
 // он не считается. Релеи приходят худшими вперёд; если теряют только переведённые, в строке —
 // худший из них, иначе не было бы видно, почему адрес в таблице. У строки IP потери релея —
@@ -70,14 +88,10 @@ function needsReplacing(losses: number[]): boolean {
 export function describeTargets(targets: LossTarget[], mergePorts: boolean): TargetRow[] {
   const groups = mergePorts ? groupByIp(targets) : targets.map(target => [target])
   return groups.map(members => {
-    const probes = members.flatMap(member => member.relays.map(relay => ({ relay, exit: reserveExitOf(member, relay) })))
+    const byPort = members.map(probesOf)
+    const probes = byPort.flat()
     if (members.length > 1) probes.sort((left, right) => right.relay.loss_pct - left.relay.loss_pct)
-    const lossOfRelay = new Map<number, number>()
-    for (const { relay, exit } of probes) {
-      const loss = exit === undefined ? relay.loss_pct : 0
-      lossOfRelay.set(relay.server_id, Math.max(lossOfRelay.get(relay.server_id) ?? 0, loss))
-    }
-    const losses = [...lossOfRelay.values()]
+    const losses = relayLosses(probes)
     const worst = probes.find(({ relay, exit }) => isLossy(relay.loss_pct) && exit === undefined) ?? probes[0]
     const disabled = members.flatMap(member => member.quarantined.filter(relayId => !(String(relayId) in member.reserve)))
     return {
@@ -88,7 +102,9 @@ export function describeTargets(targets: LossTarget[], mergePorts: boolean): Tar
       worstRelay: worst.relay,
       worstExit: worst.exit,
       disabledRelays: new Set(disabled).size,
-      needsReplacing: needsReplacing(losses),
+      // По каждому порту отдельно: релеи других портов IP вердикт не разбавляют, и список
+      // «Нужно менять» не зависит от галочки «Не различать порты»
+      needsReplacing: byPort.some(portProbes => needsReplacing(relayLosses(portProbes))),
     }
   })
 }

@@ -101,10 +101,23 @@ describe('таблица адресов: какие адреса пора мен
     expect(needs([100, 100, 100, 0], { reserve: { '1': '10.0.0.113', '2': '10.0.0.113' } })).toBe(false)
   })
 
-  it('у строки IP релеи считаются по всем её портам', () => {
+  const dead = (count: number) => Array<number>(count).fill(100)
+  const fine = (count: number) => Array<number>(count).fill(0)
+
+  it('строку IP пора менять, если пора менять хотя бы один её порт: релеи других портов вердикт не разбавляют', () => {
+    // Порт 5443 мёртв на 8 релеях из 10; порт 8443 проверяют 16 релеев, и на половине он работает
+    const ports = [
+      address('10.0.0.7:5443', [...dead(8), ...fine(2)]),
+      address('10.0.0.7:8443', [...dead(8), ...fine(8)]),
+    ]
+    expect(describeTargets(ports, false).map(row => row.needsReplacing)).toEqual([true, false])
+    expect(describeTargets(ports, true).map(row => row.needsReplacing)).toEqual([true])
+  })
+
+  it('ни один порт менять не пора — не пора и строку IP, даже если каждый релей теряет его на каком-то порту', () => {
     const ports = [address('10.0.0.7:8443', [100, 100, 0]), address('10.0.0.7:443', [0, 0, 100])]
     expect(describeTargets(ports, false).map(row => row.needsReplacing)).toEqual([false, false])
-    expect(describeTargets(ports, true).map(row => row.needsReplacing)).toEqual([true])
+    expect(describeTargets(ports, true).map(row => row.needsReplacing)).toEqual([false])
   })
 })
 
