@@ -42,8 +42,9 @@ def _total_speed(metrics: dict, snapshot: Any) -> Optional[dict]:
 
 
 def _searchable_addresses(interface: dict) -> list[dict]:
+    # public_address — адрес в интернете, под которым приватный адрес выходит через NAT
     return [
-        {"address": entry["address"]}
+        {name: entry[name] for name in ("address", "public_address") if entry.get(name)}
         for entry in interface.get("addresses") or []
         if entry.get("address") and not entry["address"].lower().startswith(UNSEARCHABLE_PREFIXES)
     ]

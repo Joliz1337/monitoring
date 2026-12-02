@@ -376,8 +376,8 @@ export interface ServerCardMetrics {
   disk: { partitions: Array<Pick<ServerMetrics['disk']['partitions'][number], 'percent' | 'used' | 'total'>> }
   network: {
     total: Pick<ServerMetrics['network']['total'], 'rx_bytes_per_sec' | 'tx_bytes_per_sec'> | null
-    // Адреса для поиска: без виртуальных карт, петли и link-local
-    interfaces: Array<{ addresses: Array<{ address: string }> }>
+    // Адреса для поиска: без виртуальных карт, петли и link-local; public_address — адрес за NAT
+    interfaces: Array<{ addresses: Array<{ address: string; public_address?: string }> }>
   }
   system: Pick<ServerMetrics['system'], 'hostname' | 'os' | 'uptime_seconds'>
   certificates?: { closest_expiry: Pick<CertificateExpiry, 'domain' | 'days_left' | 'expired'> }

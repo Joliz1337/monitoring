@@ -162,6 +162,18 @@ class CardMetricsTest(unittest.TestCase):
             {"addresses": [{"address": "10.0.0.7"}]},
         ])
 
+    def test_address_behind_nat_keeps_its_internet_address(self):
+        # Адрес в скобках на странице сервера — по нему тоже ищут сервер на дашборде
+        answer = node_answer()
+        answer["network"]["interfaces"] = [interface("eth0", ["192.168.0.106"])]
+        answer["network"]["interfaces"][0]["addresses"][0]["public_address"] = "89.232.163.73"
+
+        interfaces = card_metrics(answer)["network"]["interfaces"]
+
+        self.assertEqual(interfaces, [
+            {"addresses": [{"address": "192.168.0.106", "public_address": "89.232.163.73"}]},
+        ])
+
     def test_old_agent_gets_the_total_speed_from_the_snapshot(self):
         total = card_metrics(old_agent_answer(), SNAPSHOT)["network"]["total"]
 
