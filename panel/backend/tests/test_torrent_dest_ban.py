@@ -205,13 +205,21 @@ class SettingsSchemaTest(unittest.TestCase):
         self.router = router
 
     @staticmethod
-    def stored(dest_ban_enabled) -> SimpleNamespace:
+    def stored(dest_ban_enabled, folder_auto_add=True) -> SimpleNamespace:
         return SimpleNamespace(
             enabled=True, poll_interval_minutes=5, ban_duration_minutes=30, server_mode="exclude",
             excluded_servers=None, included_servers=None, excluded_folders=None, included_folders=None,
-            dest_ban_enabled=dest_ban_enabled, webhook_enabled=False, webhook_url=None, webhook_secret=None,
-            webhook_delay_seconds=60,
+            dest_ban_enabled=dest_ban_enabled, folder_auto_add=folder_auto_add,
+            webhook_enabled=False, webhook_url=None, webhook_secret=None, webhook_delay_seconds=60,
         )
+
+    def test_folder_auto_add_is_on_until_switched_off(self):
+        self.assertIs(self.router.DEFAULTS["folder_auto_add"], True)
+        # Строка настроек, созданная до миграции: в колонке NULL
+        for stored, shown in ((True, True), (None, True), (False, False)):
+            self.assertIs(self.router._settings_to_dict(self.stored(False, stored))["folder_auto_add"], shown)
+        self.assertIs(self.router.UpdateSettings(folder_auto_add=False).folder_auto_add, False)
+        self.assertIsNone(self.router.UpdateSettings().folder_auto_add)
 
     def test_defaults_keep_the_switch_off(self):
         self.assertIs(self.router.DEFAULTS["dest_ban_enabled"], False)
@@ -249,14 +257,20 @@ class MigrationTest(unittest.TestCase):
             self.statements.append(str(statement))
             return SimpleNamespace(fetchall=lambda: [(column,) for column in self.columns])
 
-    def migrate(self, columns: list[str]) -> list[str]:
+    def migrate(self, columns: list[str], migration: str = "_migrate_torrent_blocker_dest_ban") -> list[str]:
         try:
-            from app.database import _migrate_torrent_blocker_dest_ban
+            from app import database
         except ImportError as e:
             self.skipTest(f"database requires the panel runtime: {e}")
         conn = self.Conn(columns)
-        asyncio.run(_migrate_torrent_blocker_dest_ban(conn))
+        asyncio.run(getattr(database, migration)(conn))
         return [statement for statement in conn.statements if "ALTER" in statement]
+
+    def test_folder_auto_add_column_is_added_switched_on(self):
+        self.assertEqual(self.migrate(["id", "enabled"], "_migrate_torrent_blocker_folder_auto_add"), [
+            'ALTER TABLE torrent_blocker_settings ADD COLUMN "folder_auto_add" BOOLEAN DEFAULT TRUE',
+        ])
+        self.assertEqual(self.migrate(["id", "folder_auto_add"], "_migrate_torrent_blocker_folder_auto_add"), [])
 
     def test_column_is_added_once(self):
         self.assertEqual(self.migrate(["id", "enabled"]), [

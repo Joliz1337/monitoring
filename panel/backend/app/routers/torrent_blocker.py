@@ -72,6 +72,7 @@ class UpdateSettings(BaseModel):
     excluded_folders: Optional[list[FolderBanRule]] = Field(None, max_length=MAX_LISTED_SERVERS)
     included_folders: Optional[list[FolderBanRule]] = Field(None, max_length=MAX_LISTED_SERVERS)
     dest_ban_enabled: Optional[bool] = None
+    folder_auto_add: Optional[bool] = None
     webhook_enabled: Optional[bool] = None
     webhook_url: Optional[str] = Field(None, max_length=2000)
     webhook_secret: Optional[str] = Field(None, max_length=500)
@@ -99,6 +100,8 @@ def _settings_to_dict(s: TorrentBlockerSettings) -> dict:
         "excluded_folders": folder_rules_to_list(parse_folder_rules(s.excluded_folders)),
         "included_folders": folder_rules_to_list(parse_folder_rules(s.included_folders)),
         "dest_ban_enabled": bool(s.dest_ban_enabled),
+        # NULL — строка настроек старше выключателя, а по умолчанию он включён
+        "folder_auto_add": s.folder_auto_add is not False,
         "webhook_enabled": s.webhook_enabled,
         "webhook_url": s.webhook_url or "",
         "webhook_secret": s.webhook_secret or "",
@@ -116,6 +119,7 @@ DEFAULTS = {
     "excluded_folders": [],
     "included_folders": [],
     "dest_ban_enabled": False,
+    "folder_auto_add": True,
     "webhook_enabled": False,
     "webhook_url": "",
     "webhook_secret": "",
@@ -172,6 +176,8 @@ async def update_settings(
         settings.included_folders = dump_folder_rules(_folder_rules_from_request(body.included_folders))
     if body.dest_ban_enabled is not None:
         settings.dest_ban_enabled = body.dest_ban_enabled
+    if body.folder_auto_add is not None:
+        settings.folder_auto_add = body.folder_auto_add
     if body.webhook_enabled is not None:
         settings.webhook_enabled = body.webhook_enabled
     if body.webhook_url is not None:

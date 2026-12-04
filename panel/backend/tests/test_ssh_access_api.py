@@ -318,6 +318,7 @@ class FolderTests(unittest.IsolatedAsyncioTestCase):
 
     async def call_folder_endpoint(self, call):
         with mock.patch.object(servers_router, "get_blocklist_manager", return_value=mock.MagicMock()), \
+                mock.patch.object(servers_router, "enroll_folder_newcomers", mock.AsyncMock()), \
                 mock.patch.object(servers_router.ping_block, "rename_folder", mock.AsyncMock()), \
                 mock.patch.object(servers_router.ping_block, "forget_folder", mock.AsyncMock()):
             await call

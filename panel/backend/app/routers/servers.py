@@ -31,6 +31,7 @@ from app.services.latest_metrics import get_latest_metrics
 from app.services.server_card_metrics import card_metrics
 from app.services.server_status import get_offline_threshold, resolve_status
 from app.services.time_sync import get_time_sync_service
+from app.services.torrent_ban_scope import enroll_folder_newcomers
 from app.services.net_utils import resolve_panel_ip
 from app.services.node_link import (
     LinkState,
@@ -533,6 +534,7 @@ async def create_server(
     db.add(new_server)
     await db.commit()
     await db.refresh(new_server)
+    await enroll_folder_newcomers(db, new_server.folder, [new_server.id])
     _invalidate_list_cache()
 
     blocklist = get_blocklist_manager()
@@ -566,9 +568,11 @@ async def move_servers_to_folder(
     folder_value = clean_folder_name(data.folder)
     result = await db.execute(select(Server).where(Server.id.in_(data.server_ids)))
     servers = result.scalars().all()
+    arrived = [s.id for s in servers if s.folder != folder_value]
     for s in servers:
         s.folder = folder_value
     await db.commit()
+    await enroll_folder_newcomers(db, folder_value, arrived)
     _invalidate_list_cache()
     # Папка может быть выбрана для закрытого ping — у перенесённых он меняется
     get_blocklist_manager().request_allowlist_push()
@@ -586,9 +590,12 @@ async def rename_server_folder(
         raise HTTPException(400, "new_name is required")
     result = await db.execute(select(Server).where(Server.folder == data.old_name))
     servers = result.scalars().all()
+    arrived = [s.id for s in servers]
     for s in servers:
         s.folder = new_name
     await db.commit()
+    # Переименование в имя существующей папки — слияние: её серверам пришедшие новички
+    await enroll_folder_newcomers(db, new_name, arrived)
     await ping_block.rename_folder(db, data.old_name, new_name)
     await ssh_access.rename_folder(db, data.old_name, new_name)
     _invalidate_list_cache()
@@ -744,6 +751,8 @@ async def update_server(
         server.ssh_host_key = None
 
     await db.commit()
+    if server.folder != old_folder:
+        await enroll_folder_newcomers(db, server.folder, [server_id])
     _invalidate_list_cache()
 
     node_changed = (

@@ -11,6 +11,7 @@ import type {
   TorrentBlockerFolderRule, TorrentBlockerServerMode, TorrentBlockerServerRule, TorrentBlockerStatsRange,
 } from '../api/client'
 import { SecretInput } from '../components/ui/SecretInput'
+import { Toggle } from '../components/ui/Toggle'
 import { FAQIcon } from '../components/FAQ'
 import { BanTargetList, type BanList } from '../components/torrentBlocker/BanTargetList'
 import { DestBanSwitch } from '../components/torrentBlocker/DestBanSwitch'
@@ -68,6 +69,7 @@ export default function TorrentBlocker() {
     excluded_folders: [] as TorrentBlockerFolderRule[],
     included_folders: [] as TorrentBlockerFolderRule[],
     dest_ban_enabled: false,
+    folder_auto_add: true,
     webhook_enabled: false,
     webhook_url: '',
     webhook_secret: '',
@@ -108,6 +110,7 @@ export default function TorrentBlocker() {
         excluded_folders: store.settings.excluded_folders ?? [],
         included_folders: store.settings.included_folders ?? [],
         dest_ban_enabled: store.settings.dest_ban_enabled ?? false,
+        folder_auto_add: store.settings.folder_auto_add ?? true,
         webhook_enabled: store.settings.webhook_enabled ?? false,
         webhook_url: store.settings.webhook_url ?? '',
         webhook_secret: store.settings.webhook_secret ?? '',
@@ -303,6 +306,18 @@ export default function TorrentBlocker() {
             onModeChange={mode => setLocalSettings(prev => ({ ...prev, server_mode: mode }))}
             onListChange={setBanList}
           />
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-sm text-dark-300">{t('torrent_blocker.folder_auto_add')}</span>
+              <Toggle
+                on={localSettings.folder_auto_add}
+                onClick={() => setLocalSettings(prev => ({ ...prev, folder_auto_add: !prev.folder_auto_add }))}
+                title={t('torrent_blocker.folder_auto_add')}
+              />
+            </div>
+            <p className="text-xs text-dark-500">{t('torrent_blocker.folder_auto_add_hint')}</p>
+          </div>
 
           <DestBanSwitch
             enabled={localSettings.dest_ban_enabled}

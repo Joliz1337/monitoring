@@ -5,8 +5,10 @@ import { type BackendServerGroup, isCapacityInvalid } from '../../utils/loadWeig
 
 /** Каналы серверов правила с весами по нагрузке: одна строка на сервер со всеми его IP */
 export default function ServerCapacitiesBox({
-  groups, foreign, nodes, draft, onDraftChange, onFillWeights, canFillWeights,
+  groups, foreign, nodes, draft, onDraftChange, onFillWeights, canFillWeights, equalShare = false,
 }: {
+  /** Доли равные: канал — только потолок, и его отсутствие не ошибка */
+  equalShare?: boolean
   groups: BackendServerGroup[]
   foreign: string[]
   nodes: HAProxyAvailableServer[]
@@ -32,7 +34,7 @@ export default function ServerCapacitiesBox({
         </div>
         <button type="button" onClick={onFillWeights} disabled={!canFillWeights}
           className="btn-tool disabled:opacity-50 disabled:cursor-not-allowed">
-          {t('balancer.capacities_fill_weights')}
+          {t(equalShare ? 'balancer.capacities_fill_weights_equal' : 'balancer.capacities_fill_weights')}
         </button>
       </div>
 
@@ -62,11 +64,13 @@ export default function ServerCapacitiesBox({
               </div>
             )}
             {invalid && <p className="basis-full text-2xs text-red-400">{t('balancer.capacities_invalid')}</p>}
-            {!value.trim() && (
+            {!value.trim() && (equalShare ? (
+              <p className="basis-full text-2xs text-dark-500">{t('balancer.load_capacity_unlimited')}</p>
+            ) : (
               <p className="basis-full flex items-center gap-1 text-2xs text-amber-400">
                 <AlertTriangle className="w-3 h-3 shrink-0" /> {t('balancer.load_capacity_missing')}
               </p>
-            )}
+            ))}
           </div>
         )
       })}

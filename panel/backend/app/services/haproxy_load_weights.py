@@ -48,9 +48,10 @@ class LineWeight:
     server_name: str
     panel_server_id: int
     weight: int
-    # None — свежих данных о нагрузке нет, стоит вес по каналу
+    # None — свежих данных о нагрузке нет, стоит базовый вес
     utilization: Optional[float]
-    capacity_mbit: int
+    # None — канал не задан: при равных долях у такого сервера нет потолка по каналу
+    capacity_mbit: Optional[int]
 
 
 def _round(value: float) -> int:
@@ -58,11 +59,12 @@ def _round(value: float) -> int:
     return int(value + 0.5)
 
 
-def utilization(load: NodeLoad, capacity_mbit: int) -> float:
+def utilization(load: NodeLoad, capacity_mbit: Optional[int]) -> float:
     """Порт full-duplex, поэтому упирается большее из направлений; процессор
-    может упереться раньше канала (шифрование на ВМ без AES-NI)."""
+    может упереться раньше канала (шифрование на ВМ без AES-NI). Без канала
+    судить можно только по процессору."""
     busiest_bytes = max(load.rx_bytes_per_sec, load.tx_bytes_per_sec)
-    net = busiest_bytes * BITS_PER_BYTE / (capacity_mbit * BITS_PER_MBIT)
+    net = busiest_bytes * BITS_PER_BYTE / (capacity_mbit * BITS_PER_MBIT) if capacity_mbit else 0.0
     return min(max(net, load.cpu_percent / 100, 0.0), 1.0)
 
 
@@ -79,24 +81,30 @@ def rule_line_weights(
     owners: Mapping[str, int],
     capacities: Mapping[int, int],
     loads: Mapping[int, NodeLoad],
+    equal_share: bool = False,
 ) -> list[LineWeight]:
-    """Веса строк одного правила. Строки без сервера панели или без канала не
-    получают веса — у них остаётся вес из конфига."""
+    """Веса строк одного правила. Доля сервера — по его каналу, строки без канала
+    веса не получают. С `equal_share` доля у всех серверов панели одна, а канал —
+    только потолок: сервер без канала участвует наравне и упирается лишь в процессор.
+    Строки без сервера панели остаются с весом из конфига в обоих режимах."""
     candidates: list[tuple[BackendServer, int]] = []
     for line in servers:
         if line.backup or line.disabled:
             continue
         server_id = owners.get(line.address.strip().lower())
-        if server_id is not None and capacities.get(server_id):
+        if server_id is not None and (equal_share or capacities.get(server_id)):
             candidates.append((line, server_id))
     if not candidates:
         return []
 
     node_ids = list(dict.fromkeys(server_id for _, server_id in candidates))
-    max_capacity = max(capacities[server_id] for server_id in node_ids)
-    base = {server_id: MAX_WEIGHT * capacities[server_id] / max_capacity for server_id in node_ids}
+    if equal_share:
+        base = dict.fromkeys(node_ids, float(MAX_WEIGHT))
+    else:
+        max_capacity = max(capacities[server_id] for server_id in node_ids)
+        base = {server_id: MAX_WEIGHT * capacities[server_id] / max_capacity for server_id in node_ids}
     util = {
-        server_id: utilization(loads[server_id], capacities[server_id])
+        server_id: utilization(loads[server_id], capacities.get(server_id))
         for server_id in node_ids if server_id in loads
     }
     node_weight = {
@@ -117,8 +125,17 @@ def rule_line_weights(
     for line, server_id in candidates:
         weight = node_weight[server_id]
         share = 0 if weight == 0 else max(1, _round(weight / len(targets[server_id])))
-        result.append(LineWeight(line.name, server_id, share, util.get(server_id), capacities[server_id]))
+        result.append(LineWeight(line.name, server_id, share, util.get(server_id), capacities.get(server_id) or None))
     return result
+
+
+def _rule_weights(
+    rule: HAProxyRule,
+    owners: Mapping[str, int],
+    capacities: Mapping[int, int],
+    loads: Mapping[int, NodeLoad],
+) -> list[LineWeight]:
+    return rule_line_weights(rule.servers, owners, capacities, loads, rule.balancer_options.load_weights_equal)
 
 
 # Исполнитель зовёт разбор для каждого релея каждый цикл метрик, а текст конфига
@@ -145,7 +162,7 @@ def relay_weights(
     return {
         (rule_backend_name(rule), weight.server_name): weight.weight
         for rule in load_weight_rules(rendered_config)
-        for weight in rule_line_weights(rule.servers, owners, capacities, loads)
+        for weight in _rule_weights(rule, owners, capacities, loads)
     }
 
 
@@ -157,7 +174,7 @@ def rule_views(
 ) -> dict[str, list[LineWeight]]:
     """Текущие веса по правилам профиля — для формы правила, без копий релеев."""
     return {
-        rule.name: rule_line_weights(rule.servers, owners, capacities, loads)
+        rule.name: _rule_weights(rule, owners, capacities, loads)
         for rule in load_weight_rules(config)
     }
 

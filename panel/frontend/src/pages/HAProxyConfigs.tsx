@@ -244,7 +244,7 @@ function BackendLoadLine({ load }: { load: HAProxyLoadWeightLine }) {
   const { t } = useTranslation()
   return (
     <p className="text-2xs text-dark-400">
-      {t('balancer.load_line', {
+      {t(load.capacity_mbit === null ? 'balancer.load_line_uncapped' : 'balancer.load_line', {
         capacity: load.capacity_mbit,
         load: load.utilization === null ? '—' : `${Math.round(load.utilization * 100)}%`,
         weight: load.weight,
@@ -398,6 +398,12 @@ function BalancerSettingsSection({
         <div className="space-y-1">
           <Toggle value={opts.load_weights ?? false} onChange={v => upd({ load_weights: v })} label={t('balancer.load_weights')} />
           <p className="text-2xs text-dark-500">{t('balancer.load_weights_hint')}</p>
+          {opts.load_weights && (
+            <>
+              <Toggle value={opts.load_weights_equal ?? false} onChange={v => upd({ load_weights_equal: v })} label={t('balancer.load_weights_equal')} />
+              <p className="text-2xs text-dark-500">{t('balancer.load_weights_equal_hint')}</p>
+            </>
+          )}
           {opts.load_weights && opts.sticky_type && (
             <p className="text-2xs text-amber-400">{t('balancer.load_weights_sticky_hint')}</p>
           )}
@@ -697,11 +703,15 @@ function RuleForm({
   const ownerOf = (address: string) => findOwner(ipOwners, address)?.id
   const capacityOf = (serverId: number) => parseCapacity(capacityDraft[serverId])
   const backendGroups = groupBackendsByServer(form.servers, ownerOf)
-  const fallbackWeights = capacityWeights(form.servers, ownerOf, capacityOf)
+  const equalShare = form.balancer_options?.load_weights_equal ?? false
+  const fallbackWeights = capacityWeights(form.servers, ownerOf, capacityOf, equalShare)
 
   const changeBalancerOptions = (options: BalancerOptions) => {
-    const turnedOn = (options.load_weights ?? false) && !(form.balancer_options?.load_weights ?? false)
-    setForm(f => ({ ...f, balancer_options: options, servers: turnedOn && fallbackWeights ? fallbackWeights : f.servers }))
+    const equal = options.load_weights_equal ?? false
+    // Запасные веса раскладываются заново, когда режим включили или сменили способ деления долей
+    const relay = (options.load_weights ?? false) && (!(form.balancer_options?.load_weights ?? false) || equal !== equalShare)
+    const relaid = relay ? capacityWeights(form.servers, ownerOf, capacityOf, equal) : null
+    setForm(f => ({ ...f, balancer_options: options, servers: relaid ?? f.servers }))
   }
 
   const changedCapacities = (): Record<number, number | null> => Object.fromEntries(backendGroups.groups
@@ -936,6 +946,7 @@ function RuleForm({
                 onDraftChange={(serverId, value) => setCapacityDraft(draft => ({ ...draft, [serverId]: value }))}
                 onFillWeights={() => { if (fallbackWeights) setForm(f => ({ ...f, servers: fallbackWeights })) }}
                 canFillWeights={fallbackWeights !== null}
+                equalShare={equalShare}
               />
             )}
 

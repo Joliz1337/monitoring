@@ -45,22 +45,24 @@ export function groupBackendsByServer(
 }
 
 /**
- * Запасные веса по каналам — тот же счёт, что у панели без нагрузки: доля по каналу,
- * вес сервера делится между его адресами (копии одного адреса:порта — одна цель).
+ * Запасные веса — тот же счёт, что у панели без нагрузки: доля по каналу, а с equalShare
+ * одна на всех; вес сервера делится между его адресами (копии одного адреса:порта — одна цель).
  * Адреса не из панели, как и у панели, сохраняют свой вес.
- * null — у сервера панели в правиле не указан канал или серверов панели нет.
+ * null — серверов панели нет или, при долях по каналу, у сервера не указан канал.
  */
 export function capacityWeights(
   servers: BackendServer[],
   ownerOf: (address: string) => number | undefined,
   capacityOf: (serverId: number) => number | null | undefined,
+  equalShare = false,
 ): BackendServer[] | null {
   const capacities = new Map<number, number>()
   const targets = new Map<number, Set<string>>()
   for (const srv of servers.filter(takesPart)) {
     const serverId = ownerOf(srv.address.trim())
     if (serverId === undefined) continue
-    const capacity = capacityOf(serverId)
+    // Равные доли — тот же счёт при одинаковом канале у всех
+    const capacity = equalShare ? 1 : capacityOf(serverId)
     if (!capacity) return null
     capacities.set(serverId, capacity)
     const set = targets.get(serverId) ?? new Set<string>()

@@ -7,6 +7,7 @@
 Запуск из panel/backend:  python -m unittest discover -s tests -p "test_*.py"
 """
 
+import asyncio
 import json
 import os
 import sys
@@ -26,6 +27,8 @@ try:
         ServerRule,
         dump_folder_rules,
         dump_server_rules,
+        enroll_folder_newcomers,
+        enroll_newcomers,
         node_supports_port_ban,
         normalize_port_specs,
         parse_folder_rules,
@@ -217,6 +220,77 @@ class PlanBansTest(unittest.TestCase):
         ban_scope = scope(ServerMode.INCLUDE, included=server_list({1: ("8443",), 2: ()}))
         servers = [self.server(1, version="10.34.0"), self.server(2, version="10.34.0")]
         self.assertEqual(self.planned(servers, ban_scope), {2: ()})
+
+
+class FolderNewcomersTest(unittest.TestCase):
+    """Папка стоит в списке целиком — сервер, пришедший в неё, попадает в список сам."""
+
+    def test_newcomer_joins_a_whole_folder_without_own_rule(self):
+        rules = {1: ServerRule(), 2: ServerRule(("8443",), True)}
+        self.assertTrue(enroll_newcomers(rules, [3], {1, 2}))
+        self.assertEqual(rules[3], ServerRule())
+
+    def test_folder_with_an_unlisted_server_is_not_whole(self):
+        rules = {1: ServerRule()}
+        self.assertFalse(enroll_newcomers(rules, [3], {1, 2}))
+        self.assertNotIn(3, rules)
+
+    def test_first_server_of_a_folder_is_not_added(self):
+        rules = {1: ServerRule()}
+        self.assertFalse(enroll_newcomers(rules, [3], set()))
+        self.assertNotIn(3, rules)
+
+    def test_own_rule_of_an_already_listed_newcomer_is_kept(self):
+        rules = {1: ServerRule(), 3: ServerRule(("2053",), True)}
+        self.assertFalse(enroll_newcomers(rules, [3], {1}))
+        self.assertEqual(rules[3].ports, ("2053",))
+
+
+class EnrollFolderNewcomersTest(unittest.TestCase):
+    class Db:
+        """Отвечает по очереди: строка настроек, затем id прежних серверов папки."""
+
+        def __init__(self, settings, sibling_ids):
+            self.answers = [settings, sibling_ids]
+            self.commits = 0
+
+        async def execute(self, _statement):
+            answer = self.answers.pop(0)
+            return SimpleNamespace(
+                scalar_one_or_none=lambda: answer,
+                scalars=lambda: SimpleNamespace(all=lambda: answer),
+            )
+
+        async def commit(self):
+            self.commits += 1
+
+    @staticmethod
+    def settings(folder_auto_add=True) -> SimpleNamespace:
+        listed = json.dumps([{"id": 1, "ports": [], "override": False}])
+        return SimpleNamespace(folder_auto_add=folder_auto_add, excluded_servers=None, included_servers=listed)
+
+    def enroll(self, settings, folder=BRIDGES) -> "EnrollFolderNewcomersTest.Db":
+        db = self.Db(settings, [1])
+        asyncio.run(enroll_folder_newcomers(db, folder, [7]))
+        return db
+
+    def test_newcomer_is_saved_only_into_the_list_that_holds_the_folder(self):
+        settings = self.settings()
+        db = self.enroll(settings)
+        self.assertEqual(sorted(parse_server_rules(settings.included_servers)), [1, 7])
+        self.assertIsNone(settings.excluded_servers)
+        self.assertEqual(db.commits, 1)
+
+    def test_settings_row_older_than_the_switch_counts_as_on(self):
+        settings = self.settings(folder_auto_add=None)
+        self.enroll(settings)
+        self.assertIn(7, parse_server_rules(settings.included_servers))
+
+    def test_switch_off_or_no_folder_changes_nothing(self):
+        for settings, folder in ((self.settings(folder_auto_add=False), BRIDGES), (self.settings(), None)):
+            db = self.enroll(settings, folder)
+            self.assertEqual(sorted(parse_server_rules(settings.included_servers)), [1])
+            self.assertEqual(db.commits, 0)
 
 
 class NodeVersionGateTest(unittest.TestCase):

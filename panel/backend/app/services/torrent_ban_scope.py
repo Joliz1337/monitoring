@@ -10,6 +10,7 @@
 import json
 import logging
 import re
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -29,6 +30,8 @@ MIN_NODE_VERSION_PORT_BAN = "10.35.0"
 LIVE_THRESHOLD_SECONDS = 300
 # Тот же лимит, что у ноды: ядро раскладывает диапазон на отдельные элементы сета
 MAX_PORT_BAN_PORTS = 64
+# Колонки настроек со списками серверов обоих режимов
+LIST_COLUMNS = ("excluded_servers", "included_servers")
 _PORT_SPEC_RE = re.compile(r"^(\d{1,5})(?:-(\d{1,5}))?$")
 
 Ports = tuple[str, ...]
@@ -197,6 +200,18 @@ def dump_folder_rules(rules: FolderRules) -> str:
     return json.dumps(folder_rules_to_list(rules))
 
 
+def enroll_newcomers(rules: ServerRules, newcomers: Iterable[int], siblings: Collection[int]) -> bool:
+    """Дописать в список серверы, пришедшие в папку, если она стоит в нём целиком — то есть
+    в списке все её прежние серверы. Своей настройки новичок не получает и берёт порты папки.
+    Ответ — изменился ли список."""
+    if not siblings or any(server_id not in rules for server_id in siblings):
+        return False
+    added = [server_id for server_id in newcomers if server_id not in rules]
+    for server_id in added:
+        rules[server_id] = ServerRule()
+    return bool(added)
+
+
 def is_node_live(server, cutoff: datetime) -> bool:
     """Сборщик метрик видел ноду не раньше `cutoff`."""
     last_seen = server.last_seen
@@ -211,6 +226,29 @@ def node_supports_port_ban(node_version: Optional[str]) -> bool:
     if not node_version:
         return False
     return _version_tuple(node_version) >= _version_tuple(MIN_NODE_VERSION_PORT_BAN)
+
+
+async def enroll_folder_newcomers(db: AsyncSession, folder: Optional[str], newcomer_ids: Collection[int]) -> None:
+    """Серверы, созданные в папке или перенесённые в неё, — в списки «Где банить», где эта
+    папка стоит целиком. Оба списка: к приходу нового сервера готов и невыбранный режим."""
+    if not folder or not newcomer_ids:
+        return
+    settings = (await db.execute(select(TorrentBlockerSettings).limit(1))).scalar_one_or_none()
+    # NULL в колонке — строка настроек старше выключателя, а по умолчанию он включён
+    if settings is None or settings.folder_auto_add is False:
+        return
+    siblings = set((await db.execute(
+        select(Server.id).where(Server.folder == folder, Server.id.not_in(newcomer_ids))
+    )).scalars().all())
+    changed = False
+    for column in LIST_COLUMNS:
+        rules = parse_server_rules(getattr(settings, column))
+        if enroll_newcomers(rules, newcomer_ids, siblings):
+            setattr(settings, column, dump_server_rules(rules))
+            changed = True
+    if changed:
+        await db.commit()
+        logger.info(f"Torrent blocker: server(s) {sorted(newcomer_ids)} joined the ban lists with folder {folder!r}")
 
 
 async def port_ban_unsupported_server_ids(db: AsyncSession) -> list[int]:

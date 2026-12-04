@@ -2413,23 +2413,33 @@ async def _migrate_torrent_blocker_server_mode(conn):
         logger.warning(f"Could not migrate torrent_blocker_settings.excluded_server_ids: {e}")
 
 
-async def _migrate_torrent_blocker_dest_ban(conn):
-    """Выключатель запрета назначений блокировщика торрентов (services/torrent_dest_ban)."""
+async def _add_torrent_blocker_switch(conn, column: str, default: str) -> None:
+    """Колонка-выключатель блокировщика торрентов; таблицы ещё нет — её целиком создаст create_all."""
     result = await conn.execute(text("""
         SELECT column_name FROM information_schema.columns
         WHERE table_name = 'torrent_blocker_settings'
     """))
     columns = {row[0] for row in result.fetchall()}
-    if not columns or "dest_ban_enabled" in columns:
+    if not columns or column in columns:
         return
     try:
         await conn.execute(text(
-            'ALTER TABLE torrent_blocker_settings ADD COLUMN "dest_ban_enabled" BOOLEAN DEFAULT FALSE'
+            f'ALTER TABLE torrent_blocker_settings ADD COLUMN "{column}" BOOLEAN DEFAULT {default}'
         ))
-        logger.info("Added column: torrent_blocker_settings.dest_ban_enabled")
+        logger.info(f"Added column: torrent_blocker_settings.{column}")
     except Exception as e:
         if "already exists" not in str(e).lower():
-            logger.warning(f"Could not add torrent_blocker_settings.dest_ban_enabled: {e}")
+            logger.warning(f"Could not add torrent_blocker_settings.{column}: {e}")
+
+
+async def _migrate_torrent_blocker_dest_ban(conn):
+    """Выключатель запрета назначений блокировщика торрентов (services/torrent_dest_ban)."""
+    await _add_torrent_blocker_switch(conn, "dest_ban_enabled", "FALSE")
+
+
+async def _migrate_torrent_blocker_folder_auto_add(conn):
+    """Выключатель «новые серверы папки — в список сами» (services/torrent_ban_scope)."""
+    await _add_torrent_blocker_switch(conn, "folder_auto_add", "TRUE")
 
 
 async def _migrate_node_update_step(conn):
@@ -2575,6 +2585,7 @@ async def init_db():
         await _migrate_source_pool_manual(conn)
         await _migrate_torrent_blocker_server_mode(conn)
         await _migrate_torrent_blocker_dest_ban(conn)
+        await _migrate_torrent_blocker_folder_auto_add(conn)
         await _migrate_node_update_step(conn)
         await _migrate_widen_secret_columns(conn)
         await _migrate_encrypt_secrets(conn)

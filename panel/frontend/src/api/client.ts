@@ -3251,9 +3251,10 @@ export interface HAProxyLoadWeightLine {
   server_name: string
   panel_server_id: number
   weight: number
-  /** null — свежих данных о нагрузке нет, стоит вес по каналу */
+  /** null — свежих данных о нагрузке нет, стоит базовый вес */
   utilization: number | null
-  capacity_mbit: number
+  /** null — канал не задан: при равных долях у сервера нет потолка по каналу */
+  capacity_mbit: number | null
 }
 
 export interface HAProxyLoadWeights {
@@ -3339,6 +3340,8 @@ export interface BalancerOptions {
   fullconn?: number | null
   timeout_queue?: string | null
   load_weights?: boolean
+  /** Доли новых клиентов у серверов равные, канал — только потолок */
+  load_weights_equal?: boolean
 }
 
 export interface HAProxyProfileRule {
@@ -4147,6 +4150,8 @@ export interface TorrentBlockerSettings {
   port_ban_unsupported_server_ids: number[]
   /** В смешанном балансере релея пойманный клиент попадает только на серверы без запрета торрентов */
   dest_ban_enabled: boolean
+  /** Сервер, созданный в папке или перенесённый в неё, сам попадает в список, где папка стоит целиком */
+  folder_auto_add: boolean
   dest_ban_min_node_version: string
   /** Активные релеи с HAProxy-профилем, чья нода запрет назначений ещё не умеет */
   dest_ban_unsupported_server_ids: number[]

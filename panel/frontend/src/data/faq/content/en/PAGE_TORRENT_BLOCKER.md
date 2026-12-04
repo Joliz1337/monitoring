@@ -8,7 +8,7 @@ The panel polls Remnawave, finds sessions with torrent traffic and bans those ad
 |---|---|
 | Poll interval | How often the panel asks Remnawave for new detections. 5 minutes by default |
 | Ban duration | How long an address stays blocked |
-| Where to ban | «Everywhere except selected» — every node except the list; «Only on selected» — only the nodes in the list. Each mode keeps its own list grouped by folders; a whole folder can be added at once, and «Clear list» removes everything |
+| Where to ban | «Everywhere except selected» — every node except the list; «Only on selected» — only the nodes in the list. Each mode keeps its own list grouped by folders; a whole folder can be added at once, and «Clear list» removes everything. While a whole folder is on the list, a server created in it or moved into it joins the list on its own — the switch under the list turns this off |
 | Webhook warning | Send a notification and give the user time to stop the client before the ban |
 
 ## Ban only ports

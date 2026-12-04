@@ -56,6 +56,21 @@ class MarkerTests(unittest.TestCase):
         again = gen.replace_rule_in_config(config, lb_rule(True), changed, ProfileOptions(), ProfileOptions())
         self.assertEqual(again.count("# load-weights"), 1)
 
+    def test_equal_share_is_a_suffix_of_the_marker(self):
+        equal = lb_rule(True)
+        equal.balancer_options.load_weights_equal = True
+        config = gen.generate_full_config([equal], ProfileOptions())
+        self.assertEqual(config.count("    # load-weights equal\n"), 1)
+        [parsed] = gen.parse_rules_from_config(config)
+        self.assertTrue(parsed.balancer_options.load_weights)
+        self.assertTrue(parsed.balancer_options.load_weights_equal)
+
+        by_link = gen.replace_rule_in_config(config, equal, lb_rule(True), ProfileOptions(), ProfileOptions())
+        self.assertEqual(by_link.count("    # load-weights\n"), 1)
+        [parsed] = gen.parse_rules_from_config(by_link)
+        self.assertTrue(parsed.balancer_options.load_weights)
+        self.assertFalse(parsed.balancer_options.load_weights_equal)
+
     def test_marker_survives_source_copies(self):
         config = gen.generate_full_config([lb_rule(True)], ProfileOptions())
         rendered = render_for_server(config, ServerAddresses(source=("192.0.2.1", "192.0.2.2")))

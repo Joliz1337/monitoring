@@ -32,6 +32,7 @@ from app.services.node_capabilities import (
 )
 from app.services.ssh_manager import MAXIMUM_PRESET, RECOMMENDED_PRESET, proxy_to_node
 from app.services.time_sync import get_time_sync_service
+from app.services.torrent_ban_scope import enroll_folder_newcomers
 
 logger = logging.getLogger(__name__)
 
@@ -415,6 +416,7 @@ class DeployJobManager:
             await db.commit()
             await db.refresh(server)
             server_id = server.id
+            await enroll_folder_newcomers(db, folder, [server_id])
 
         blocklist = get_blocklist_manager()
         asyncio.ensure_future(blocklist.sync_single_node_by_id(server_id))
