@@ -305,7 +305,7 @@ export interface CloudBwHistoryEntry {
 
 export type CloudBwUsagePeriod = 'day' | 'week' | '30d' | 'month' | 'prev_month'
 
-/** Средняя ширина и оплата записи за период; рубли — с НДС */
+/** Средняя ширина и оплата записи за период; рубли — без НДС */
 export interface CloudBwUsageItem {
   ip_id: number
   shared: boolean
@@ -321,8 +321,11 @@ export interface CloudBwUsageItem {
   max_mbps: number | null
   mbps_hours: number
   eip_count: number
+  /** Ядра привязанных серверов; 0 — сервера нет или его ВМ посчитана у другой записи */
+  vcpus: number
   bandwidth_rub: number
   eip_rub: number
+  vm_rub: number
   total_rub: number
 }
 
@@ -335,10 +338,16 @@ export interface CloudBwUsage {
   total: {
     avg_mbps: number
     mbps_hours: number
+    vcpus: number
+    /** Без НДС, как и рубли записей */
     bandwidth_rub: number
     eip_rub: number
+    vm_rub: number
     total_rub: number
-    total_rub_without_vat: number
+    /** НДС начисляется один раз — на total_rub */
+    vat_rub: number
+    payable_rub: number
+    /** С НДС */
     forecast_30d_rub: number
   }
   /** Цены без НДС */
@@ -348,6 +357,7 @@ export interface CloudBwUsage {
     dedicated_low_tier_mbps: number
     shared_low_tier_mbps: number
     eip_per_hour: number
+    vcpu_per_hour: number
     vat_percent: number
   }
 }

@@ -8,7 +8,8 @@ Cloud.ru Advanced: ширина канала публичных IP по расп
 раз в минуту берёт записи, которые в текущем часу ещё не проверены, и меняет
 размер полосы (PUT /v1/{project_id}/bandwidths/{id}) только если он отличается
 от нужного. По истории смен размера считаются средняя ширина и оплата за период
-по тарифу Advanced. Подпись запросов и разбор ответов Cloud.ru — из модуля Advanced IP-поиска.
+по тарифу Advanced, к ней — ВМ привязанных серверов по числу ядер; НДС начисляется
+один раз на итог. Подпись запросов и разбор ответов Cloud.ru — из модуля Advanced IP-поиска.
 """
 
 import asyncio
@@ -28,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.crypto import decrypt_secret, encrypt_secret
 from app.database import async_session
 from app.services.ip_search import cloudru_adv
+from app.services.latest_metrics import get_latest_metrics
 from app.services.metrics_history import load_collect_interval
 from app.services.server_ip_owners import load_ip_owners
 
@@ -78,6 +80,9 @@ LOW_TIER_PRICE_PER_MBPS_HOUR = 0.017
 DEDICATED_LOW_TIER_MBPS = 5
 SHARED_LOW_TIER_MBPS = 4
 EIP_PRICE_PER_HOUR = 0.17
+# Не тариф, а средняя цена vCPU по счёту аккаунта: начислено за ВМ (ECS) за месяц ÷ число vCPU.
+# Память и тип ВМ сидят внутри средней, диски не входят
+VCPU_PRICE_PER_HOUR = 1.31
 VAT_RATE = 0.22
 FORECAST_HOURS = 30 * HOURS_PER_DAY
 SECONDS_PER_HOUR = 3600
@@ -444,9 +449,11 @@ class Usage:
     min_mbps: Optional[int]
     max_mbps: Optional[int]
     covered_from: Optional[datetime]
+    vcpus: int
     # Рубли без НДС
     bandwidth_cost: float
     eip_cost: float
+    vm_cost: float
 
     @property
     def avg_mbps(self) -> Optional[float]:
@@ -454,7 +461,7 @@ class Usage:
 
     @property
     def cost(self) -> float:
-        return self.bandwidth_cost + self.eip_cost
+        return self.bandwidth_cost + self.eip_cost + self.vm_cost
 
 
 def _month_start(moment: datetime) -> datetime:
@@ -504,21 +511,42 @@ def bandwidth_price_per_hour(mbps: int, shared: bool) -> float:
     return low_tier * LOW_TIER_PRICE_PER_MBPS_HOUR + (mbps - low_tier) * BANDWIDTH_PRICE_PER_MBPS_HOUR
 
 
-def summarize_usage(segments: list[SizeSegment], shared: bool, eip_count: int) -> Usage:
-    hours = sum(segment.hours for segment in segments)
+def _segment_hours(segments: list[SizeSegment]) -> float:
+    return sum(segment.hours for segment in segments)
+
+
+def assign_vcpus(bound_servers: dict[int, list[int]], hours: dict[int, float],
+                 server_vcpus: dict[int, int]) -> dict[int, int]:
+    """Ядра ВМ на запись. У сервера бывает несколько адресов, а ВМ оплачивается одна:
+    её ядра идут записи, покрывшей больше часов периода, при равенстве — первой."""
+    owners: dict[int, int] = {}
+    for record_id, server_ids in bound_servers.items():
+        for server_id in server_ids:
+            if server_id not in owners or hours[record_id] > hours[owners[server_id]]:
+                owners[server_id] = record_id
+    vcpus = dict.fromkeys(bound_servers, 0)
+    for server_id, record_id in owners.items():
+        vcpus[record_id] += server_vcpus.get(server_id, 0)
+    return vcpus
+
+
+def summarize_usage(segments: list[SizeSegment], shared: bool, eip_count: int, vcpus: int = 0) -> Usage:
+    hours = _segment_hours(segments)
     return Usage(
         hours=hours,
         mbps_hours=sum(segment.mbps * segment.hours for segment in segments),
         min_mbps=min((segment.mbps for segment in segments), default=None),
         max_mbps=max((segment.mbps for segment in segments), default=None),
         covered_from=segments[0].start if segments else None,
+        vcpus=vcpus,
         bandwidth_cost=sum(bandwidth_price_per_hour(segment.mbps, shared) * segment.hours for segment in segments),
         eip_cost=eip_count * hours * EIP_PRICE_PER_HOUR,
+        vm_cost=vcpus * hours * VCPU_PRICE_PER_HOUR,
     )
 
 
-def _with_vat(rubles: float) -> float:
-    return round(rubles * (1 + VAT_RATE), 2)
+def _rub(rubles: float) -> float:
+    return round(rubles, 2)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -819,7 +847,15 @@ def _eip_count(row) -> int:
     return len(json.loads(row["members"])) if row["shared"] else 1
 
 
+def _server_vcpus(server_ids: set[int]) -> dict[int, int]:
+    """Ядра серверов по последнему ответу ноды: смена размера ВМ посреди периода не видна"""
+    latest = get_latest_metrics().get_many(server_ids)
+    return {server_id: int((metrics.get("cpu") or {}).get("cores_logical") or 0)
+            for server_id, metrics in latest.items()}
+
+
 def _usage_public(row, usage: Usage) -> dict[str, Any]:
+    """Рубли записи — без НДС: он начисляется один раз на общий итог"""
     avg_mbps = usage.avg_mbps
     return {
         "ip_id": row["id"],
@@ -835,25 +871,32 @@ def _usage_public(row, usage: Usage) -> dict[str, Any]:
         "max_mbps": usage.max_mbps,
         "mbps_hours": round(usage.mbps_hours),
         "eip_count": _eip_count(row),
-        "bandwidth_rub": _with_vat(usage.bandwidth_cost),
-        "eip_rub": _with_vat(usage.eip_cost),
-        "total_rub": _with_vat(usage.cost),
+        "vcpus": usage.vcpus,
+        "bandwidth_rub": _rub(usage.bandwidth_cost),
+        "eip_rub": _rub(usage.eip_cost),
+        "vm_rub": _rub(usage.vm_cost),
+        "total_rub": _rub(usage.cost),
     }
 
 
 def _usage_total(usages: list[Usage]) -> dict[str, Any]:
     covered = [usage for usage in usages if usage.hours]
-    cost = sum(usage.cost for usage in covered)
+    total = _rub(sum(usage.cost for usage in covered))
+    # НДС — один раз в самом конце, на весь итог
+    vat = _rub(total * VAT_RATE)
     # Прогноз — по нынешнему часовому расходу каждой записи, даже если её добавили посреди периода
     hourly_cost = sum(usage.cost / usage.hours for usage in covered)
     return {
         "avg_mbps": round(sum(usage.avg_mbps for usage in covered), 1),
         "mbps_hours": round(sum(usage.mbps_hours for usage in covered)),
-        "bandwidth_rub": _with_vat(sum(usage.bandwidth_cost for usage in covered)),
-        "eip_rub": _with_vat(sum(usage.eip_cost for usage in covered)),
-        "total_rub": _with_vat(cost),
-        "total_rub_without_vat": round(cost, 2),
-        "forecast_30d_rub": _with_vat(hourly_cost * FORECAST_HOURS),
+        "vcpus": sum(usage.vcpus for usage in covered),
+        "bandwidth_rub": _rub(sum(usage.bandwidth_cost for usage in covered)),
+        "eip_rub": _rub(sum(usage.eip_cost for usage in covered)),
+        "vm_rub": _rub(sum(usage.vm_cost for usage in covered)),
+        "total_rub": total,
+        "vat_rub": vat,
+        "payable_rub": _rub(total + vat),
+        "forecast_30d_rub": _rub(hourly_cost * FORECAST_HOURS * (1 + VAT_RATE)),
     }
 
 
@@ -863,6 +906,7 @@ TARIFF_PUBLIC = {
     "dedicated_low_tier_mbps": DEDICATED_LOW_TIER_MBPS,
     "shared_low_tier_mbps": SHARED_LOW_TIER_MBPS,
     "eip_per_hour": EIP_PRICE_PER_HOUR,
+    "vcpu_per_hour": VCPU_PRICE_PER_HOUR,
     "vat_percent": round(VAT_RATE * 100),
 }
 
@@ -1381,7 +1425,8 @@ class CloudBwService:
 
     @staticmethod
     async def get_usage(db: AsyncSession, period: UsagePeriod) -> dict[str, Any]:
-        """Средняя ширина и оплата каждой записи за период — по истории смен размера.
+        """Средняя ширина и оплата каждой записи за период — по истории смен размера,
+        плюс ВМ привязанных серверов по числу ядер.
         Считается только время, пока запись в разделе: до добавления размер панели неизвестен."""
         await _ensure_tables()
         now = datetime.now(timezone.utc)
@@ -1389,11 +1434,21 @@ class CloudBwService:
         rows = (await db.execute(text(IP_SELECT + " ORDER BY i.id"))).mappings().all()
         changes = await _load_size_changes(db, start, end)
 
+        segments = {
+            row["id"]: size_segments(changes.get(row["id"], []), row["current_mbps"],
+                                     max(start, row["created_at"]), end)
+            for row in rows
+        }
+        bound_servers = {row["id"]: _row_server_ids(row) for row in rows}
+        vcpus = assign_vcpus(
+            bound_servers,
+            {record_id: _segment_hours(record_segments) for record_id, record_segments in segments.items()},
+            _server_vcpus({server_id for server_ids in bound_servers.values() for server_id in server_ids}),
+        )
+
         items, usages = [], []
         for row in rows:
-            segments = size_segments(changes.get(row["id"], []), row["current_mbps"],
-                                     max(start, row["created_at"]), end)
-            usage = summarize_usage(segments, row["shared"], _eip_count(row))
+            usage = summarize_usage(segments[row["id"]], row["shared"], _eip_count(row), vcpus[row["id"]])
             usages.append(usage)
             items.append(_usage_public(row, usage))
 

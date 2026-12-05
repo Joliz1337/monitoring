@@ -7405,7 +7405,7 @@ function BwUsageRow({ item, periodStart }: { item: CloudBwUsageItem; periodStart
           {item.shared ? item.bandwidth_name || 'Общая полоса' : item.ip_address}
         </div>
         <div className="text-xs text-dark-500">
-          {subtitle}{item.shared && ` · адресов: ${item.eip_count}`}
+          {subtitle}{item.shared && ` · адресов: ${item.eip_count}`}{item.vcpus > 0 && ` · ${item.vcpus} vCPU`}
         </div>
       </td>
       <td className={`${BW_USAGE_CELL} text-dark-50`}>{value(formatNumber(item.avg_mbps ?? 0, 1))}</td>
@@ -7413,6 +7413,7 @@ function BwUsageRow({ item, periodStart }: { item: CloudBwUsageItem; periodStart
       <td className={`${BW_USAGE_CELL} text-dark-300`}>{value(formatNumber(item.mbps_hours))}</td>
       <td className={`${BW_USAGE_CELL} text-dark-300`}>{value(formatRub(item.bandwidth_rub))}</td>
       <td className={`${BW_USAGE_CELL} text-dark-300`}>{value(formatRub(item.eip_rub))}</td>
+      <td className={`${BW_USAGE_CELL} text-dark-300`}>{item.vcpus > 0 ? value(formatRub(item.vm_rub)) : '—'}</td>
       <td className={`${BW_USAGE_CELL} text-dark-50`}>{value(formatRub(item.total_rub))}</td>
     </tr>
   )
@@ -7425,17 +7426,18 @@ function BwUsageReport({ usage }: { usage: CloudBwUsage }) {
   return (
     <div className="space-y-4">
       <p className="text-xs text-dark-500">
-        {formatBwDate(usage.start)} — {periodEnd} (МСК) · {formatNumber(usage.hours)} ч. Суммы с НДС {tariff.vat_percent}%
+        {formatBwDate(usage.start)} — {periodEnd} (МСК) · {formatNumber(usage.hours)} ч.
+        Суммы в таблице без НДС — {tariff.vat_percent}% начисляются один раз, на итог
       </p>
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <BwUsageStat label="Средняя полоса" value={`${formatNumber(total.avg_mbps, 1)} Мбит/с`}
           hint="сколько в среднем стояло на всех адресах вместе" />
         <BwUsageStat label="Мбит/с·ч" value={formatNumber(total.mbps_hours)}
           hint="ширина × часы — за них Cloud.ru берёт деньги" />
-        <BwUsageStat label="К оплате за период" value={formatRub(total.total_rub)}
-          hint={`без НДС ${formatRub(total.total_rub_without_vat)}`} />
-        <BwUsageStat label="≈ за 30 дней" value={formatRub(total.forecast_30d_rub)}
-          hint="если средняя полоса останется такой же" />
+        <BwUsageStat label="К оплате за период, с НДС" value={formatRub(total.payable_rub)}
+          hint={`${formatRub(total.total_rub)} + НДС ${formatRub(total.vat_rub)}`} />
+        <BwUsageStat label="≈ за 30 дней, с НДС" value={formatRub(total.forecast_30d_rub)}
+          hint="если полоса и серверы останутся такими же" />
       </div>
 
       <div className="overflow-x-auto">
@@ -7448,25 +7450,33 @@ function BwUsageReport({ usage }: { usage: CloudBwUsage }) {
               <th className="py-2 px-3 font-medium text-right">Мбит/с·ч</th>
               <th className="py-2 px-3 font-medium text-right">Полоса</th>
               <th className="py-2 px-3 font-medium text-right">Адреса</th>
+              <th className="py-2 px-3 font-medium text-right">ВМ</th>
               <th className="py-2 px-3 font-medium text-right">Итого</th>
             </tr>
           </thead>
           <tbody>
             {usage.items.map(item => <BwUsageRow key={item.ip_id} item={item} periodStart={usage.start} />)}
           </tbody>
-          {usage.items.length > 1 && (
-            <tfoot>
-              <tr className="border-t border-dark-700/50 text-dark-100">
-                <td className="py-2 pr-3 font-medium">Всего</td>
-                <td className={BW_USAGE_CELL}>{formatNumber(total.avg_mbps, 1)}</td>
-                <td />
-                <td className={BW_USAGE_CELL}>{formatNumber(total.mbps_hours)}</td>
-                <td className={BW_USAGE_CELL}>{formatRub(total.bandwidth_rub)}</td>
-                <td className={BW_USAGE_CELL}>{formatRub(total.eip_rub)}</td>
-                <td className={`${BW_USAGE_CELL} font-semibold text-dark-50`}>{formatRub(total.total_rub)}</td>
-              </tr>
-            </tfoot>
-          )}
+          <tfoot>
+            <tr className="border-t border-dark-700/50 text-dark-100">
+              <td className="py-2 pr-3 font-medium">Всего без НДС</td>
+              <td className={BW_USAGE_CELL}>{formatNumber(total.avg_mbps, 1)}</td>
+              <td />
+              <td className={BW_USAGE_CELL}>{formatNumber(total.mbps_hours)}</td>
+              <td className={BW_USAGE_CELL}>{formatRub(total.bandwidth_rub)}</td>
+              <td className={BW_USAGE_CELL}>{formatRub(total.eip_rub)}</td>
+              <td className={BW_USAGE_CELL}>{formatRub(total.vm_rub)}</td>
+              <td className={BW_USAGE_CELL}>{formatRub(total.total_rub)}</td>
+            </tr>
+            <tr className="text-dark-300">
+              <td className="py-2 pr-3" colSpan={7}>НДС {tariff.vat_percent}%</td>
+              <td className={BW_USAGE_CELL}>{formatRub(total.vat_rub)}</td>
+            </tr>
+            <tr className="text-dark-100">
+              <td className="py-2 pr-3 font-medium" colSpan={7}>К оплате</td>
+              <td className={`${BW_USAGE_CELL} font-semibold text-dark-50`}>{formatRub(total.payable_rub)}</td>
+            </tr>
+          </tfoot>
         </table>
       </div>
 
@@ -7474,6 +7484,8 @@ function BwUsageReport({ usage }: { usage: CloudBwUsage }) {
         Тариф Cloud.ru Advanced без НДС: полоса — {formatNumber(tariff.bandwidth_per_mbps_hour, 3)} ₽ за Мбит/с в час
         (первые {tariff.dedicated_low_tier_mbps} Мбит/с выделенной и {tariff.shared_low_tier_mbps} общей —
         по {formatNumber(tariff.low_tier_per_mbps_hour, 3)} ₽), адрес — {formatNumber(tariff.eip_per_hour, 2)} ₽ в час.
+        ВМ — ядра привязанного сервера × {formatNumber(tariff.vcpu_per_hour, 2)} ₽ в час: это средняя цена ядра
+        по счёту, а не тариф; сервер с несколькими адресами считается один раз, диски не входят.
         Средняя считается по истории смен полосы. Смену размера в консоли Cloud.ru панель замечает при следующей
         проверке, а у записей с выключенной автоматикой — не замечает.
       </p>
