@@ -3391,6 +3391,8 @@
     "folder_auto_add_hint": "While a whole folder is on the list, a server created in it or moved into it joins the list on its own and takes the folder's ports. Remove any of the folder's servers from the list and new ones stop being added.",
     "dest_ban": "Keep caught clients off servers where torrents are forbidden",
     "dest_ban_hint": "In a balancer that has servers both with and without the torrent ban, a caught client only reaches the servers without it. A server counts as forbidden when the blocker bans the whole IP on it.",
+    "dest_ban_days": "Keep on servers without the ban, days",
+    "dest_ban_days_hint": "How many days after being caught a client does not reach the servers with the ban. It keeps working through the others, so the term can be long — otherwise the client lands on a forbidden server again once the ban ends. Up to 30 days; 0 — as long as the ban lasts.",
     "dest_ban_old_nodes": "Has no effect on relays with a node older than {{version}}: {{servers}}",
     "no_servers": "No servers",
     "search_servers": "Search servers...",

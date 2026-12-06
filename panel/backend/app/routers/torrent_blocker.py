@@ -26,7 +26,11 @@ from app.services.torrent_ban_scope import (
     server_rules_to_list,
 )
 from app.services.torrent_blocker import get_torrent_blocker_service
-from app.services.torrent_dest_ban import MIN_NODE_VERSION_DEST_BAN, dest_ban_unsupported_server_ids
+from app.services.torrent_dest_ban import (
+    MAX_HOLD_DAYS,
+    MIN_NODE_VERSION_DEST_BAN,
+    dest_ban_unsupported_server_ids,
+)
 from app.services.torrent_dest_ban_sender import get_dest_ban_sender
 
 router = APIRouter(prefix="/torrent-blocker", tags=["torrent-blocker"])
@@ -72,6 +76,7 @@ class UpdateSettings(BaseModel):
     excluded_folders: Optional[list[FolderBanRule]] = Field(None, max_length=MAX_LISTED_SERVERS)
     included_folders: Optional[list[FolderBanRule]] = Field(None, max_length=MAX_LISTED_SERVERS)
     dest_ban_enabled: Optional[bool] = None
+    dest_ban_days: Optional[int] = Field(None, ge=0, le=MAX_HOLD_DAYS)
     folder_auto_add: Optional[bool] = None
     webhook_enabled: Optional[bool] = None
     webhook_url: Optional[str] = Field(None, max_length=2000)
@@ -100,6 +105,7 @@ def _settings_to_dict(s: TorrentBlockerSettings) -> dict:
         "excluded_folders": folder_rules_to_list(parse_folder_rules(s.excluded_folders)),
         "included_folders": folder_rules_to_list(parse_folder_rules(s.included_folders)),
         "dest_ban_enabled": bool(s.dest_ban_enabled),
+        "dest_ban_days": s.dest_ban_days or 0,
         # NULL — строка настроек старше выключателя, а по умолчанию он включён
         "folder_auto_add": s.folder_auto_add is not False,
         "webhook_enabled": s.webhook_enabled,
@@ -119,6 +125,7 @@ DEFAULTS = {
     "excluded_folders": [],
     "included_folders": [],
     "dest_ban_enabled": False,
+    "dest_ban_days": 0,
     "folder_auto_add": True,
     "webhook_enabled": False,
     "webhook_url": "",
@@ -176,6 +183,8 @@ async def update_settings(
         settings.included_folders = dump_folder_rules(_folder_rules_from_request(body.included_folders))
     if body.dest_ban_enabled is not None:
         settings.dest_ban_enabled = body.dest_ban_enabled
+    if body.dest_ban_days is not None:
+        settings.dest_ban_days = body.dest_ban_days
     if body.folder_auto_add is not None:
         settings.folder_auto_add = body.folder_auto_add
     if body.webhook_enabled is not None:

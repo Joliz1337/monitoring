@@ -21,9 +21,13 @@ A whole folder can get ports too — use the settings button in its row: they ap
 
 A relay may have, behind one port, both servers where torrents are forbidden and servers where they are allowed. Banning ports does not fit here: it closes the whole port for the client, allowed servers included.
 
-That is what the «Keep caught clients off servers where torrents are forbidden» switch is for. A caught client stays on the relay but only reaches the servers without the ban. Its open connections are dropped the moment it is caught, and the term is the same «Ban duration». If every allowed server of the balancer is down, the caught client is refused.
+That is what the «Keep caught clients off servers where torrents are forbidden» switch is for. A caught client stays on the relay but only reaches the servers without the ban. Its open connections are dropped the moment it is caught. If every allowed server of the balancer is down, the caught client is refused.
 
-A server counts as forbidden when the blocker bans the whole IP on it according to «Where to ban». Nothing has to be marked by hand: the relay compares the server addresses in the balancer with the addresses of the panel's servers. A rule where every server is forbidden, or every server is allowed, is left alone — for the first case port bans remain.
+The term is set apart from the ban — in the «Keep on servers without the ban, days» field under the switch, up to 30 days. The client keeps working all that time, so the term is best set much longer than the ban: with equal terms the client lands on a forbidden server again once the ban ends, and it all repeats. 0 — as long as «Ban duration»; the term is never shorter than the ban.
+
+A caught client is kept away in every mixed balancer on every relay, not only where it was caught. The ban on the nodes does not depend on this term and ends by «Ban duration». A new value applies to clients caught after it is saved.
+
+A server counts as forbidden when the blocker bans the whole IP on it according to «Where to ban». Nothing has to be marked by hand: the relay compares the server addresses in the balancer with the addresses of the panel's servers — by address, the port does not matter. A rule where every server is forbidden, or every server is allowed, is left alone — for the first case port bans remain.
 
 When the switch is turned on, every relay with a mixed balancer reloads HAProxy once; connections are not dropped by that. Addresses from the node's allowlist (other nodes, the panel) are never treated as caught.
 
@@ -31,6 +35,7 @@ It works on relays with HAProxy; DNAT forwards are not covered yet. It requires 
 
 Where it does not work:
 
+- The client changed its IP. The term is tied to the address, not to the user: from a new address it gets caught once more, and then that address is kept away too.
 - The balancer has an address that belongs to none of the panel's servers. Such an address counts as allowed.
 - A server in the balancer is written as a domain. It only matches when it is the same domain as in the server's address in the panel.
 - The balancer leads to an intermediate relay. The ban of the final node behind it is not visible: the relay judges by the setting of the intermediate server itself.

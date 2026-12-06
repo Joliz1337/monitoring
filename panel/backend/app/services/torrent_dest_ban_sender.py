@@ -143,12 +143,12 @@ class DestBanSender:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def send_catch(self, ips: list[str], ban_seconds: int, sem: asyncio.Semaphore) -> RelaySend:
+    async def send_catch(self, ips: list[str], timeout: int, sem: asyncio.Semaphore) -> RelaySend:
         addresses = await self.destinations()
         if not addresses:
             return RelaySend()
         plan = await self._plan()
-        results = await self._send(plan.targets, ips, ban_seconds, addresses, sem)
+        results = await self._send(plan.targets, ips, timeout, addresses, sem)
         self._pushed_digest = destinations_digest(addresses)
         await self._queue_undelivered(plan, results)
         return RelaySend(

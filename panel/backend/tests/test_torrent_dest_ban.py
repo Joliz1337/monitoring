@@ -23,11 +23,13 @@ try:
     from app.services.torrent_ban_scope import BanScope, ServerList, ServerMode, ServerRule  # noqa: E402
     from app.services.torrent_dest_ban import (  # noqa: E402
         ADDRESS_MEMORY_SECONDS,
+        MAX_HOLD_DAYS,
         MIN_NODE_VERSION_DEST_BAN,
         AddressMemory,
         dest_ban_unsupported_server_ids,
         destinations_digest,
         forbidden_server_ids,
+        hold_seconds,
         is_sendable_destination,
         node_supports_dest_ban,
         plan_relays,
@@ -196,6 +198,25 @@ class UnsupportedRelaysTest(unittest.TestCase):
         self.assertIn("is_active", statements[0])
 
 
+class HoldSecondsTest(unittest.TestCase):
+    BAN = 1800
+
+    def test_without_days_the_hold_lasts_as_long_as_the_ban(self):
+        # NULL — строка настроек, созданная до миграции
+        for days in (0, None):
+            self.assertEqual(hold_seconds(self.BAN, days), self.BAN)
+
+    def test_days_outlast_a_short_ban(self):
+        self.assertEqual(hold_seconds(self.BAN, 7), 7 * 86400)
+
+    def test_hold_is_never_shorter_than_the_ban(self):
+        three_days = 3 * 86400
+        self.assertEqual(hold_seconds(three_days, 1), three_days)
+
+    def test_longest_hold_fits_the_node_limit(self):
+        self.assertEqual(hold_seconds(self.BAN, MAX_HOLD_DAYS), 2592000)
+
+
 class SettingsSchemaTest(unittest.TestCase):
     def setUp(self):
         try:
@@ -205,13 +226,27 @@ class SettingsSchemaTest(unittest.TestCase):
         self.router = router
 
     @staticmethod
-    def stored(dest_ban_enabled, folder_auto_add=True) -> SimpleNamespace:
+    def stored(dest_ban_enabled, folder_auto_add=True, dest_ban_days=0) -> SimpleNamespace:
         return SimpleNamespace(
             enabled=True, poll_interval_minutes=5, ban_duration_minutes=30, server_mode="exclude",
             excluded_servers=None, included_servers=None, excluded_folders=None, included_folders=None,
-            dest_ban_enabled=dest_ban_enabled, folder_auto_add=folder_auto_add,
+            dest_ban_enabled=dest_ban_enabled, dest_ban_days=dest_ban_days, folder_auto_add=folder_auto_add,
             webhook_enabled=False, webhook_url=None, webhook_secret=None, webhook_delay_seconds=60,
         )
+
+    def test_hold_days_are_zero_until_set(self):
+        self.assertEqual(self.router.DEFAULTS["dest_ban_days"], 0)
+        # Строка настроек, созданная до миграции: в колонке NULL
+        for stored, shown in ((7, 7), (None, 0), (0, 0)):
+            self.assertEqual(self.router._settings_to_dict(self.stored(True, dest_ban_days=stored))["dest_ban_days"],
+                             shown)
+        self.assertIsNone(self.router.UpdateSettings().dest_ban_days)
+
+    def test_hold_days_stay_within_the_node_limit(self):
+        self.assertEqual(self.router.UpdateSettings(dest_ban_days=MAX_HOLD_DAYS).dest_ban_days, MAX_HOLD_DAYS)
+        for days in (-1, MAX_HOLD_DAYS + 1):
+            with self.assertRaises(ValueError):
+                self.router.UpdateSettings(dest_ban_days=days)
 
     def test_folder_auto_add_is_on_until_switched_off(self):
         self.assertIs(self.router.DEFAULTS["folder_auto_add"], True)
@@ -271,6 +306,12 @@ class MigrationTest(unittest.TestCase):
             'ALTER TABLE torrent_blocker_settings ADD COLUMN "folder_auto_add" BOOLEAN DEFAULT TRUE',
         ])
         self.assertEqual(self.migrate(["id", "folder_auto_add"], "_migrate_torrent_blocker_folder_auto_add"), [])
+
+    def test_hold_days_column_is_added_as_zero(self):
+        self.assertEqual(self.migrate(["id", "enabled"], "_migrate_torrent_blocker_dest_ban_days"), [
+            'ALTER TABLE torrent_blocker_settings ADD COLUMN "dest_ban_days" INTEGER DEFAULT 0',
+        ])
+        self.assertEqual(self.migrate(["id", "dest_ban_days"], "_migrate_torrent_blocker_dest_ban_days"), [])
 
     def test_column_is_added_once(self):
         self.assertEqual(self.migrate(["id", "enabled"]), [

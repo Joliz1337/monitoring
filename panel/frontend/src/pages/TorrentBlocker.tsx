@@ -69,6 +69,7 @@ export default function TorrentBlocker() {
     excluded_folders: [] as TorrentBlockerFolderRule[],
     included_folders: [] as TorrentBlockerFolderRule[],
     dest_ban_enabled: false,
+    dest_ban_days: 0,
     folder_auto_add: true,
     webhook_enabled: false,
     webhook_url: '',
@@ -110,6 +111,7 @@ export default function TorrentBlocker() {
         excluded_folders: store.settings.excluded_folders ?? [],
         included_folders: store.settings.included_folders ?? [],
         dest_ban_enabled: store.settings.dest_ban_enabled ?? false,
+        dest_ban_days: store.settings.dest_ban_days ?? 0,
         folder_auto_add: store.settings.folder_auto_add ?? true,
         webhook_enabled: store.settings.webhook_enabled ?? false,
         webhook_url: store.settings.webhook_url ?? '',
@@ -321,9 +323,11 @@ export default function TorrentBlocker() {
 
           <DestBanSwitch
             enabled={localSettings.dest_ban_enabled}
+            days={localSettings.dest_ban_days}
             outdatedRelays={outdatedRelays}
             minNodeVersion={store.settings?.dest_ban_min_node_version ?? ''}
             onChange={enabled => setLocalSettings(prev => ({ ...prev, dest_ban_enabled: enabled }))}
+            onDaysChange={days => setLocalSettings(prev => ({ ...prev, dest_ban_days: days }))}
           />
 
           <div className="border-t border-dark-800 pt-4 space-y-3">

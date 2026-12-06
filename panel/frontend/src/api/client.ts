@@ -4150,6 +4150,8 @@ export interface TorrentBlockerSettings {
   port_ban_unsupported_server_ids: number[]
   /** В смешанном балансере релея пойманный клиент попадает только на серверы без запрета торрентов */
   dest_ban_enabled: boolean
+  /** Сколько дней релей держит пойманного на серверах без запрета; 0 — столько же, сколько длится бан */
+  dest_ban_days: number
   /** Сервер, созданный в папке или перенесённый в неё, сам попадает в список, где папка стоит целиком */
   folder_auto_add: boolean
   dest_ban_min_node_version: string

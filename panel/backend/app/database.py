@@ -2413,8 +2413,8 @@ async def _migrate_torrent_blocker_server_mode(conn):
         logger.warning(f"Could not migrate torrent_blocker_settings.excluded_server_ids: {e}")
 
 
-async def _add_torrent_blocker_switch(conn, column: str, default: str) -> None:
-    """Колонка-выключатель блокировщика торрентов; таблицы ещё нет — её целиком создаст create_all."""
+async def _add_torrent_blocker_column(conn, column: str, definition: str) -> None:
+    """Колонка настроек блокировщика торрентов; таблицы ещё нет — её целиком создаст create_all."""
     result = await conn.execute(text("""
         SELECT column_name FROM information_schema.columns
         WHERE table_name = 'torrent_blocker_settings'
@@ -2424,7 +2424,7 @@ async def _add_torrent_blocker_switch(conn, column: str, default: str) -> None:
         return
     try:
         await conn.execute(text(
-            f'ALTER TABLE torrent_blocker_settings ADD COLUMN "{column}" BOOLEAN DEFAULT {default}'
+            f'ALTER TABLE torrent_blocker_settings ADD COLUMN "{column}" {definition}'
         ))
         logger.info(f"Added column: torrent_blocker_settings.{column}")
     except Exception as e:
@@ -2434,12 +2434,17 @@ async def _add_torrent_blocker_switch(conn, column: str, default: str) -> None:
 
 async def _migrate_torrent_blocker_dest_ban(conn):
     """Выключатель запрета назначений блокировщика торрентов (services/torrent_dest_ban)."""
-    await _add_torrent_blocker_switch(conn, "dest_ban_enabled", "FALSE")
+    await _add_torrent_blocker_column(conn, "dest_ban_enabled", "BOOLEAN DEFAULT FALSE")
+
+
+async def _migrate_torrent_blocker_dest_ban_days(conn):
+    """Срок запрета назначений в днях отдельно от срока бана (services/torrent_dest_ban.hold_seconds)."""
+    await _add_torrent_blocker_column(conn, "dest_ban_days", "INTEGER DEFAULT 0")
 
 
 async def _migrate_torrent_blocker_folder_auto_add(conn):
     """Выключатель «новые серверы папки — в список сами» (services/torrent_ban_scope)."""
-    await _add_torrent_blocker_switch(conn, "folder_auto_add", "TRUE")
+    await _add_torrent_blocker_column(conn, "folder_auto_add", "BOOLEAN DEFAULT TRUE")
 
 
 async def _migrate_node_update_step(conn):
@@ -2585,6 +2590,7 @@ async def init_db():
         await _migrate_source_pool_manual(conn)
         await _migrate_torrent_blocker_server_mode(conn)
         await _migrate_torrent_blocker_dest_ban(conn)
+        await _migrate_torrent_blocker_dest_ban_days(conn)
         await _migrate_torrent_blocker_folder_auto_add(conn)
         await _migrate_node_update_step(conn)
         await _migrate_widen_secret_columns(conn)

@@ -265,6 +265,7 @@ class BlockerCycleTests(unittest.TestCase):
     """Цикл блокировщика: список сверяется на каждом витке, поимка уходит и релеям."""
 
     def setUp(self):
+        self.dest_ban_days = 0
         self.service = torrent_blocker.TorrentBlockerService()
         self.sender = SimpleNamespace(
             sync_if_changed=mock.AsyncMock(),
@@ -278,7 +279,7 @@ class BlockerCycleTests(unittest.TestCase):
         return SimpleNamespace(
             enabled=enabled, poll_interval_minutes=5, ban_duration_minutes=30, server_mode="exclude",
             excluded_servers=None, included_servers=None, excluded_folders=None, included_folders=None,
-            webhook_enabled=False, webhook_url=None,
+            dest_ban_days=self.dest_ban_days, webhook_enabled=False, webhook_url=None,
         )
 
     def test_disabled_blocker_still_compares_the_list(self):
@@ -325,6 +326,13 @@ class BlockerCycleTests(unittest.TestCase):
         ips, ban_seconds, _sem = self.sender.send_catch.await_args.args
         self.assertEqual((ips, ban_seconds), (["203.0.113.5"], 1800))
         api.truncate_torrent_blocker_reports.assert_awaited_once()
+
+    def test_relays_hold_the_caught_longer_than_the_nodes_ban_them(self):
+        self.dest_ban_days = 7
+        self.run_cycle({5: {"success": True, "added": 1}})
+        _ips, relay_timeout, _sem = self.sender.send_catch.await_args.args
+        _ips, node_timeout, _scope, _sem = self.service._send_to_nodes.await_args.args
+        self.assertEqual((relay_timeout, node_timeout), (7 * 86400, 1800))
 
     def test_relay_alone_makes_the_cycle_a_success(self):
         (status, message, _reports, _banned), api = self.run_cycle({})

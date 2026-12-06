@@ -7,23 +7,27 @@ const LABEL = 'Не пускать пойманных на серверы с з�
 // Нужную версию ноды называет ответ панели, а не текст интерфейса
 const MIN_NODE = '10.36.3'
 
-function show(over: { enabled?: boolean; outdatedRelays?: string[] } = {}) {
+const DAYS_LABEL = 'Держать на серверах без запрета, дней'
+
+function show(over: { enabled?: boolean; days?: number; outdatedRelays?: string[] } = {}) {
   const onChange = vi.fn<(enabled: boolean) => void>()
+  const onDaysChange = vi.fn<(days: number) => void>()
   render(
     <DestBanSwitch
-      enabled={over.enabled ?? false} outdatedRelays={over.outdatedRelays ?? []}
-      minNodeVersion={MIN_NODE} onChange={onChange}
+      enabled={over.enabled ?? false} days={over.days ?? 0} outdatedRelays={over.outdatedRelays ?? []}
+      minNodeVersion={MIN_NODE} onChange={onChange} onDaysChange={onDaysChange}
     />,
   )
-  return onChange
+  return { onChange, onDaysChange }
 }
 
 const toggle = () => screen.getByRole('switch', { name: LABEL })
 const warning = () => screen.queryByText(/Не сработает на релеях/)
+const daysField = () => screen.queryByLabelText<HTMLInputElement>(DAYS_LABEL)
 
 describe('запрет назначений на странице блокировщика', () => {
   it('выключен, пока его не включили, и включается нажатием', () => {
-    const onChange = show()
+    const { onChange } = show()
 
     expect(toggle().getAttribute('aria-checked')).toBe('false')
     fireEvent.click(toggle())
@@ -31,7 +35,7 @@ describe('запрет назначений на странице блокиро
   })
 
   it('включённый выключается нажатием', () => {
-    const onChange = show({ enabled: true })
+    const { onChange } = show({ enabled: true })
 
     expect(toggle().getAttribute('aria-checked')).toBe('true')
     fireEvent.click(toggle())
@@ -42,6 +46,23 @@ describe('запрет назначений на странице блокиро
     show()
 
     expect(screen.getByText(/Запрещённым считается сервер, на котором блокировщик банит весь IP/)).toBeTruthy()
+  })
+
+  it('срок в днях спрашивает только при включённом запрете', () => {
+    show()
+
+    expect(daysField()).toBeNull()
+  })
+
+  it('срок в днях уходит наверх и не выходит за 0–30', () => {
+    const { onDaysChange } = show({ enabled: true, days: 7 })
+    const field = daysField()
+
+    expect(field?.value).toBe('7')
+    for (const [typed, saved] of [['14', 14], ['99', 30], ['-3', 0], ['', 0]] as const) {
+      fireEvent.change(field!, { target: { value: typed } })
+      expect(onDaysChange).toHaveBeenLastCalledWith(saved)
+    }
   })
 
   it('называет релеи на старой ноде и нужную версию', () => {

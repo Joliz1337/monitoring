@@ -759,6 +759,8 @@ class TorrentBlockerSettings(Base):
     # Запрет назначений (services/torrent_dest_ban): в балансере релея, где есть серверы и с запретом
     # торрентов, и без него, пойманный клиент попадает только на серверы без запрета
     dest_ban_enabled = Column(Boolean, default=False)
+    # Сколько дней релей держит пойманного на серверах без запрета; 0 — столько же, сколько длится бан
+    dest_ban_days = Column(Integer, default=0)
     # Сервер, созданный в папке или перенесённый в неё, сам попадает в список «Где банить»,
     # если папка стоит там целиком (services/torrent_ban_scope.enroll_folder_newcomers)
     folder_auto_add = Column(Boolean, default=True)

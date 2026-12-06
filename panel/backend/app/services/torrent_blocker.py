@@ -29,6 +29,7 @@ from app.services.torrent_ban_scope import (
     is_node_live,
     node_supports_port_ban,
 )
+from app.services.torrent_dest_ban import hold_seconds
 from app.services.torrent_dest_ban_sender import RelaySend, get_dest_ban_sender
 
 logger = logging.getLogger(__name__)
@@ -294,10 +295,10 @@ class TorrentBlockerService:
             )
         return targets
 
-    async def _send_to_relays(self, ips: list[str], ban_seconds: int, sem: asyncio.Semaphore) -> RelaySend:
+    async def _send_to_relays(self, ips: list[str], timeout: int, sem: asyncio.Semaphore) -> RelaySend:
         """Запрет назначений релеям; его сбой не должен стоить банов на нодах."""
         try:
-            return await get_dest_ban_sender().send_catch(ips, ban_seconds, sem)
+            return await get_dest_ban_sender().send_catch(ips, timeout, sem)
         except Exception as e:
             logger.error(f"Torrent blocker destination ban send failed: {e}")
             return RelaySend()
@@ -389,7 +390,7 @@ class TorrentBlockerService:
                 sem = asyncio.Semaphore(SEND_CONCURRENCY)
                 node_results, relays = await asyncio.gather(
                     self._send_to_nodes(ips, ban_seconds, scope, sem),
-                    self._send_to_relays(ips, ban_seconds, sem),
+                    self._send_to_relays(ips, hold_seconds(ban_seconds, settings.dest_ban_days), sem),
                 )
 
                 successful = sum(1 for r in node_results.values() if r.get("success"))

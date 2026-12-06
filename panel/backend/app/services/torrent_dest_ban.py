@@ -30,7 +30,17 @@ MIN_NODE_VERSION_DEST_BAN = "10.36.3"
 # Адрес за NAT или плавающий IP может на время пропасть из метрик ноды. Без памяти список
 # у релеев менялся бы туда и обратно, а каждая смена состава серверов — работа для HAProxy
 ADDRESS_MEMORY_SECONDS = 86400
+SECONDS_PER_DAY = 86400
+# Нода принимает срок не длиннее 30 суток
+MAX_HOLD_DAYS = 30
 _HOSTNAME = re.compile(r"[A-Za-z0-9._-]{1,253}")
+
+
+def hold_seconds(ban_seconds: int, hold_days: Optional[int]) -> int:
+    """Сколько релей держит пойманного на серверах без запрета. Клиент при этом работает, поэтому
+    срок бывает намного длиннее бана: с равными сроками он после разбана снова попадает на
+    запрещённый сервер. Короче бана срок не бывает."""
+    return max(ban_seconds, (hold_days or 0) * SECONDS_PER_DAY)
 
 
 def is_sendable_destination(address: str) -> bool:
