@@ -63,6 +63,12 @@ class DestBanStateTest(unittest.TestCase):
         change = self.state.update({DESTINATION}, {CLIENT}, 600)
         self.assertEqual(change.added, frozenset({CLIENT}))
 
+    def test_removed_client_leaves_before_its_term_and_the_file_follows(self):
+        self.state.update({DESTINATION}, {CLIENT, OTHER}, 600)
+        self.assertEqual(self.state.remove({CLIENT, "198.51.100.9"}), frozenset({CLIENT}))
+        self.assertEqual(self.state.active_clients(), frozenset({OTHER}))
+        self.assertEqual(DestBanState(self.path, self.clock).active_clients(), frozenset({OTHER}))
+
     def test_client_past_its_term_is_new_even_before_the_sweep(self):
         self.state.update({DESTINATION}, {CLIENT}, 600)
         self.clock.now += 601

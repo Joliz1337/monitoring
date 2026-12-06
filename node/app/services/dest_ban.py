@@ -114,6 +114,18 @@ class DestBan:
             )
         return report
 
+    def release(self, ips: Collection[str]) -> int:
+        """Досрочно вернуть клиентов на запрещённые серверы; ответ — сколько их было в списке."""
+        with self._lock:
+            released = self._state.remove(ips)
+            if released:
+                active = self._state.active_clients()
+                for enforcer in self._enforcers:
+                    enforcer.clients_changed(active)
+        if released:
+            logger.info("Destination ban: %d client(s) released on request", len(released))
+        return len(released)
+
     def report(self) -> DestBanReport:
         with self._lock:
             return self._report(0, 0, (), 0)

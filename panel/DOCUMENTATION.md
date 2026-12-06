@@ -3776,13 +3776,20 @@ SSE-события: `note_update` — `{"content": "...", "version": N}`, `tasks
 
 Нижняя часть страницы TorrentBlocker отображает таблицу активных банов (бан ещё не истёк). Данные берутся из локального журнала банов панели (`TorrentBlockerBan`), а не из Remnawave-отчётов.
 
-Колонки таблицы: **IP**, **Когда забанен**, **Осталось до разбана** (хелпер `formatRemaining`). Пагинация по 50 записей, авто-обновление каждые 5 секунд.
+Колонки таблицы: **IP**, **Когда забанен**, **Осталось до разбана** (хелпер `formatRemaining`), кнопка «Разбанить». Пагинация по 50 записей, авто-обновление каждые 5 секунд.
+
+**Разбан (`TorrentBlockerService.unban()`):**
+
+Досрочно снимает бан адреса. Запрос уходит всем активным серверам, живым в окне `LIVE_THRESHOLD_SECONDS` и с правом `ipset:write`, а не по списку «Где банить»: список мог смениться после бана, а запрет назначений держат и релеи, на которых блокировщик не банит. Нода получает `POST /api/ipset/unban` `{"ips": [ip]}` и снимает бан всего IP, бан по портам и запрет назначений. Нода без этой команды отвечает `404` — ей уходит `POST /api/ipset/bulk-remove` во временный список входящих, который снимает только бан всего IP; такие серверы перечислены в `whole_ip_only`. Записи журнала `TorrentBlockerBan` адреса закрываются (`expires_at = now`), если бан снял хотя бы один сервер: иначе адрес пропал бы из таблицы, оставаясь забаненным везде. Серверу не в сети разбан не досылается — на нём бан доживает срок.
+
+В UI над таблицей — поле «IP-адрес» с кнопкой «Разбанить»: адреса может не быть в таблице, потому что срок запрета назначений длиннее бана. Итог — всплывающим сообщением: сколько серверов сняли бан, кто не ответил, где снят только бан всего IP и сколько серверов пропущено.
 
 **API активных банов:**
 
 | Метод | Endpoint | Описание |
 |-------|----------|----------|
 | GET | /api/torrent-blocker/active-bans?start=&size= | Постраничный список IP с активными банами |
+| POST | /api/torrent-blocker/unban | Досрочный разбан `{ip}` (не IP-адрес — `422`) → `{ip, total, lifted, failed, whole_ip_only, skipped}`: `total` серверов получили запрос, `lifted` сняли бан, `failed` и `whole_ip_only` — имена серверов, `skipped` — не в сети или с закрытым `ipset` |
 
 Запрос группирует `TorrentBlockerBan` по `ip`, берёт `max(expires_at)` / `max(banned_at)`, фильтрует `HAVING max(expires_at) > now()`, сортирует по `expires_at DESC`.
 
@@ -3796,16 +3803,17 @@ SSE-события: `note_update` — `{"content": "...", "version": N}`, `tasks
 - `panel/backend/app/services/torrent_dest_ban.py` — запрет назначений, чистый расчёт: `forbidden_server_ids`, `AddressMemory`, `plan_relays`/`RelayPlan`, `destinations_digest`, `node_supports_dest_ban`, `dest_ban_unsupported_server_ids`, `hold_seconds`/`MAX_HOLD_DAYS` (срок запрета)
 - `panel/backend/app/services/torrent_dest_ban_sender.py` — рассылка запрета назначений релеям: `DestBanSender` (`sync_if_changed`, `schedule_sync`, `send_catch`, `push_to_servers`), `inactive_reason`
 - `panel/backend/tests/test_torrent_dest_ban.py`, `test_torrent_dest_ban_sender.py` — запрещённые серверы и адреса, суточная память, отбор релеев, срок запрета, настройка и миграция; рассылка при изменении списка, поимка, очередь, виток цикла (релеям — свой срок, нодам — срок бана)
-- `panel/backend/app/services/torrent_blocker.py` — `BanTarget` dataclass (включая `detection`/`remnawave_block`); `_extract_ban_targets` (парсит `xrayReport`/`actionReport` из репорта Remnawave); `_enrich_targets`; `_send_webhooks` (HMAC-SHA256, `asyncio.Semaphore(WEBHOOK_CONCURRENCY)`); `send_test_webhook`; `_iteration` (виток цикла: сверка списка запрета назначений, затем `_poll_cycle`); `_poll_cycle`; `_plan_bans`; `_send_to_nodes`; `_send_to_relays`
-- `panel/backend/app/routers/torrent_blocker.py` — `UpdateSettings` с field_validator, `ServerBanRule`, `FolderBanRule`; `_settings_to_dict`, `_settings_response`; эндпоинты `POST /test-webhook`, `GET /active-bans`
+- `panel/backend/app/services/torrent_blocker.py` — `BanTarget` dataclass (включая `detection`/`remnawave_block`); `_extract_ban_targets` (парсит `xrayReport`/`actionReport` из репорта Remnawave); `_enrich_targets`; `_send_webhooks` (HMAC-SHA256, `asyncio.Semaphore(WEBHOOK_CONCURRENCY)`); `send_test_webhook`; `_iteration` (виток цикла: сверка списка запрета назначений, затем `_poll_cycle`); `_poll_cycle`; `_plan_bans`; `_send_to_nodes`; `_send_to_relays`; разбан — `unban`, `_unban_on_node`/`NodeUnban`, `_close_ban_records`
+- `panel/backend/app/routers/torrent_blocker.py` — `UpdateSettings` с field_validator, `ServerBanRule`, `FolderBanRule`; `_settings_to_dict`, `_settings_response`; эндпоинты `POST /test-webhook`, `GET /active-bans`, `POST /unban`
 - `panel/backend/tests/test_torrent_ban_scope.py` — режимы, порты, порты папок и своя настройка сервера, разбор списков, план рассылки, гейт версии, новые серверы папки
-- `panel/frontend/src/api/client.ts` — тип `TorrentBlockerActiveBan {ip, banned_at, expires_at}`; метод `getActiveBans`; метод `testWebhook`
-- `panel/frontend/src/stores/torrentBlockerStore.ts` — состояние `activeBans/activeBansTotal`; action `fetchActiveBans`; action `testWebhook`
-- `panel/frontend/src/pages/TorrentBlocker.tsx` — блок «Webhook-предупреждение»; таблица «Заблокированные сейчас IP» с пагинацией и авто-обновлением 5 сек; хелпер `formatRemaining`; блок «Где банить» — `BanTargetList`; выключатель запрета назначений и его срок в днях — `DestBanSwitch`
+- `panel/backend/tests/test_torrent_unban.py` — разбан: кому уходит запрос, нода без команды разбана, когда закрывается журнал
+- `panel/frontend/src/api/client.ts` — тип `TorrentBlockerActiveBan {ip, banned_at, expires_at}`; метод `getActiveBans`; метод `testWebhook`; `TorrentBlockerUnbanResult` и метод `unban`
+- `panel/frontend/src/stores/torrentBlockerStore.ts` — состояние `activeBans/activeBansTotal`; action `fetchActiveBans`; action `testWebhook`; action `unban`
+- `panel/frontend/src/pages/TorrentBlocker.tsx` — блок «Webhook-предупреждение»; таблица «Заблокированные сейчас IP» с пагинацией и авто-обновлением 5 сек; хелпер `formatRemaining`; разбан — поле адреса и кнопка в строке (`handleUnban`); блок «Где банить» — `BanTargetList`; выключатель запрета назначений и его срок в днях — `DestBanSwitch`
 - `panel/frontend/src/components/torrentBlocker/BanTargetList.tsx` — переключатель режима, «Очистить список», серверы списка по папкам с портами серверов и папок, поповер способа бана (`RulePopover`, разбор портов `parsePorts`)
 - `panel/frontend/src/components/servers/FolderedServerPicker.tsx` — выбор серверов по папкам (HAProxy Configs, Remnawave nginx — одиночная привязка к профилю; блок-лист — отметки закрытого ping): поиск по имени/адресу и список по папкам дашборда (`orderFolders`), раскрытые папки — в `localStorage` по `storageKey`, при поиске раскрыты все, без папок — плоский список; строку сервера и действие по клику задаёт страница (`renderServer`), необязательный `renderFolderAction` — элемент в заголовке папки (клик по нему папку не сворачивает), `autoFocus` поиска отключаем для встроенного, а не всплывающего списка
 - `panel/frontend/src/components/servers/ServerAddDropdown.tsx` — поиск с выпадающим списком серверов по папкам для добавления в список: уже добавленные (`excludeIds`) скрыты, у папки кнопка «добавить всю папку», при поиске папки раскрыты, раскрытые папки запоминаются в `localStorage` по `storageKey`, порядок папок — из `dashboard_folder_order`; `isRestricted` помечает замком ноды, которые действие не примут
-- `panel/frontend/src/locales/ru.json`, `en.json` — ключи `torrent_blocker.active_bans`, `no_active_bans`, `col_banned_at`, `col_expires_in`, `webhook_*`, `ban_targets`, `mode_*`, `rule_*`, `ports_*`, `folder_*`, `inherited_from_folder`, `more_servers`, `remove_folder`, `clear_list`, `add_folder_*`, `all_added`, `dest_ban*`
+- `panel/frontend/src/locales/ru.json`, `en.json` — ключи `torrent_blocker.active_bans`, `no_active_bans`, `col_banned_at`, `col_expires_in`, `webhook_*`, `ban_targets`, `mode_*`, `rule_*`, `ports_*`, `folder_*`, `inherited_from_folder`, `more_servers`, `remove_folder`, `clear_list`, `add_folder_*`, `all_added`, `dest_ban*`, `unban*`
 - `panel/frontend/src/data/faq/content/ru/PAGE_TORRENT_BLOCKER.md` — краткое описание вебхука в общем FAQ страницы
 - `panel/frontend/src/data/faq/content/ru/TORRENT_BLOCKER_WEBHOOK.md`, `faq.types.ts` (`FAQ_SCREENS.TORRENT_BLOCKER_WEBHOOK`) — отдельная статья с полным форматом payload и разбором полей; значок `<FAQIcon screen="TORRENT_BLOCKER_WEBHOOK" size="sm" />` рядом с тумблером «Webhook-предупреждение»
 

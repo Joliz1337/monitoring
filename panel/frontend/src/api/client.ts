@@ -4190,6 +4190,15 @@ export interface TorrentBlockerActiveBan {
   expires_at: string | null
 }
 
+export interface TorrentBlockerUnbanResult {
+  ip: string
+  total: number
+  lifted: number
+  failed: string[]
+  whole_ip_only: string[]
+  skipped: number
+}
+
 export const torrentBlockerApi = {
   getSettings: () =>
     api.get<TorrentBlockerSettings>('/torrent-blocker/settings'),
@@ -4201,6 +4210,8 @@ export const torrentBlockerApi = {
     api.get<TorrentBlockerInternalStats>('/torrent-blocker/stats-internal', { params: { range } }),
   getActiveBans: (start = 0, size = 50) =>
     api.get<{ records: TorrentBlockerActiveBan[]; total: number }>('/torrent-blocker/active-bans', { params: { start, size } }),
+  unban: (ip: string) =>
+    api.post<TorrentBlockerUnbanResult>('/torrent-blocker/unban', { ip }),
   pollNow: () =>
     api.post('/torrent-blocker/poll-now'),
   testWebhook: (webhookUrl: string, webhookSecret: string) =>

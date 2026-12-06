@@ -76,6 +76,10 @@ class DestBanRequest(BaseModel):
         return list(dict.fromkeys(_destination(item) for item in value))
 
 
+class UnbanRequest(BaseModel):
+    ips: list[str] = Field(..., min_length=1, description="IP addresses or CIDR notations")
+
+
 class SyncRequest(BaseModel):
     ips: list[str] = Field(..., description="List of IP addresses or CIDR notations")
     permanent: bool = Field(True, description="Target permanent list (True) or temp list (False)")
@@ -231,6 +235,23 @@ def dest_ban_state():
         "total_clients": report.total_clients,
         "destinations": report.destinations,
         "enforcers": _enforcers(report.enforcers),
+    }
+
+
+@router.post("/unban")
+def unban(request: UnbanRequest):
+    """Lift temporary bans early: the whole-IP ban, the per-port ban and the destination ban."""
+    manager = get_ipset_manager()
+    addresses, invalid, _ = manager.prepare_block_ips(request.ips)
+    success, message = manager.lift_temp_bans(addresses)
+    if not success:
+        raise HTTPException(status_code=500, detail=message)
+
+    return {
+        "success": True,
+        "message": message,
+        "invalid": invalid[:MAX_REPORTED_INVALID],
+        "dest_ban_released": get_dest_ban().release(addresses),
     }
 
 

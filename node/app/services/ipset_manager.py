@@ -540,6 +540,28 @@ class IpsetManager:
         logger.info(f"Port-banned {len(normalized)} entries on ports {','.join(ports)}")
         return len(normalized), len(invalid) + skipped_non_public, errors
 
+    def lift_temp_bans(self, addresses: Collection[str]) -> tuple[bool, str]:
+        """Досрочно снять временный бан входящих с адресов: и весь IP, и все его порты."""
+        with self._mutate_lock:
+            lines = [f"del {SET_TEMP} {address}" for address in sorted(addresses)]
+            # Порты бана нода не хранит — записи адреса находит листинг сета. Сета нет, пока
+            # на ноде не было ни одного бана по портам
+            if self._set_exists(SET_PORT_BAN):
+                entries = self._list_members(SET_PORT_BAN)
+                if entries is None:
+                    return False, f"Cannot read current contents of {SET_PORT_BAN}"
+                lines += [
+                    f"del {SET_PORT_BAN} {entry}"
+                    for entry in entries if entry.split(",", 1)[0] in addresses
+                ]
+            success, _, stderr = self._run_ipset_restore(lines)
+            if not success:
+                logger.error(f"lift_temp_bans restore failed: {stderr}")
+                return False, f"ipset restore: {stderr}"
+
+        logger.info(f"Lifted temp bans of {len(addresses)} address(es), {len(lines)} entries")
+        return True, f"Lifted bans of {len(addresses)} address(es)"
+
     # ── init ──
     
     def init_sets(self) -> tuple[bool, str]:

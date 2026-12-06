@@ -78,6 +78,14 @@ class DestBanState:
                 self._save()
         return StateChange(destinations_changed, added)
 
+    def remove(self, ips: Collection[str]) -> frozenset[str]:
+        """Убрать клиентов до срока; ответ — кто из них был в списке."""
+        with self._lock:
+            removed = frozenset(ip for ip in ips if self._clients.pop(ip, None) is not None)
+            if removed:
+                self._save()
+        return removed
+
     def expire(self) -> frozenset[str]:
         now = self._clock()
         with self._lock:

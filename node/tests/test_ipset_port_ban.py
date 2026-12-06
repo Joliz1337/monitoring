@@ -19,11 +19,18 @@ class FakeHost:
         self.created_sets: list[list[str]] = []
         self.restored: list[str] = []
         self.restore_ok = True
+        # Записи сета бана по портам; None — сета на ноде ещё нет
+        self.port_ban_entries: list[str] | None = None
 
     def run(self, cmd: list[str], timeout: int = 30) -> tuple[bool, str, str]:
         if cmd[0] == "ipset":
             if "create" in cmd:
                 self.created_sets.append(cmd[1:])
+            if cmd[1] == "list":
+                if self.port_ban_entries is None:
+                    return False, "", "The set with the given name does not exist"
+                members = "\n".join(f"{entry} timeout 1700" for entry in self.port_ban_entries)
+                return True, f"Name: {cmd[2]}\nMembers:\n{members}", ""
             return True, "", ""
         if cmd[:3] != ["iptables", "-t", "raw"]:
             return True, "", ""
@@ -130,6 +137,34 @@ class PortBanTest(unittest.TestCase):
         added, failed, errors = make_manager(host).port_ban(["1.2.3.4"], ["8443"], 60)
         self.assertEqual((added, failed), (0, 1))
         self.assertTrue(any("Hash is full" in e for e in errors))
+
+
+class LiftTempBansTest(unittest.TestCase):
+    def test_lifts_the_whole_ip_ban_and_every_port_of_the_address(self):
+        host = FakeHost()
+        # 1.2.3.40 начинается так же, как снимаемый адрес, но это чужой бан
+        host.port_ban_entries = ["1.2.3.4,tcp:8443", "1.2.3.4,udp:8443", "5.6.7.8,tcp:8443", "1.2.3.40,tcp:8443"]
+        ok, _message = make_manager(host).lift_temp_bans({"1.2.3.4"})
+        self.assertTrue(ok)
+        self.assertEqual(host.restored, [
+            "del blocklist_temp 1.2.3.4",
+            "del torrent_port_ban 1.2.3.4,tcp:8443",
+            "del torrent_port_ban 1.2.3.4,udp:8443",
+        ])
+
+    def test_node_that_never_banned_by_ports_lifts_only_the_whole_ip_ban(self):
+        host = FakeHost()
+        ok, _message = make_manager(host).lift_temp_bans({"1.2.3.4"})
+        self.assertTrue(ok)
+        self.assertEqual(host.restored, ["del blocklist_temp 1.2.3.4"])
+        self.assertEqual(host.created_sets, [])
+
+    def test_restore_failure_is_reported(self):
+        host = FakeHost()
+        host.restore_ok = False
+        ok, message = make_manager(host).lift_temp_bans({"1.2.3.4"})
+        self.assertFalse(ok)
+        self.assertIn("Hash is full", message)
 
 
 if __name__ == "__main__":

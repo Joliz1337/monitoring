@@ -8,6 +8,7 @@ import {
   type TorrentBlockerInternalStats,
   type TorrentBlockerStatsRange,
   type TorrentBlockerActiveBan,
+  type TorrentBlockerUnbanResult,
   type ServerWithMetrics,
 } from '../api/client'
 
@@ -26,6 +27,7 @@ interface TorrentBlockerState {
   fetchInternalStats: (range?: TorrentBlockerStatsRange) => Promise<void>
   setStatsRange: (range: TorrentBlockerStatsRange) => void
   fetchActiveBans: (start?: number, size?: number) => Promise<void>
+  unban: (ip: string) => Promise<TorrentBlockerUnbanResult | null>
   fetchServers: () => Promise<void>
   pollNow: () => Promise<void>
   testWebhook: (url: string, secret: string) => Promise<boolean>
@@ -89,6 +91,15 @@ export const useTorrentBlockerStore = create<TorrentBlockerState>((set, get) => 
       set({ activeBans: data.records || [], activeBansTotal: data.total || 0 })
     } catch {
       // ignore
+    }
+  },
+
+  unban: async (ip) => {
+    try {
+      const { data } = await torrentBlockerApi.unban(ip)
+      return data
+    } catch {
+      return null
     }
   },
 

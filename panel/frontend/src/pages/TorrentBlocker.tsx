@@ -2,9 +2,10 @@ import { useEffect, useState, useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import ReactApexChart from 'react-apexcharts'
 import type { ApexOptions } from 'apexcharts'
+import { toast } from 'sonner'
 import {
   ShieldBan, Settings, Activity, BarChart3, Ban,
-  Play, Save, Loader2, Webhook, Send,
+  Play, Save, Loader2, Webhook, Send, Unlock,
 } from 'lucide-react'
 import { useTorrentBlockerStore } from '../stores/torrentBlockerStore'
 import type {
@@ -54,6 +55,7 @@ function StatusBadge({ status }: { status: string | null }) {
 }
 
 const RANGES: TorrentBlockerStatsRange[] = ['24h', '7d', '30d']
+const MAX_NAMED_SERVERS = 5
 
 export default function TorrentBlocker() {
   const { t, i18n } = useTranslation()
@@ -79,6 +81,8 @@ export default function TorrentBlocker() {
   const [saving, setSaving] = useState(false)
   const [testingWebhook, setTestingWebhook] = useState(false)
   const [bansPage, setBansPage] = useState(0)
+  const [unbanIp, setUnbanIp] = useState('')
+  const [unbanning, setUnbanning] = useState(false)
 
   const load = useCallback(() => {
     store.fetchSettings()
@@ -135,6 +139,40 @@ export default function TorrentBlocker() {
     setTestingWebhook(true)
     await store.testWebhook(localSettings.webhook_url, localSettings.webhook_secret)
     setTestingWebhook(false)
+  }
+
+  const nameServers = (names: string[]) => {
+    const shown = names.slice(0, MAX_NAMED_SERVERS).join(', ')
+    const rest = names.length - MAX_NAMED_SERVERS
+    return rest > 0 ? `${shown} ${t('torrent_blocker.more_servers', { count: rest })}` : shown
+  }
+
+  const handleUnban = async (rawIp: string) => {
+    const ip = rawIp.trim()
+    if (!ip || unbanning) return
+    setUnbanning(true)
+    const result = await store.unban(ip)
+    setUnbanning(false)
+    if (!result) {
+      toast.error(t('torrent_blocker.unban_error'))
+      return
+    }
+    if (result.lifted === 0) {
+      toast.error(t('torrent_blocker.unban_none'))
+      return
+    }
+    setUnbanIp('')
+    store.fetchActiveBans(bansPage * 50, 50)
+    store.fetchInternalStats()
+    const notes = [
+      result.failed.length > 0 && t('torrent_blocker.unban_failed_servers', { servers: nameServers(result.failed) }),
+      result.whole_ip_only.length > 0
+        && t('torrent_blocker.unban_whole_ip_only', { servers: nameServers(result.whole_ip_only) }),
+      result.skipped > 0 && t('torrent_blocker.unban_skipped', { count: result.skipped }),
+    ].filter(Boolean)
+    const message = t('torrent_blocker.unban_done', { ip, lifted: result.lifted, total: result.total })
+    if (notes.length === 0) toast.success(message)
+    else toast.warning(message, { description: notes.join('. ') })
   }
 
   const banList: BanList = localSettings.server_mode === 'exclude'
@@ -519,11 +557,34 @@ export default function TorrentBlocker() {
 
       {/* Currently banned IPs */}
       <div className="bg-dark-900/50 border border-dark-800 rounded-xl p-5 space-y-4">
-        <div className="flex items-center gap-2 text-dark-200 font-medium">
-          <Ban className="w-4 h-4 text-red-400" />
-          {t('torrent_blocker.active_bans')}
-          <span className="text-xs text-dark-500">({store.activeBansTotal})</span>
+        <div className="flex items-center justify-between flex-wrap gap-3">
+          <div className="flex items-center gap-2 text-dark-200 font-medium">
+            <Ban className="w-4 h-4 text-red-400" />
+            {t('torrent_blocker.active_bans')}
+            <span className="text-xs text-dark-500">({store.activeBansTotal})</span>
+          </div>
+          <form
+            className="flex items-center gap-2"
+            onSubmit={e => { e.preventDefault(); handleUnban(unbanIp) }}
+          >
+            <input
+              value={unbanIp}
+              onChange={e => setUnbanIp(e.target.value)}
+              placeholder={t('torrent_blocker.unban_placeholder')}
+              aria-label={t('torrent_blocker.unban_placeholder')}
+              className="w-44 bg-dark-800 border border-dark-700 rounded-lg px-3 py-1.5 text-sm font-mono text-dark-200 focus:border-accent-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={unbanning || !unbanIp.trim()}
+              className="flex items-center gap-1.5 bg-dark-800 hover:bg-dark-700 text-dark-300 rounded-lg px-3 py-1.5 text-xs transition-colors disabled:opacity-50"
+            >
+              {unbanning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Unlock className="w-3.5 h-3.5" />}
+              {t('torrent_blocker.unban')}
+            </button>
+          </form>
         </div>
+        <p className="text-xs text-dark-500">{t('torrent_blocker.unban_hint')}</p>
 
         {store.activeBans.length === 0 ? (
           <p className="text-dark-500 text-sm text-center py-4">{t('torrent_blocker.no_active_bans')}</p>
@@ -535,7 +596,8 @@ export default function TorrentBlocker() {
                   <tr className="text-dark-500 text-xs border-b border-dark-800">
                     <th className="text-left pb-2 pr-3">IP</th>
                     <th className="text-left pb-2 pr-3">{t('torrent_blocker.col_banned_at')}</th>
-                    <th className="text-left pb-2">{t('torrent_blocker.col_expires_in')}</th>
+                    <th className="text-left pb-2 pr-3">{t('torrent_blocker.col_expires_in')}</th>
+                    <th className="pb-2" />
                   </tr>
                 </thead>
                 <tbody>
@@ -543,7 +605,16 @@ export default function TorrentBlocker() {
                     <tr key={b.ip} className="border-b border-dark-800/50 hover:bg-dark-800/30">
                       <td className="py-2 pr-3 font-mono text-dark-300">{b.ip}</td>
                       <td className="py-2 pr-3 text-dark-500 text-xs">{formatRelative(b.banned_at)}</td>
-                      <td className="py-2 text-dark-300 font-mono text-xs">{formatRemaining(b.expires_at)}</td>
+                      <td className="py-2 pr-3 text-dark-300 font-mono text-xs">{formatRemaining(b.expires_at)}</td>
+                      <td className="py-2 text-right">
+                        <button
+                          onClick={() => handleUnban(b.ip)}
+                          disabled={unbanning}
+                          className="text-xs text-dark-400 hover:text-accent-400 transition-colors disabled:opacity-50"
+                        >
+                          {t('torrent_blocker.unban')}
+                        </button>
+                      </td>
                     </tr>
                   ))}
                 </tbody>

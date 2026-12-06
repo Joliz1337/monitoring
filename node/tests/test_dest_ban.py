@@ -16,11 +16,12 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from fastapi import HTTPException  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
 from app.capabilities import Domain, domain_for_path  # noqa: E402
 from app.routers import ipset as ipset_router  # noqa: E402
-from app.routers.ipset import DestBanRequest  # noqa: E402
+from app.routers.ipset import DestBanRequest, UnbanRequest  # noqa: E402
 from app.services import ipset_manager as im  # noqa: E402
 from app.services.dest_ban import DestBan, DestBanReport, EnforcerStatus  # noqa: E402
 from app.services.dest_ban_state import DestBanState  # noqa: E402
@@ -163,6 +164,21 @@ class BanTests(ServiceFixture):
             added=0, skipped_allowlisted=0, invalid=(), total_clients=1, destinations=1,
             closed_connections=0, enforcers=(STATUS,),
         ))
+        self.assertEqual(self.enforcer.calls, [])
+
+
+class ReleaseTests(ServiceFixture):
+    def test_released_client_leaves_the_list_and_the_rest_stay(self):
+        self.service.ban([CLIENT, OTHER], FORBIDDEN, 600)
+        self.enforcer.calls.clear()
+        self.assertEqual(self.service.release({CLIENT}), 1)
+        self.assertEqual(self.enforcer.calls, [("clients", {OTHER})])
+        self.assertEqual(self.state.active_clients(), frozenset({OTHER}))
+
+    def test_release_of_an_unlisted_address_touches_nothing(self):
+        self.service.ban([CLIENT], FORBIDDEN, 600)
+        self.enforcer.calls.clear()
+        self.assertEqual(self.service.release({OTHER}), 0)
         self.assertEqual(self.enforcer.calls, [])
 
 
@@ -337,6 +353,39 @@ class RouteTests(unittest.TestCase):
 
     def test_route_belongs_to_the_ipset_capability(self):
         self.assertIs(domain_for_path("/api/ipset/dest-ban"), Domain.IPSET)
+        self.assertIs(domain_for_path("/api/ipset/unban"), Domain.IPSET)
+
+
+class UnbanRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.manager = mock.Mock()
+        self.manager.prepare_block_ips.return_value = ({CLIENT}, ["nonsense"], 0)
+        self.manager.lift_temp_bans.return_value = (True, "Lifted bans of 1 address(es)")
+        self.service = mock.Mock()
+        self.service.release.return_value = 1
+        for name, fake in (("get_ipset_manager", self.manager), ("get_dest_ban", self.service)):
+            patcher = mock.patch.object(ipset_router, name, lambda fake=fake: fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_unban_lifts_the_ipset_bans_and_releases_the_destination_ban(self):
+        request = UnbanRequest(ips=[CLIENT, "nonsense"])
+        self.assertEqual(ipset_router.unban(request), {
+            "success": True, "message": "Lifted bans of 1 address(es)",
+            "invalid": ["nonsense"], "dest_ban_released": 1,
+        })
+        self.manager.lift_temp_bans.assert_called_once_with({CLIENT})
+        self.service.release.assert_called_once_with({CLIENT})
+
+    def test_failed_ipset_is_an_error_for_the_panel(self):
+        self.manager.lift_temp_bans.return_value = (False, "ipset restore: boom")
+        with self.assertRaises(HTTPException) as raised:
+            ipset_router.unban(UnbanRequest(ips=[CLIENT]))
+        self.assertEqual(raised.exception.status_code, 500)
+
+    def test_empty_request_is_rejected(self):
+        with self.assertRaises(ValidationError):
+            UnbanRequest(ips=[])
 
 
 if __name__ == "__main__":

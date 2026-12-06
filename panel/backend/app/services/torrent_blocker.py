@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from app.database import async_session
 from app.models import (
@@ -53,6 +53,14 @@ class BanTarget:
     short_uuid: Optional[str] = None
     detection: Optional[dict] = None
     remnawave_block: Optional[dict] = None
+
+
+@dataclass(frozen=True)
+class NodeUnban:
+    lifted: bool = False
+    # Нода без команды разбана сняла только бан всего IP
+    whole_ip_only: bool = False
+    error: str = ""
 
 
 class TorrentBlockerService:
@@ -303,15 +311,17 @@ class TorrentBlockerService:
             logger.error(f"Torrent blocker destination ban send failed: {e}")
             return RelaySend()
 
-    async def _send_to_nodes(
-        self, ips: list[str], ban_seconds: int, scope: BanScope, sem: asyncio.Semaphore,
-    ) -> dict[int, dict]:
+    async def _active_servers(self) -> list[Server]:
         async with async_session() as db:
             result = await db.execute(
                 select(Server).where(Server.is_active == True)  # noqa: E712
             )
-            servers = result.scalars().all()
+            return list(result.scalars().all())
 
+    async def _send_to_nodes(
+        self, ips: list[str], ban_seconds: int, scope: BanScope, sem: asyncio.Semaphore,
+    ) -> dict[int, dict]:
+        servers = await self._active_servers()
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=LIVE_THRESHOLD_SECONDS)
         targets = self._plan_bans(servers, scope, cutoff)
         if not targets:
@@ -439,6 +449,71 @@ class TorrentBlockerService:
             ])
             cutoff = now - timedelta(days=BAN_RETENTION_DAYS)
             await db.execute(delete(TorrentBlockerBan).where(TorrentBlockerBan.banned_at < cutoff))
+            await db.commit()
+
+    async def unban(self, ip: str) -> dict:
+        """Досрочно снять бан адреса: на нодах — весь IP и порты, на релеях — запрет назначений."""
+        servers = await self._active_servers()
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=LIVE_THRESHOLD_SECONDS)
+        # Всем живым, а не по списку «Где банить»: он мог смениться после бана, а запрет
+        # назначений держат и релеи, на которых блокировщик не банит
+        targets = [
+            s for s in servers
+            if is_node_live(s, cutoff) and server_allows(s, Capability.IPSET, write=True)
+        ]
+        sem = asyncio.Semaphore(SEND_CONCURRENCY)
+        outcomes = await asyncio.gather(*[self._unban_on_node(s, ip, sem) for s in targets])
+
+        failed: list[str] = []
+        for server, outcome in zip(targets, outcomes):
+            if outcome.lifted:
+                continue
+            failed.append(server.name)
+            logger.warning(f"Torrent blocker: unban of {ip} on {server.name} failed: {outcome.error}")
+        lifted = len(targets) - len(failed)
+        # Журнал закрывается, только если бан где-то снят: иначе адрес пропал бы из таблицы,
+        # оставаясь забаненным на всех нодах
+        if lifted:
+            await self._close_ban_records(ip)
+        logger.info(f"Torrent blocker: unbanned {ip} on {lifted}/{len(targets)} nodes")
+        return {
+            "ip": ip,
+            "total": len(targets),
+            "lifted": lifted,
+            "failed": failed,
+            "whole_ip_only": [s.name for s, outcome in zip(targets, outcomes) if outcome.whole_ip_only],
+            "skipped": len(servers) - len(targets),
+        }
+
+    async def _unban_on_node(self, server: Server, ip: str, sem: asyncio.Semaphore) -> NodeUnban:
+        client = get_node_client(server)
+        headers = node_auth_headers(server)
+        async with sem:
+            try:
+                response = await client.post(
+                    f"{server.url}/api/ipset/unban", headers=headers, json={"ips": [ip]}, timeout=20.0,
+                )
+                # Команды разбана у ноды нет: из трёх видов бана она умеет снять только бан всего IP
+                whole_ip_only = response.status_code == 404
+                if whole_ip_only:
+                    response = await client.post(
+                        f"{server.url}/api/ipset/bulk-remove", headers=headers,
+                        json={"ips": [ip], "permanent": False, "direction": "in"}, timeout=20.0,
+                    )
+            except Exception as e:
+                return NodeUnban(error=str(e) or type(e).__name__)
+        if response.status_code != 200:
+            return NodeUnban(error=f"HTTP {response.status_code}")
+        return NodeUnban(lifted=True, whole_ip_only=whole_ip_only)
+
+    async def _close_ban_records(self, ip: str):
+        now = datetime.now(timezone.utc)
+        async with async_session() as db:
+            await db.execute(
+                update(TorrentBlockerBan)
+                .where(TorrentBlockerBan.ip == ip, TorrentBlockerBan.expires_at > now)
+                .values(expires_at=now)
+            )
             await db.commit()
 
     async def _update_status(

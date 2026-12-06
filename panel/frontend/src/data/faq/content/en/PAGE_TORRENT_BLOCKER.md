@@ -42,6 +42,12 @@ Where it does not work:
 - The client arrives through another relay with PROXY protocol. New connections go to the allowed servers, while the ones already open are not dropped and run out on their own.
 - The relay's kernel is built without `CONFIG_INET_DIAG_DESTROY` and cannot close other processes' connections. The ban covers new connections, open ones run out on their own; the node says so in its log.
 
+## Unban
+
+In the «Currently banned IPs» block a ban can be lifted early — with the «Unban» button in the address row, or through the «IP address» field when the address is not in the table. The panel lifts everything at once on every online server: the whole-IP ban, the port ban and the steering to servers without the ban. A node older than 10.36.3 lifts only the whole-IP ban, and on an offline server the ban runs out its term — after the unban the page says where lifting failed.
+
+To keep your own address from being banned again, add it to the allowlist on the IP Blocklist page.
+
 ## How the warning works
 
 With the webhook enabled the panel first sends a request to your endpoint (a bot that messages the user in Telegram, for example), waits the configured delay and only then bans. A failed webhook does not cancel the ban — the block happens regardless.

@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, IPvAnyAddress, field_validator
 from sqlalchemy import distinct, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -268,6 +268,15 @@ async def get_active_bans(
         for row in rows
     ]
     return {"records": records, "total": int(total)}
+
+
+class UnbanRequest(BaseModel):
+    ip: IPvAnyAddress
+
+
+@router.post("/unban")
+async def unban(body: UnbanRequest, _: dict = Depends(verify_auth)):
+    return await get_torrent_blocker_service().unban(str(body.ip))
 
 
 RANGE_CONFIG: dict[str, tuple[timedelta, timedelta, str]] = {
