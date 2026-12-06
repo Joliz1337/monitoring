@@ -25,7 +25,7 @@ const renderedRows = () => tooltipLabels.filter(label => label === 'Отвяза
 function polledProfile(pendingServerId?: number): FirewallProfileWithServers {
   const summary: FirewallProfile = {
     id: 1, name: 'edge', description: null, rules: [], default_incoming: 'deny', default_outgoing: 'allow',
-    position: 0, linked_servers_count: LINKED_SERVERS, synced_servers_count: LINKED_SERVERS,
+    force_apply: false, position: 0, linked_servers_count: LINKED_SERVERS, synced_servers_count: LINKED_SERVERS,
     node_port_allowed: true, node_api_port: 9100, ssh_port_allowed: true, ssh_ports: [22], ssh_ports_blocked: [],
     ssh_default_port: 22, created_at: null, updated_at: null,
   }
@@ -101,6 +101,21 @@ describe('FirewallProfiles: привязанные серверы открыто
 
     expect(renderedRows()).toBe(1)
     expect(screen.getByText('Синхронизировать выбранные (1)')).toBeTruthy()
+  })
+
+  it('«Принудительно» читается из профиля и сохраняется в него', async () => {
+    const getProfile = await openServersTab()
+    getProfile.mockImplementation(() => respond({ ...polledProfile(), force_apply: true }))
+    const save = vi.spyOn(firewallProfilesApi, 'update').mockImplementation(() => respond(polledProfile()))
+    await nextPoll()
+
+    const force = within(screen.getByText('Принудительно')).getByRole('checkbox') as HTMLInputElement
+    expect(force.checked).toBe(true)
+
+    fireEvent.click(force)
+
+    expect(save).toHaveBeenCalledWith(1, { force_apply: false })
+    expect(force.checked).toBe(false)
   })
 
   it('в скрытой вкладке браузера профили не опрашиваются', async () => {

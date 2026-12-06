@@ -267,7 +267,7 @@ class ServiceProgressTest(unittest.IsolatedAsyncioTestCase):
         self.fake_nodes(firewall_profile_sync)
         self.queue_offline_in_bulk(firewall_profile_sync)
         profile = SimpleNamespace(
-            id=PROFILE_ID, rules_json="[]", default_incoming="deny", default_outgoing="allow",
+            id=PROFILE_ID, rules_json="[]", default_incoming="deny", default_outgoing="allow", force_apply=False,
         )
         return firewall_profile_sync.sync_profile_to_servers(profile, self.db, progress=self.progress)
 
@@ -337,7 +337,7 @@ class ServiceProgressTest(unittest.IsolatedAsyncioTestCase):
         self.fake_nodes(firewall_profile_sync)
         self.queue_offline_in_bulk(firewall_profile_sync)
         profile = SimpleNamespace(
-            id=PROFILE_ID, rules_json="[]", default_incoming="deny", default_outgoing="allow",
+            id=PROFILE_ID, rules_json="[]", default_incoming="deny", default_outgoing="allow", force_apply=False,
         )
 
         results = await firewall_profile_sync.sync_profile_to_servers(profile, self.db)
@@ -468,14 +468,13 @@ class ProfileRouterTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(router=case.module.__name__):
                 self.assertEqual(await case.module.sync_state(PROFILE_ID, _=None), {"job": None})
 
-    async def test_firewall_passes_the_selected_servers_and_force_to_the_rollout(self):
+    async def test_firewall_passes_the_selected_servers_to_the_rollout(self):
         selected = firewall_profiles.SyncRequest(server_ids=[3, 5])
 
-        await firewall_profiles.sync_all(PROFILE_ID, force=True, data=selected, db=None, _=None)
+        await firewall_profiles.sync_all(PROFILE_ID, data=selected, db=None, _=None)
         await settle(lambda: bool(self.sync_calls))
 
         self.assertEqual(self.sync_calls[0]["server_ids"], [3, 5])
-        self.assertTrue(self.sync_calls[0]["force"])
         self.node_answers.set()
 
     def test_start_is_accepted_and_state_is_served_on_the_same_path(self):

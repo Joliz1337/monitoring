@@ -1248,6 +1248,8 @@ class FirewallProfile(Base):
     rules_json = Column(Text, nullable=False, default="[]")
     default_incoming = Column(String(20), nullable=False, default="deny")
     default_outgoing = Column(String(20), nullable=False, default="allow")
+    # Нода применяет профиль и без allow на свой порт API — при любой раскатке, фоновой тоже
+    force_apply = Column(Boolean, default=False, server_default="false", nullable=False)
     position = Column(Integer, default=0)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

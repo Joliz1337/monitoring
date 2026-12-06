@@ -2482,6 +2482,16 @@ def needs_encryption(value) -> bool:
     return bool(value) and not value.startswith(crypto.ENC_PREFIX)
 
 
+async def _migrate_firewall_profile_force_apply(conn):
+    """«Принудительно» в самом firewall-профиле — таблица старше колонки."""
+    try:
+        await conn.execute(text(
+            'ALTER TABLE firewall_profiles ADD COLUMN IF NOT EXISTS "force_apply" BOOLEAN NOT NULL DEFAULT FALSE'
+        ))
+    except Exception as e:
+        logger.warning(f"Could not add firewall_profiles.force_apply: {e}")
+
+
 async def _migrate_widen_secret_columns(conn) -> None:
     """Шифротекст длиннее значения (nonce, тег и base64), в VARCHAR(n) прежней
     схемы он не помещается. VARCHAR → TEXT правит только каталог, без перезаписи таблицы."""
@@ -2593,6 +2603,7 @@ async def init_db():
         await _migrate_torrent_blocker_dest_ban_days(conn)
         await _migrate_torrent_blocker_folder_auto_add(conn)
         await _migrate_node_update_step(conn)
+        await _migrate_firewall_profile_force_apply(conn)
         await _migrate_widen_secret_columns(conn)
         await _migrate_encrypt_secrets(conn)
         await _migrate_remnawave_geo(conn)

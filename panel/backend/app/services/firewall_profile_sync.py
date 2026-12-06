@@ -244,11 +244,14 @@ async def sync_profile_to_servers(
     profile: FirewallProfile,
     db: AsyncSession,
     server_ids: list[int] | None = None,
-    force: bool = False,
     queue_failures: bool = True,
     progress: RolloutProgress = NO_PROGRESS,
 ) -> list[SyncResult]:
     """Раскатать профиль на все привязанные серверы (или подмножество).
+
+    «Принудительно» берётся из профиля, а не от вызывающего: раскатку запускают
+    ещё и правка правил, привязка сервера, очередь и авто-восстановление, и флаг
+    из запроса кнопки до них не доезжал.
 
     `queue_failures=False` — вызов из самой очереди отложенных синков: она разбирается
     с повторами сама, а собственная постановка долга обнулила бы её выдержку и
@@ -315,7 +318,7 @@ async def sync_profile_to_servers(
         async with semaphore:
             result = await _sync_single_server(
                 server, rules, profile.default_incoming, profile.default_outgoing,
-                rules_hash, profile.id, force, queue_failures,
+                rules_hash, profile.id, profile.force_apply, queue_failures,
             )
         progress.record(result)
         return result

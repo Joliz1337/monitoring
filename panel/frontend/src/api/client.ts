@@ -3623,6 +3623,8 @@ export interface FirewallProfile {
   rules: FirewallProfileRuleData[]
   default_incoming: FirewallDefaultPolicy
   default_outgoing: FirewallDefaultPolicy
+  // «Принудительно»: нода применяет профиль и без allow на свой порт API — при любой раскатке
+  force_apply: boolean
   position: number
   linked_servers_count: number
   synced_servers_count: number
@@ -3703,6 +3705,7 @@ export const firewallProfilesApi = {
       rules: FirewallProfileRuleData[]
       default_incoming: FirewallDefaultPolicy
       default_outgoing: FirewallDefaultPolicy
+      force_apply: boolean
     }>,
   ) => api.put<FirewallProfile>(`/firewall-profiles/${id}`, data),
   delete: (id: number) =>
@@ -3745,20 +3748,16 @@ export const firewallProfilesApi = {
     api.post<{ success: boolean; unlinked: number }>(
       `/firewall-profiles/${profileId}/servers/bulk-unlink`, { server_ids: serverIds },
     ),
-  syncAll: (profileId: number, force = false) =>
+  syncAll: (profileId: number) =>
+    api.post<{ job: ProfileRollout<FirewallSyncResult> }>(`/firewall-profiles/${profileId}/sync`),
+  syncSelected: (profileId: number, serverIds: number[]) =>
     api.post<{ job: ProfileRollout<FirewallSyncResult> }>(
-      `/firewall-profiles/${profileId}/sync`, null, { params: { force } },
-    ),
-  syncSelected: (profileId: number, serverIds: number[], force = false) =>
-    api.post<{ job: ProfileRollout<FirewallSyncResult> }>(
-      `/firewall-profiles/${profileId}/sync`, { server_ids: serverIds }, { params: { force } },
+      `/firewall-profiles/${profileId}/sync`, { server_ids: serverIds },
     ),
   syncState: (profileId: number) =>
     api.get<{ job: ProfileRollout<FirewallSyncResult> | null }>(`/firewall-profiles/${profileId}/sync`),
-  syncOne: (profileId: number, serverId: number, force = false) =>
-    api.post<FirewallSyncResult>(
-      `/firewall-profiles/${profileId}/sync/${serverId}`, null, { params: { force } },
-    ),
+  syncOne: (profileId: number, serverId: number) =>
+    api.post<FirewallSyncResult>(`/firewall-profiles/${profileId}/sync/${serverId}`),
   getLog: (profileId: number, limit = 50) =>
     api.get<FirewallSyncLogEntry[]>(
       `/firewall-profiles/${profileId}/log`, { params: { limit } },

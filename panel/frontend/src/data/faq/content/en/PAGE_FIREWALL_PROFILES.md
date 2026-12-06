@@ -21,7 +21,7 @@ Plus default policies for incoming and outgoing traffic.
 
 ## Lockout protection
 
-The panel won't let you cut yourself off from a node: a new profile already contains a rule for port 9100, the interface warns if you remove it, and the node itself refuses such a profile — only an explicit confirmation overrides that. SSH access is your responsibility: add a rule for your own port yourself.
+The panel won't let you cut yourself off from a node: a new profile already contains a rule for port 9100, the interface warns if you remove it, and the node itself refuses such a profile — only the “Принудительно” checkbox overrides that. It is saved in the profile and applies to every rollout, automatic ones included: after a rule edit, a server binding, or a server coming back online. SSH access is your responsibility: add a rule for your own port yourself.
 
 ## Good to know
 

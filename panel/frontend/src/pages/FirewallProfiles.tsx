@@ -856,7 +856,7 @@ function ProfileHeader({
       </div>
       <div className="flex items-center gap-2 flex-wrap">
         <Tooltip
-          label="Применить даже если в правилах нет allow для порта API ноды (9100/tcp). Опасно — можно потерять связь с сервером. Включайте только когда default_incoming = allow или вы точно знаете, что 9100 разрешён иным способом."
+          label="Применять профиль, даже если в правилах нет allow для порта API ноды (9100/tcp). Сохраняется в профиле и действует на любую раскатку — по кнопке и автоматическую: после правки правил, привязки сервера, возвращения сервера в сеть. Опасно — можно потерять связь с сервером. Включайте только когда default_incoming = allow или вы точно знаете, что 9100 разрешён иным способом."
           maxWidth={340}
         >
         <label
@@ -1043,7 +1043,7 @@ function RulesTab({
         <div className="flex items-start gap-3 p-3 rounded-xl bg-yellow-500/10 border border-yellow-500/30 text-yellow-300">
           <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
           <div className="text-sm">
-            Нет правила allow для порта API ноды ({profile.node_api_port}/tcp) — под таким профилем панель дойдёт до сервера только по белому списку «Блокировки IP». Список доставляется на ноду перед профилем; проверьте, что в нём есть адрес панели (у сервера за прокси — адрес прокси), либо добавьте правило. Без правила профиль применяется только с force=true.
+            Нет правила allow для порта API ноды ({profile.node_api_port}/tcp) — под таким профилем панель дойдёт до сервера только по белому списку «Блокировки IP». Список доставляется на ноду перед профилем; проверьте, что в нём есть адрес панели (у сервера за прокси — адрес прокси), либо добавьте правило. Без правила профиль применяется только с галочкой «Принудительно».
           </div>
         </div>
       )}
@@ -1784,7 +1784,6 @@ function ProfileDetail({
   const [logLoading, setLogLoading] = useState(false)
   const [savingHeader, setSavingHeader] = useState(false)
   const [syncingServerId, setSyncingServerId] = useState<number | null>(null)
-  const [forceSync, setForceSync] = useState(false)
   const [bulkBusy, setBulkBusy] = useState(false)
 
   const fetchProfile = useCallback(async () => {
@@ -1932,12 +1931,12 @@ function ProfileDetail({
 
   const handleSyncAll = async () => {
     if (!confirmSshLockout('все привязанные серверы')) return
-    await startRollout(() => firewallProfilesApi.syncAll(profileId, forceSync))
+    await startRollout(() => firewallProfilesApi.syncAll(profileId))
   }
 
   const handleSyncSelected = async (serverIds: number[]) => {
     if (!confirmSshLockout(`выбранные серверы (${serverIds.length})`)) return
-    await startRollout(() => firewallProfilesApi.syncSelected(profileId, serverIds, forceSync))
+    await startRollout(() => firewallProfilesApi.syncSelected(profileId, serverIds))
   }
 
   const handleSyncOne = async (serverId: number) => {
@@ -1945,7 +1944,7 @@ function ProfileDetail({
     if (!confirmSshLockout(target)) return
     setSyncingServerId(serverId)
     try {
-      const res = await firewallProfilesApi.syncOne(profileId, serverId, forceSync)
+      const res = await firewallProfilesApi.syncOne(profileId, serverId)
       if (res.data.success) toast.success(`${res.data.server_name}: ${res.data.message}`)
       else if (res.data.queued) toast.warning(`${res.data.server_name}: ${res.data.message}`)
       else toast.error(`${res.data.server_name}: ${res.data.message}`)
@@ -2015,6 +2014,19 @@ function ProfileDetail({
     try {
       await firewallProfilesApi.update(profileId, patch)
       onProfileChanged()
+    } catch (err) {
+      toast.error(extractErrorMessage(err, 'Не удалось обновить'))
+      await fetchProfile()
+    }
+  }
+
+  // Хранится в профиле: раскатки после правки правил, привязки сервера и из очереди
+  // идут без этой страницы и взять галочку могут только оттуда
+  const handleForceChange = async (force_apply: boolean) => {
+    if (!profile) return
+    setProfile({ ...profile, force_apply })
+    try {
+      await firewallProfilesApi.update(profileId, { force_apply })
     } catch (err) {
       toast.error(extractErrorMessage(err, 'Не удалось обновить'))
       await fetchProfile()
@@ -2113,8 +2125,8 @@ function ProfileDetail({
         profile={profile}
         saving={savingHeader}
         rollout={rollout}
-        forceSync={forceSync}
-        onForceChange={setForceSync}
+        forceSync={profile.force_apply}
+        onForceChange={handleForceChange}
         onSyncAll={handleSyncAll}
         onClone={handleClone}
         onDelete={handleDelete}
@@ -2158,7 +2170,7 @@ function ProfileDetail({
           profile={profile}
           availableServers={availableServers}
           syncingServerId={syncingServerId}
-          forceSync={forceSync}
+          forceSync={profile.force_apply}
           bulkBusy={bulkBusy}
           rolloutRunning={rollout !== null}
           onSyncOne={handleSyncOne}
