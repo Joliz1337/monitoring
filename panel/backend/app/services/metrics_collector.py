@@ -22,6 +22,7 @@ from sqlalchemy import select, delete, update, bindparam, func, ColumnElement
 from app.services.http_client import get_node_client, node_auth_headers
 from app.services.loss_registry import get_loss_registry
 from app.services.metrics_request import MetricsBodyRejected, request_metrics
+from app.services.node_ips import url_host
 from app.services.node_link import (
     ANSWER_TIME_KEY,
     ANSWER_URL_KEY,
@@ -494,15 +495,20 @@ class MetricsCollector:
 
         Читателям ответ нужен до первого цикла сбора, а ответ ноды, которая
         сейчас лежит, новый цикл не принесёт вовсе: без копии её адреса выпали
-        бы из белых списков всего парка.
+        бы из белых списков всего парка, а на странице «Потери» остались бы
+        без имени ноды.
         """
         try:
             async with async_session() as db:
-                saved = (await db.execute(select(Server.id, Server.last_metrics))).all()
+                saved = (await db.execute(select(Server.id, Server.name, Server.url, Server.last_metrics))).all()
         except Exception as e:
             logger.error(f"Failed to load saved node metrics: {e}")
             return
-        get_latest_metrics().load(saved)
+        latest = get_latest_metrics()
+        latest.load((server_id, raw) for server_id, _, _, raw in saved)
+        registry = get_loss_registry()
+        for server_id, name, url, _ in saved:
+            registry.remember(server_id, name, latest.get(server_id) or {}, url_host(url))
 
     async def _persist_unsaved_metrics(self) -> None:
         """Досохранить ответы, которых ещё нет в базе: с них следующий запуск
@@ -730,7 +736,7 @@ class MetricsCollector:
         caps_present, capabilities = self._capabilities_json(metrics)
         # Сериализуется ответ только тем серверам, чей черёд сохраняться в базу
         persisted_answer = json.dumps(metrics) if self._metrics_persist.is_due(server.id) else None
-        get_loss_registry().update(server.id, server.name, metrics)
+        get_loss_registry().update(server.id, server.name, metrics, url_host(server.url))
         get_latest_metrics().put(server.id, metrics)
         self._unsaved_metrics.add(server.id)
 

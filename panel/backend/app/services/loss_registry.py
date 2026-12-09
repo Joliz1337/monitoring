@@ -14,9 +14,8 @@ from typing import Callable, Iterable, Mapping, Optional
 # Нода, не отвечавшая дольше этого, считается без данных: её старые цифры
 # не должны ни открывать, ни закрывать эпизод потерь
 STALE_AFTER_SEC = 90.0
-# Сколько замолчавшая нода остаётся владельцем своих адресов: за сутки молчания адрес мог
-# уйти хостеру и достаться чужому
-OWNER_MEMORY_SEC = 24 * 3600.0
+# Время ответа у снимка, поднятого из сохранённого ответа: сама нода с запуска панели не отвечала
+NEVER_ANSWERED = float("-inf")
 # Адрес вне учёта с галочкой «только полные потери»: частичные потери на нём
 # известны и не интересны, учитывается только почти полный отказ
 TOTAL_LOSS_PCT = 95.0
@@ -103,6 +102,8 @@ class RelaySnapshot:
     readings: tuple[LossReading, ...]
     addresses: frozenset[str]
     updated_at: float
+    # Хост из URL сервера — адрес, по которому панель ходит к ноде
+    host: Optional[str] = None
 
 
 def _optional_bool(value: object) -> Optional[bool]:
@@ -181,6 +182,8 @@ class LossRegistry:
     def __init__(self, clock: Callable[[], float] = time.time):
         self._clock = clock
         self._snapshots: dict[int, RelaySnapshot] = {}
+        # Удалённые серверы: ответ на опрос, начатый до удаления, снимок не возвращает
+        self._forgotten: set[int] = set()
         # Серверы вне учёта потерь (loss_exclusions): снимки их храним — нужны их
         # адреса, чтобы спрятать и адреса назначения на них
         self._excluded: frozenset[int] = frozenset()
@@ -199,16 +202,32 @@ class LossRegistry:
                 endpoints[(target.ip, target.port)] = target.mode
         self._target_rules = TargetRules(ips=ips, endpoints=endpoints)
 
-    def update(self, server_id: int, name: str, metrics: dict) -> None:
+    def update(self, server_id: int, name: str, metrics: dict, host: Optional[str] = None) -> None:
+        if server_id in self._forgotten:
+            return
         self._snapshots[server_id] = RelaySnapshot(
             server_id=server_id,
             name=name,
             readings=parse_readings(metrics),
             addresses=parse_addresses(metrics),
             updated_at=self._clock(),
+            host=host,
         )
 
+    def remember(self, server_id: int, name: str, metrics: dict, host: Optional[str] = None) -> None:
+        """Адреса ноды из ответа, сохранённого до перезапуска панели: лежащая нода сама не
+        ответит, а подписывать её адреса нужно. Замеры из старого ответа в счёт не идут."""
+        self._snapshots.setdefault(server_id, RelaySnapshot(
+            server_id=server_id,
+            name=name,
+            readings=(),
+            addresses=parse_addresses(metrics),
+            updated_at=NEVER_ANSWERED,
+            host=host,
+        ))
+
     def forget(self, server_id: int) -> None:
+        self._forgotten.add(server_id)
         self._snapshots.pop(server_id, None)
 
     def _recent(self, max_age: float) -> list[RelaySnapshot]:
@@ -220,18 +239,21 @@ class LossRegistry:
         return [s for s in self._recent(max_age) if s.server_id not in self._excluded]
 
     def owners(self) -> dict[str, str]:
-        """IP → имя ноды, на которой он висит. Замолчавшая нода остаётся владельцем своих
-        адресов: потери до неё видят все релеи, и подпись нужна именно тогда. Адрес,
-        переехавший на другую ноду, достаётся той, что ответила позже."""
-        # shortcut: после перезапуска панели лежащая нода владельцем не станет, пока не ответит;
-        # поднимать реестр из servers.last_metrics, если это начнёт мешать
-        by_answer_time = sorted(self._recent(OWNER_MEMORY_SEC), key=lambda s: s.updated_at)
-        return {address: s.name for s in by_answer_time for address in s.addresses}
+        """IP → имя ноды панели. Нода остаётся владельцем своих адресов, сколько бы ни молчала:
+        потери до упавшей видят все релеи, и подпись нужна именно тогда. Адрес, который
+        числится за двумя нодами, достаётся ответившей позже. Адрес с карты важнее хоста из
+        URL: карту называет сама нода, а URL может вести к ней через чужой адрес."""
+        by_answer_time = sorted(self._snapshots.values(), key=lambda s: s.updated_at)
+        owners = {s.host: s.name for s in by_answer_time if s.host}
+        owners.update((address, s.name) for s in by_answer_time for address in s.addresses)
+        return owners
 
     def silent_for(self, server_id: int) -> Optional[float]:
         """Сколько секунд нода не отвечает; None — с запуска панели ответа не было."""
         snapshot = self._snapshots.get(server_id)
-        return None if snapshot is None else self._clock() - snapshot.updated_at
+        if snapshot is None or snapshot.updated_at == NEVER_ANSWERED:
+            return None
+        return self._clock() - snapshot.updated_at
 
     def live_addresses(self, except_ids: Iterable[int], max_age: float = STALE_AFTER_SEC) -> frozenset[str]:
         """IP нод на связи, кроме перечисленных."""

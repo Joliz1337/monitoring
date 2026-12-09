@@ -22,6 +22,7 @@ from sqlalchemy.dialects import postgresql  # noqa: E402
 
 from app.services import metrics_collector  # noqa: E402
 from app.services.latest_metrics import LatestMetrics  # noqa: E402
+from app.services.loss_registry import LossRegistry  # noqa: E402
 from app.services.metrics_collector import MetricsCollector  # noqa: E402
 
 COLLECT_INTERVAL = 10.0
@@ -93,12 +94,12 @@ class FakeResult:
 class FakeDb:
     """База без PostgreSQL: отдаёт серверы и запоминает всё, что в неё пишут."""
 
-    SAVED_ANSWERS_SQL = "SELECT servers.id, servers.last_metrics FROM servers"
+    SAVED_ANSWERS_SQL = "SELECT servers.id, servers.name, servers.url, servers.last_metrics FROM servers"
 
     def __init__(self, servers: list[SimpleNamespace]) -> None:
         self.servers = servers
         # None — запрос сохранённых ответов падает
-        self.saved_answers_rows: list[tuple[int, str | None]] | None = []
+        self.saved_answers_rows: list[tuple[int, str, str, str | None]] | None = []
         self.statements: list[tuple[str, object]] = []
         self.failing_commits = 0
 
@@ -268,13 +269,33 @@ class PanelStartTest(CollectorCase):
 
     async def test_start_brings_saved_answers_back_into_memory(self):
         # До первого опроса читателям нужен ответ и тех нод, что сейчас лежат
-        self.db.saved_answers_rows = [(1, json.dumps({"cpu": {"usage_percent": 70}})), (2, None)]
+        self.db.saved_answers_rows = [
+            (1, "node-1", "https://10.0.0.1:9100", json.dumps({"cpu": {"usage_percent": 70}})),
+            (2, "node-2", "https://10.0.0.2:9100", None),
+        ]
 
         await self.collector.start()
         self.addAsyncCleanup(self.collector.stop)
 
         self.assertEqual(self.latest.get(1), {"cpu": {"usage_percent": 70}})
         self.assertIsNone(self.latest.get(2))
+
+    async def test_start_remembers_whose_addresses_the_saved_answers_name(self):
+        # Лежащая нода сама не ответит, а потери до её адресов надо подписать её именем
+        answer = {"network": {"interfaces": [{"addresses": [{"type": "ipv4", "address": "5.9.0.20"}]}]}}
+        self.db.saved_answers_rows = [
+            (1, "exit", "https://5.9.0.10:9100", json.dumps(answer)),
+            (2, "never answered", "https://5.9.0.30:9100", None),
+        ]
+        registry = LossRegistry()
+
+        with mock.patch.object(metrics_collector, "get_loss_registry", return_value=registry):
+            await self.collector.start()
+        self.addAsyncCleanup(self.collector.stop)
+
+        self.assertEqual(
+            registry.owners(), {"5.9.0.10": "exit", "5.9.0.20": "exit", "5.9.0.30": "never answered"},
+        )
 
     async def test_database_failure_does_not_break_the_panel_start(self):
         self.db.saved_answers_rows = None

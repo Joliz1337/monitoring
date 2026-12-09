@@ -142,7 +142,39 @@ class RegistryTests(unittest.TestCase):
         registry.update(1, "exit", interfaces("1.2.3.4"))
         now[0] += 91
         self.assertEqual((registry.fresh(), registry.owners()), ([], {"1.2.3.4": "exit"}))
-        now[0] += 24 * 3600
+        now[0] += 30 * 24 * 3600
+        self.assertEqual(registry.owners(), {"1.2.3.4": "exit"})
+
+    def test_node_down_since_panel_start_owns_its_saved_addresses(self):
+        registry = LossRegistry(clock=lambda: 1000.0)
+        registry.remember(1, "exit", interfaces("1.2.3.4"), host="5.6.7.8")
+        self.assertEqual(registry.owners(), {"1.2.3.4": "exit", "5.6.7.8": "exit"})
+        # Сохранённый ответ — не замер и не признак жизни
+        self.assertEqual(
+            (registry.fresh(), registry.live_addresses(except_ids=()), registry.silent_for(1)), ([], frozenset(), None),
+        )
+
+    def test_saved_address_yields_to_the_node_that_answers(self):
+        registry = LossRegistry(clock=lambda: 1000.0)
+        registry.remember(1, "old home", interfaces("1.2.3.4"))
+        registry.update(2, "new home", interfaces("1.2.3.4"))
+        self.assertEqual(registry.owners(), {"1.2.3.4": "new home"})
+
+    def test_address_on_an_interface_outranks_the_url_host(self):
+        # URL сервера может вести к ноде через адрес другого сервера
+        now = [1000.0]
+        registry = LossRegistry(clock=lambda: now[0])
+        registry.update(2, "relay", interfaces("1.2.3.4"))
+        now[0] += 5
+        registry.update(1, "behind relay", {}, host="1.2.3.4")
+        self.assertEqual(registry.owners(), {"1.2.3.4": "relay"})
+
+    def test_late_answer_of_a_deleted_server_does_not_bring_it_back(self):
+        # Опрос, начатый до удаления сервера, заканчивается уже после него
+        registry = LossRegistry(clock=lambda: 1000.0)
+        registry.update(1, "gone", interfaces("1.2.3.4"))
+        registry.forget(1)
+        registry.update(1, "gone", interfaces("1.2.3.4"))
         self.assertEqual(registry.owners(), {})
 
     def test_moved_address_belongs_to_the_node_that_answered_last(self):
