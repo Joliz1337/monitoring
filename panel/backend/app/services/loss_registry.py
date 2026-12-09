@@ -14,6 +14,9 @@ from typing import Callable, Iterable, Mapping, Optional
 # Нода, не отвечавшая дольше этого, считается без данных: её старые цифры
 # не должны ни открывать, ни закрывать эпизод потерь
 STALE_AFTER_SEC = 90.0
+# Сколько замолчавшая нода остаётся владельцем своих адресов: за сутки молчания адрес мог
+# уйти хостеру и достаться чужому
+OWNER_MEMORY_SEC = 24 * 3600.0
 # Адрес вне учёта с галочкой «только полные потери»: частичные потери на нём
 # известны и не интересны, учитывается только почти полный отказ
 TOTAL_LOSS_PCT = 95.0
@@ -160,14 +163,17 @@ def parse_readings(metrics: dict) -> tuple[LossReading, ...]:
 
 
 def parse_addresses(metrics: dict) -> frozenset[str]:
-    """IPv4 интерфейсов ноды, включая дополнительные адреса."""
+    """IPv4 ноды: адреса интерфейсов, включая дополнительные, и адреса, под которыми
+    приватные выходят в интернет через NAT облака."""
     found = set()
     for iface in (metrics.get("network") or {}).get("interfaces") or []:
         if not isinstance(iface, dict):
             continue
         for address in iface.get("addresses") or []:
-            if isinstance(address, dict) and address.get("type") == "ipv4" and address.get("address"):
-                found.add(str(address["address"]))
+            if isinstance(address, dict) and address.get("type") == "ipv4":
+                found.update(
+                    str(value) for value in (address.get("address"), address.get("public_address")) if value
+                )
     return frozenset(found)
 
 
@@ -213,9 +219,14 @@ class LossRegistry:
         """Релеи, чьи проверки учитываются: свежие и не исключённые."""
         return [s for s in self._recent(max_age) if s.server_id not in self._excluded]
 
-    def owners(self, max_age: float = STALE_AFTER_SEC) -> dict[str, str]:
-        """IP → имя ноды, на которой он висит."""
-        return {address: s.name for s in self._recent(max_age) for address in s.addresses}
+    def owners(self) -> dict[str, str]:
+        """IP → имя ноды, на которой он висит. Замолчавшая нода остаётся владельцем своих
+        адресов: потери до неё видят все релеи, и подпись нужна именно тогда. Адрес,
+        переехавший на другую ноду, достаётся той, что ответила позже."""
+        # shortcut: после перезапуска панели лежащая нода владельцем не станет, пока не ответит;
+        # поднимать реестр из servers.last_metrics, если это начнёт мешать
+        by_answer_time = sorted(self._recent(OWNER_MEMORY_SEC), key=lambda s: s.updated_at)
+        return {address: s.name for s in by_answer_time for address in s.addresses}
 
     def silent_for(self, server_id: int) -> Optional[float]:
         """Сколько секунд нода не отвечает; None — с запуска панели ответа не было."""

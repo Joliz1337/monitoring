@@ -128,13 +128,31 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual([reserve_of(reserve=[]), reserve_of(reserve=None), reserve_of(), reserve_of(reserve="да")],
                          [(), None, None, None])
 
-    def test_stale_nodes_drop_out(self):
+    def test_address_behind_cloud_nat_belongs_to_the_node(self):
+        metrics = {"network": {"interfaces": [{"addresses": [
+            {"type": "ipv4", "address": "192.168.0.106", "public_address": "89.232.163.73"},
+            {"type": "ipv4", "address": "5.9.0.10", "public_address": None},
+        ]}]}}
+        self.assertEqual(parse_addresses(metrics), frozenset({"192.168.0.106", "89.232.163.73", "5.9.0.10"}))
+
+    def test_silent_node_drops_out_as_relay_but_keeps_its_addresses(self):
+        # Нода замолчала — потери до неё видят все релеи, и подписать её адрес нужно именно сейчас
         now = [1000.0]
         registry = LossRegistry(clock=lambda: now[0])
-        registry.update(1, "exit", {"network": {"interfaces": [{"addresses": [{"type": "ipv4", "address": "1.2.3.4"}]}]}})
-        self.assertEqual(registry.owners(), {"1.2.3.4": "exit"})
+        registry.update(1, "exit", interfaces("1.2.3.4"))
         now[0] += 91
-        self.assertEqual((registry.fresh(), registry.owners()), ([], {}))
+        self.assertEqual((registry.fresh(), registry.owners()), ([], {"1.2.3.4": "exit"}))
+        now[0] += 24 * 3600
+        self.assertEqual(registry.owners(), {})
+
+    def test_moved_address_belongs_to_the_node_that_answered_last(self):
+        now = [1000.0]
+        registry = LossRegistry(clock=lambda: now[0])
+        registry.update(2, "new home", interfaces("1.2.3.4"))
+        registry.update(1, "old home", interfaces("1.2.3.4"))
+        now[0] += 200
+        registry.update(2, "new home", interfaces("1.2.3.4"))
+        self.assertEqual(registry.owners(), {"1.2.3.4": "new home"})
 
     def test_silence_is_counted_from_the_last_answer(self):
         now = [1000.0]

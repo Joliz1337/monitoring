@@ -73,6 +73,16 @@ def _is_accountable_ipv4(address: str) -> bool:
     return not (parsed.is_loopback or parsed.is_link_local or parsed.is_unspecified)
 
 
+def interface_addresses() -> dict[str, list]:
+    """Адреса по интерфейсам. Адрес с меткой (`eth0:1` — так доп. IP заводят ifupdown и часть
+    хостеров) система отдаёт под именем метки, а карты с таким именем нет: он относится к eth0.
+    Двоеточия в имени самой карты ядро не допускает."""
+    by_interface: dict[str, list] = {}
+    for name, entries in psutil.net_if_addrs().items():
+        by_interface.setdefault(name.partition(":")[0], []).extend(entries)
+    return by_interface
+
+
 class MetricsCollector:
     """Collects current system metrics from host."""
 
@@ -345,7 +355,7 @@ class MetricsCollector:
 
         host_net_stats = read_net_dev()
 
-        addrs = psutil.net_if_addrs()
+        addrs = interface_addresses()
         stats = psutil.net_if_stats()
 
         physical = self.physical_interfaces(host_net_stats)
@@ -433,7 +443,7 @@ class MetricsCollector:
         """
         physical = set(self.physical_interfaces(read_net_dev()))
         addresses: set[str] = set()
-        for iface, entries in psutil.net_if_addrs().items():
+        for iface, entries in interface_addresses().items():
             if iface not in physical:
                 continue
             for entry in entries:

@@ -28,6 +28,7 @@ from app.services import ping_block, ssh_access
 from app.services.blocklist_manager import get_blocklist_manager
 from app.services.fleet_history import FleetPeriod, load_fleet_history
 from app.services.latest_metrics import get_latest_metrics
+from app.services.loss_registry import get_loss_registry
 from app.services.server_card_metrics import card_metrics
 from app.services.server_status import get_offline_threshold, resolve_status
 from app.services.time_sync import get_time_sync_service
@@ -794,6 +795,7 @@ async def delete_server(
     await db.commit()
     get_latest_metrics().forget(server_id)
     get_node_links().forget(server_id)
+    get_loss_registry().forget(server_id)
     # IP удалённой ноды мог уйти хостеру и достаться чужому — из белого списка его убрать сразу
     get_blocklist_manager().request_allowlist_push()
 

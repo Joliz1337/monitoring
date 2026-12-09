@@ -341,6 +341,31 @@ class AccountedAddressesTests(unittest.TestCase):
         self.assertEqual(accounted, ["203.0.113.10", "203.0.113.20"])
 
 
+class LabelledAddressTests(unittest.TestCase):
+    # Адрес с меткой getifaddrs отдаёт под именем метки, а карты «eth0:1» в /proc/net/dev нет
+    ADDRESSES = {
+        "eth0": [SimpleNamespace(family=socket.AF_INET, address="203.0.113.10", netmask="255.255.255.0")],
+        "eth0:1": [SimpleNamespace(family=socket.AF_INET, address="203.0.113.20", netmask="255.255.255.255")],
+    }
+
+    def test_labelled_address_is_reported_on_its_interface(self):
+        with mock.patch("app.services.metrics_collector.read_net_dev", return_value=NET_DEV), \
+                mock.patch("app.services.metrics_collector.psutil.net_if_addrs", return_value=self.ADDRESSES), \
+                mock.patch("app.services.metrics_collector.psutil.net_if_stats", return_value={}):
+            network = bare_collector().get_network_info(None)
+
+        eth0 = next(i for i in network["interfaces"] if i["name"] == "eth0")
+        self.assertEqual([a["address"] for a in eth0["addresses"]], ["203.0.113.10", "203.0.113.20"])
+
+    def test_labelled_address_is_accounted(self):
+        with mock.patch("app.services.metrics_collector.read_net_dev", return_value=NET_DEV), \
+                mock.patch("app.services.metrics_collector.psutil.net_if_addrs", return_value=self.ADDRESSES), \
+                mock.patch.object(MetricsCollector, "_get_bond_slaves", return_value=set()):
+            accounted = bare_collector().accounted_ipv4_addresses()
+
+        self.assertEqual(accounted, ["203.0.113.10", "203.0.113.20"])
+
+
 class CpuRatesTests(unittest.TestCase):
 
     def test_per_cpu_percent_comes_from_the_sample(self):
