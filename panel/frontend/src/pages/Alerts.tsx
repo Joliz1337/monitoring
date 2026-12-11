@@ -1,11 +1,11 @@
-import { useEffect, useState, useCallback, type ChangeEvent } from 'react'
+import { useEffect, useState, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   Bell, Bot, Send, CheckCircle2, XCircle, Loader2,
   ChevronDown, ChevronRight, Trash2, Server, ShieldOff,
   Cpu, MemoryStick, Network, Cable, Power, Activity, Layers,
-  RefreshCw, Clock, X, Radar, ServerCrash,
+  RefreshCw, Clock, X, Radar, ServerCrash, Gauge,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { alertsApi, serversApi, AlertSettingsData, AlertHistoryItem, AlertStatus, Server as ServerType } from '../api/client'
@@ -13,8 +13,24 @@ import { formatBitsPerSec } from '../utils/format'
 import { Tooltip } from '../components/ui/Tooltip'
 import { SecretInput } from '../components/ui/SecretInput'
 import { FAQIcon, type FAQScreen } from '../components/FAQ'
+import LossScopeChoice from '../components/loss/LossScopeChoice'
 
-type TriggerSection = 'offline' | 'cpu' | 'steal' | 'ram' | 'network' | 'load_avg' | 'conntrack' | 'packet_loss' | 'tcp'
+type TriggerSection = 'panel_host' | 'offline' | 'cpu' | 'steal' | 'ram' | 'network' | 'load_avg' | 'conntrack' | 'packet_loss' | 'tcp'
+
+const PANEL_ALERT_TYPES = [
+  'panel_cpu_high', 'panel_cpu_recovered',
+  'panel_ram_high', 'panel_ram_recovered',
+  'panel_disk_high', 'panel_disk_recovered',
+  'panel_isolated', 'panel_reconnected',
+] as const
+
+const BACKEND_QUARANTINE_ALERT_TYPES = [
+  'backend_disabled', 'backend_restored', 'backend_chronic', 'backend_quarantine_paused',
+  'backend_dead', 'backend_alive', 'backend_switched', 'backend_exit_lost',
+] as const
+
+// Подпись этих типов лежит в локали под ключом alerts.type_<тип>
+const KEY_NAMED_ALERT_TYPES = [...BACKEND_QUARANTINE_ALERT_TYPES, ...PANEL_ALERT_TYPES]
 
 export default function Alerts() {
   const { t } = useTranslation()
@@ -93,7 +109,7 @@ export default function Alerts() {
     setTesting(true)
     setTestResult(null)
     try {
-      const res = await alertsApi.testTelegram(settings.telegram_bot_token, settings.telegram_chat_id)
+      const res = await alertsApi.testTelegram(settings.telegram_chat_id)
       setTestResult({ success: res.data.success, message: res.data.error || res.data.message || '' })
     } catch (e: any) {
       setTestResult({ success: false, message: e?.response?.data?.detail || t('alerts.test_request_failed') })
@@ -156,6 +172,8 @@ export default function Alerts() {
       cpu_spike: t('alerts.type_cpu_spike'),
       steal_high: t('alerts.type_steal_high'),
       steal_recovered: t('alerts.type_steal_recovered'),
+      reserve_link: t('alerts.type_reserve_link'),
+      reserve_link_over: t('alerts.type_reserve_link_over'),
       ram_critical: t('alerts.type_ram_critical'),
       ram_spike: t('alerts.type_ram_spike'),
       network_spike: t('alerts.type_network_spike'),
@@ -175,6 +193,7 @@ export default function Alerts() {
       node_update_failed: t('alerts.type_node_update_failed'),
       gre_silent: t('alerts.type_gre_silent'),
       gre_recovered: t('alerts.type_gre_recovered'),
+      ...Object.fromEntries(KEY_NAMED_ALERT_TYPES.map(type => [type, t(`alerts.type_${type}`)])),
     }
     return map[t_] || t_
   }
@@ -214,11 +233,12 @@ export default function Alerts() {
               checked={settings.enabled}
               onChange={v => save({ enabled: v })}
             />
-            <InputRow
+            <SecretRow
               label={t('alerts.bot_token')}
-              value={settings.telegram_bot_token}
-              placeholder="123456:ABC-DEF..."
-              secret
+              saved={!!settings.telegram_bot_token}
+              placeholder={settings.telegram_bot_token ? t('alerts.bot_token_saved') : '123456:ABC-DEF...'}
+              clearLabel={t('alerts.bot_token_clear')}
+              clearConfirm={t('alerts.bot_token_clear_confirm')}
               onSave={v => save({ telegram_bot_token: v })}
             />
             <InputRow
@@ -328,6 +348,22 @@ export default function Alerts() {
       <div className="space-y-3">
         <h2 className="text-sm font-medium text-dark-300 uppercase tracking-wider">{t('alerts.triggers')}</h2>
         <div className="grid grid-cols-[repeat(auto-fill,minmax(400px,1fr))] gap-3">
+
+        {/* Сервер самой панели */}
+        <TriggerBlock
+          title={t('alerts.trigger_panel_host')}
+          icon={<Gauge className="w-4 h-4" />}
+          enabled={settings.panel_host_enabled}
+          onToggle={v => save({ panel_host_enabled: v })}
+          expanded={expanded.has('panel_host')}
+          onExpand={() => toggle('panel_host')}
+        >
+          <p className="text-xs text-dark-500">{t('alerts.panel_host_hint')}</p>
+          <SliderRow label={t('alerts.panel_cpu_threshold')} value={settings.panel_cpu_threshold} min={50} max={100} step={5} format={v => `${v}%`} onSave={v => save({ panel_cpu_threshold: v })} />
+          <SliderRow label={t('alerts.panel_ram_threshold')} value={settings.panel_ram_threshold} min={50} max={100} step={5} format={v => `${v}%`} onSave={v => save({ panel_ram_threshold: v })} />
+          <SliderRow label={t('alerts.panel_disk_threshold')} value={settings.panel_disk_threshold} min={50} max={100} step={5} format={v => `${v}%`} onSave={v => save({ panel_disk_threshold: v })} />
+          <SliderRow label={t('alerts.sustained')} value={settings.panel_host_sustained_seconds} min={60} max={1800} step={60} format={v => `${v / 60} ${t('alerts.minutes_short')}`} onSave={v => save({ panel_host_sustained_seconds: v })} />
+        </TriggerBlock>
 
         {/* Offline */}
         <TriggerBlock
@@ -493,6 +529,13 @@ export default function Alerts() {
           <SliderRow label={t('alerts.sustained')} value={settings.packet_loss_sustained_seconds} min={60} max={1800} step={60} format={v => `${v / 60} ${t('alerts.minutes_short')}`} onSave={v => save({ packet_loss_sustained_seconds: v })} />
           <SliderRow label={t('alerts.packet_loss_calm')} value={settings.packet_loss_calm_seconds} min={300} max={3600} step={300} format={v => `${v / 60} ${t('alerts.minutes_short')}`} onSave={v => save({ packet_loss_calm_seconds: v })} />
           <SliderRow label={t('alerts.packet_loss_reminder')} value={settings.packet_loss_reminder_hours} min={0} max={24} step={6} format={v => v ? `${v} ${t('alerts.hours_short')}` : t('alerts.reminder_off')} onSave={v => save({ packet_loss_reminder_hours: v })} />
+          <LossScopeChoice
+            scope={settings.packet_loss_scope}
+            share={settings.packet_loss_wide_share}
+            onChange={scope => save({ packet_loss_scope: scope })}
+          >
+            <SliderRow label={t('alerts.packet_loss_wide_share')} value={settings.packet_loss_wide_share} min={10} max={100} step={10} format={v => `${v}%`} onSave={v => save({ packet_loss_wide_share: v })} />
+          </LossScopeChoice>
           <TriggerIgnoreList
             ids={settings.packet_loss_excluded_server_ids}
             allServers={allServers}
@@ -622,6 +665,8 @@ export default function Alerts() {
               <option value="cpu_spike">{t('alerts.type_cpu_spike')}</option>
               <option value="steal_high">{t('alerts.type_steal_high')}</option>
               <option value="steal_recovered">{t('alerts.type_steal_recovered')}</option>
+              <option value="reserve_link">{t('alerts.type_reserve_link')}</option>
+              <option value="reserve_link_over">{t('alerts.type_reserve_link_over')}</option>
               <option value="ram_critical">{t('alerts.type_ram_critical')}</option>
               <option value="ram_spike">{t('alerts.type_ram_spike')}</option>
               <option value="network_spike">{t('alerts.type_network_spike')}</option>
@@ -639,6 +684,9 @@ export default function Alerts() {
               <option value="packet_loss">{t('alerts.type_packet_loss')}</option>
               <option value="packet_loss_recovery">{t('alerts.type_packet_loss_recovery')}</option>
               <option value="node_update_failed">{t('alerts.type_node_update_failed')}</option>
+              {KEY_NAMED_ALERT_TYPES.map(type => (
+                <option key={type} value={type}>{t(`alerts.type_${type}`)}</option>
+              ))}
             </select>
             <button
               onClick={handleClearHistory}
@@ -677,8 +725,17 @@ export default function Alerts() {
                     <span className="text-xs font-medium text-dark-300">{alertTypeLabel(item.alert_type)}</span>
                     <span className="text-xs text-dark-500">|</span>
                     <span className="text-xs text-dark-400 flex items-center gap-1">
-                      <Server className="w-3.5 h-3.5" />
-                      {item.server_name}
+                      {item.server_id === null ? (
+                        <>
+                          <Gauge className="w-3.5 h-3.5" />
+                          {t('alerts.panel_server')}
+                        </>
+                      ) : (
+                        <>
+                          <Server className="w-3.5 h-3.5" />
+                          {item.server_name}
+                        </>
+                      )}
                     </span>
                     {item.notified && (
                       <span className="text-xs text-accent-500">TG</span>
@@ -982,29 +1039,73 @@ function TriggerIgnoreList({ ids, allServers, onSave, t }: {
   )
 }
 
-function InputRow({ label, value, placeholder, secret, onSave }: {
+const ROW_INPUT_CLASS = `w-full bg-dark-800 border border-dark-700 rounded-lg px-3 py-2 text-sm text-dark-200
+                placeholder-dark-600 focus:border-accent-500/50 focus:outline-none transition`
+
+function InputRow({ label, value, placeholder, onSave }: {
   label: string
   value: string
   placeholder?: string
-  secret?: boolean
   onSave: (v: string) => void
 }) {
   const [local, setLocal] = useState(value)
   useEffect(() => setLocal(value), [value])
 
-  const inputProps = {
-    value: local,
-    placeholder,
-    onChange: (e: ChangeEvent<HTMLInputElement>) => setLocal(e.target.value),
-    onBlur: () => { if (local !== value) onSave(local) },
-    className: `w-full bg-dark-800 border border-dark-700 rounded-lg px-3 py-2 text-sm text-dark-200
-                placeholder-dark-600 focus:border-accent-500/50 focus:outline-none transition`,
+  return (
+    <div className="space-y-1">
+      <label className="text-sm text-dark-300">{label}</label>
+      <input
+        type="text"
+        value={local}
+        placeholder={placeholder}
+        onChange={e => setLocal(e.target.value)}
+        onBlur={() => { if (local !== value) onSave(local) }}
+        className={ROW_INPUT_CLASS}
+      />
+    </div>
+  )
+}
+
+// Сохранённый секрет панель не отдаёт, поэтому поле всегда пустое: непустой ввод
+// заменяет секрет, крестик его стирает
+function SecretRow({ label, saved, placeholder, clearLabel, clearConfirm, onSave }: {
+  label: string
+  saved: boolean
+  placeholder: string
+  clearLabel: string
+  clearConfirm: string
+  onSave: (v: string) => void
+}) {
+  const [draft, setDraft] = useState('')
+
+  const replace = () => {
+    if (!draft) return
+    onSave(draft)
+    setDraft('')
   }
 
   return (
     <div className="space-y-1">
       <label className="text-sm text-dark-300">{label}</label>
-      {secret ? <SecretInput {...inputProps} /> : <input type="text" {...inputProps} />}
+      <div className="flex items-center gap-2">
+        <SecretInput
+          value={draft}
+          placeholder={placeholder}
+          onChange={e => setDraft(e.target.value)}
+          onBlur={replace}
+          className={ROW_INPUT_CLASS}
+        />
+        {saved && (
+          <Tooltip label={clearLabel}>
+            <button
+              onClick={() => { if (confirm(clearConfirm)) onSave('') }}
+              className="text-dark-500 hover:text-red-400 transition"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </Tooltip>
+        )}
+      </div>
     </div>
   )
 }

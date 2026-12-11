@@ -10,14 +10,15 @@ import time
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
-from sqlalchemy import select, and_, delete
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import select, and_, delete, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import verify_auth
 from app.database import get_db
-from app.models import BlocklistRule, BlocklistSource, Server
+from app.models import AllowlistSource, BlocklistRule, BlocklistSource, Server
 from app.services import ping_block
+from app.services.allowlist_sources import get_allowlist_sources
 from app.services.blocklist_manager import get_blocklist_manager
 from app.services.net_utils import is_public_range
 from app.services.ping_block import PingBlockMode, PingBlockScope
@@ -31,9 +32,8 @@ router = APIRouter(prefix="/blocklist", tags=["blocklist"])
 
 
 # Per-(server_id, direction) кэш для GET /blocklist/server/{id}.
-# При 100 серверах фронт открывает страницу и шлёт 200 параллельных запросов
-# (in+out на каждый сервер) — кэш с per-key lock защищает БД от лавины и
-# сериализует дублирующие запросы к одному ключу.
+# Страница запрашивает правила при каждом раскрытии карточки сервера (in+out) —
+# кэш с per-key lock сериализует дублирующие запросы к одному ключу.
 SERVER_RULES_CACHE_TTL_SEC = 15.0
 
 _server_rules_cache: dict[tuple[int, str], tuple[float, dict]] = {}
@@ -314,8 +314,10 @@ async def manager_sync_single(server_id: int):
 async def _build_server_rules_payload(
     db: AsyncSession, server_id: int, direction: str
 ) -> dict:
-    result = await db.execute(select(Server).where(Server.id == server_id))
-    if not result.scalar_one_or_none():
+    # Страница запрашивает это по два раза на каждую раскрытую карточку: строка сервера
+    # с метриками и все глобальные правила ради одного числа здесь не нужны
+    result = await db.execute(select(Server.id).where(Server.id == server_id))
+    if result.scalar_one_or_none() is None:
         raise HTTPException(status_code=404, detail="Server not found")
 
     result = await db.execute(
@@ -329,14 +331,14 @@ async def _build_server_rules_payload(
     rules = result.scalars().all()
 
     global_result = await db.execute(
-        select(BlocklistRule).where(
+        select(func.count()).select_from(BlocklistRule).where(
             and_(
                 BlocklistRule.server_id.is_(None),
                 BlocklistRule.direction == direction
             )
         )
     )
-    global_count = len(global_result.scalars().all())
+    global_count = global_result.scalar_one()
 
     return {
         "server_id": server_id,
@@ -385,6 +387,29 @@ async def get_server_rules(
             payload,
         )
         return payload
+
+
+@router.get("/servers/summary")
+async def get_servers_rules_summary(
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(verify_auth)
+):
+    """Счётчики правил по всем серверам сразу: страница показывает их на закрытых
+    карточках, а сами списки запрашивает только у раскрытой."""
+    result = await db.execute(
+        select(BlocklistRule.server_id, BlocklistRule.direction, func.count())
+        .where(BlocklistRule.direction.in_(("in", "out")))
+        .group_by(BlocklistRule.server_id, BlocklistRule.direction)
+    )
+    global_counts = {"in": 0, "out": 0}
+    servers: dict[int, dict[str, int]] = {}
+    for server_id, direction, count in result.all():
+        if server_id is None:
+            global_counts[direction] = count
+        else:
+            servers.setdefault(server_id, {"in": 0, "out": 0})[direction] = count
+    # Серверов без собственных правил в ответе нет — на парке в тысячи нод их большинство
+    return {"global": global_counts, "servers": servers}
 
 
 @router.post("/server/{server_id}")
@@ -698,6 +723,125 @@ async def refresh_all_sources(
 
 
 # === Settings ===
+
+# === Белый список: списки по URL ===
+
+class AddAllowSourceRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    url: str = Field(..., min_length=1, max_length=500)
+
+    @field_validator("url")
+    @classmethod
+    def _http_url(cls, value: str) -> str:
+        value = value.strip()
+        if not value.startswith(("http://", "https://")):
+            raise ValueError("url must start with http:// or https://")
+        return value
+
+
+class UpdateAllowSourceRequest(BaseModel):
+    enabled: Optional[bool] = None
+    name: Optional[str] = Field(None, min_length=1, max_length=100)
+
+
+def _allow_source_to_dict(source: AllowlistSource) -> dict:
+    return {
+        "id": source.id,
+        "name": source.name,
+        "url": source.url,
+        "enabled": source.enabled,
+        "ip_count": source.ip_count,
+        "last_updated": source.last_updated.isoformat() if source.last_updated else None,
+        "error_message": source.error_message,
+    }
+
+
+async def _list_allow_sources(db: AsyncSession) -> list[dict]:
+    rows = (await db.execute(select(AllowlistSource).order_by(AllowlistSource.name))).scalars().all()
+    return [_allow_source_to_dict(source) for source in rows]
+
+
+async def _get_allow_source(db: AsyncSession, source_id: int) -> AllowlistSource:
+    source = (await db.execute(
+        select(AllowlistSource).where(AllowlistSource.id == source_id)
+    )).scalar_one_or_none()
+    if not source:
+        raise HTTPException(status_code=404, detail="Source not found")
+    return source
+
+
+@router.get("/allow-sources")
+async def get_allow_sources(db: AsyncSession = Depends(get_db), _: dict = Depends(verify_auth)):
+    return {"sources": await _list_allow_sources(db)}
+
+
+@router.post("/allow-sources")
+async def add_allow_source(
+    payload: AddAllowSourceRequest,
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(verify_auth)
+):
+    """Добавить список по URL и сразу скачать его: в ответе уже число адресов
+    или причина, по которой список не разобрался."""
+    exists = (await db.execute(
+        select(AllowlistSource.id).where(AllowlistSource.url == payload.url)
+    )).scalar_one_or_none()
+    if exists:
+        raise HTTPException(status_code=400, detail="Source with this URL already exists")
+    source = AllowlistSource(name=payload.name, url=payload.url, enabled=True)
+    db.add(source)
+    await db.commit()
+
+    await get_allowlist_sources().collect()
+    await db.refresh(source)
+    get_blocklist_manager().request_allowlist_push()
+    return {"success": True, "source": _allow_source_to_dict(source)}
+
+
+@router.put("/allow-sources/{source_id}")
+async def update_allow_source(
+    source_id: int,
+    payload: UpdateAllowSourceRequest,
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(verify_auth)
+):
+    source = await _get_allow_source(db, source_id)
+    toggled = payload.enabled is not None and payload.enabled != source.enabled
+    if payload.enabled is not None:
+        source.enabled = payload.enabled
+    if payload.name is not None:
+        source.name = payload.name
+    await db.commit()
+    if toggled:
+        # Включённый список скачивается сразу — в ответе уже итог
+        if payload.enabled:
+            await get_allowlist_sources().collect()
+        get_blocklist_manager().request_allowlist_push()
+    await db.refresh(source)
+    return {"success": True, "source": _allow_source_to_dict(source)}
+
+
+@router.delete("/allow-sources/{source_id}")
+async def delete_allow_source(
+    source_id: int,
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(verify_auth)
+):
+    await db.delete(await _get_allow_source(db, source_id))
+    await db.commit()
+    get_blocklist_manager().request_allowlist_push()
+    return {"success": True}
+
+
+@router.post("/allow-sources/refresh")
+async def refresh_allow_sources(db: AsyncSession = Depends(get_db), _: dict = Depends(verify_auth)):
+    """Скачать все списки заново, не дожидаясь часового срока."""
+    sources = get_allowlist_sources()
+    sources.expire()
+    await sources.collect()
+    get_blocklist_manager().request_allowlist_push()
+    return {"success": True, "sources": await _list_allow_sources(db)}
+
 
 class PingBlockScopeRequest(BaseModel):
     mode: PingBlockMode

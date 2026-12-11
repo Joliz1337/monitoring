@@ -7,10 +7,11 @@ from pydantic import BaseModel
 from typing import Optional
 
 
-from app.database import get_db
+from app.database import SECRET_SETTING_KEYS, get_db
 from app.models import PanelSettings
 from app.auth import verify_auth
 from app.services import update_channel
+from app.services.node_link import RESERVE_LINK_SETTING, get_node_links
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
@@ -21,6 +22,9 @@ CPU_AFFINITY_KEY = "cpu_affinity_enabled"
 RESERVED_PORTS_KEY = "reserved_ports_global"
 # Графики истории: режим по умолчанию (smooth — сглаженные, raw — как есть),
 # полоса пиков и переопределения по метрикам ("cpu:raw,network:smooth")
+# Ключи с таким началом — внутреннее состояние сервисов, а не настройки: таблица та же,
+# но интерфейсу они не отдаются (список настроек он читает при загрузке страниц) и из него не меняются
+STATE_KEY_PREFIX = "state."
 CHART_MODE_KEY = "chart_mode"
 CHART_MODES = {"smooth", "raw"}
 # Живые показатели на дашборде и в шапке сервера: instant — последняя секунда,
@@ -58,6 +62,9 @@ DEFAULT_SETTINGS = {
     "chart_peaks": "true",
     "chart_mode_overrides": "",
     LIVE_VALUES_KEY: "instant",
+    # Связь с нодой через её запасной адрес, пока основной молчит. Выключено по
+    # умолчанию: панель начинает ходить на адреса, которых оператор в URL не вписывал.
+    RESERVE_LINK_SETTING: "false",
 }
 
 
@@ -99,7 +106,14 @@ async def get_all_settings(
     db: AsyncSession = Depends(get_db),
     _: dict = Depends(verify_auth)
 ):
-    result = await db.execute(select(PanelSettings))
+    # Секретные ключи (токен Cloudflare) живут в той же таблице, но наружу
+    # отдаются только своими эндпоинтами и в маске
+    result = await db.execute(
+        select(PanelSettings).where(
+            PanelSettings.key.notin_(SECRET_SETTING_KEYS),
+            PanelSettings.key.not_like(f"{STATE_KEY_PREFIX}%"),
+        )
+    )
     db_settings = {s.key: s.value for s in result.scalars().all()}
     
     settings = {**DEFAULT_SETTINGS, **db_settings}
@@ -113,6 +127,11 @@ async def update_setting(
     db: AsyncSession = Depends(get_db),
     _: dict = Depends(verify_auth)
 ):
+    if key in SECRET_SETTING_KEYS:
+        raise HTTPException(status_code=400, detail="This setting is changed through its own endpoint")
+    if key.startswith(STATE_KEY_PREFIX):
+        raise HTTPException(status_code=400, detail="Service state is not a setting")
+
     if key == "update_branch" and data.value not in update_channel.ALLOWED_BRANCHES:
         raise HTTPException(status_code=400, detail="Invalid update branch")
 
@@ -134,6 +153,11 @@ async def update_setting(
     if key == CPU_AFFINITY_KEY:
         from app.services.cpu_affinity_sync import push_to_all_nodes
         asyncio.ensure_future(push_to_all_nodes(data.value.lower() == "true"))
+
+    if key == RESERVE_LINK_SETTING:
+        # Сборщик перечитывает настройки раз в полминуты; выключение должно
+        # вернуть связь на адреса из URL сразу
+        get_node_links().set_enabled(data.value == "true")
 
     return {"success": True, "key": key, "value": data.value}
 

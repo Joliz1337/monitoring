@@ -16,7 +16,6 @@ from typing import Callable, Mapping, Optional
 
 import httpx
 from sqlalchemy import Select, select
-from sqlalchemy.orm import defer
 
 from app.database import async_session
 from app.models import HAProxyConfigProfile, Server
@@ -51,7 +50,7 @@ PUSH_TIMEOUT_SEC = 10.0
 # Рукопожатие SOCKS5-прокси httpx-таймаутами не покрыто и способно повиснуть навсегда
 PUSH_HARD_TIMEOUT_SEC = 15.0
 NODE_MAX_ITEMS = 4096
-# Карта «адрес → сервер» разбирает last_metrics всего парка — раз в цикл это дорого
+# Карта «адрес → сервер» обходит интерфейсы всего парка — раз в цикл это дорого
 OWNERS_CACHE_SECONDS = 60
 # Подставные выходные адреса: имена копий _oN зависят только от их числа, а не от
 # самих адресов, поэтому релеи с одинаковым числом выходных IP считаются один раз
@@ -65,12 +64,8 @@ ShapeKey = tuple[str, int]
 
 
 def relay_select() -> Select:
-    """Релеи профилей без last_metrics: метрики нужны коллектору, а здесь каждые
-    10 секунд они тянули бы из базы десятки килобайт на сервер впустую."""
-    return (
-        select(Server)
-        .options(defer(Server.last_metrics))
-        .where(Server.is_active == True, Server.active_haproxy_profile_id.isnot(None))  # noqa: E712
+    return select(Server).where(
+        Server.is_active == True, Server.active_haproxy_profile_id.isnot(None)  # noqa: E712
     )
 
 

@@ -21,7 +21,7 @@ Plus default policies for incoming and outgoing traffic.
 
 ## Lockout protection
 
-The panel won't let you cut yourself off from a node: a new profile already contains a rule for port 9100, the interface warns if you remove it, and the node itself refuses such a profile — only an explicit confirmation overrides that. SSH access is your responsibility: add a rule for your own port yourself.
+The panel won't let you cut yourself off from a node: a new profile already contains a rule for port 9100, the interface warns if you remove it, and the node itself refuses such a profile — only the “Принудительно” checkbox overrides that. It is saved in the profile and applies to every rollout, automatic ones included: after a rule edit, a server binding, or a server coming back online. SSH access is your responsibility: add a rule for your own port yourself.
 
 ## Good to know
 
@@ -29,3 +29,4 @@ The panel won't let you cut yourself off from a node: a new profile already cont
 - Drift is tracked by a checksum of the rules, so manual edits on a node show up as out of sync. Comments are excluded from it — UFW doesn't store them.
 - Unbinding a server does **not** roll rules back: the firewall stays in its last applied state.
 - The address blocklist works on top of these rules through a separate mechanism and is untouched by profiles.
+- “Синхронизировать все” runs in the background: the button shows how many servers are done. You can close the page — the rollout keeps going, and the counter is back when you return.

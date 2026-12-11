@@ -22,7 +22,8 @@ VALID_ALGORITHMS = (
 DYNAMIC_ALGORITHMS = frozenset({"roundrobin", "leastconn", "random"})
 
 LOAD_WEIGHTS_MARKER = "# load-weights"
-_LOAD_WEIGHTS_LINE = re.compile(rf"^\s*{LOAD_WEIGHTS_MARKER}\s*$", re.MULTILINE)
+LOAD_WEIGHTS_EQUAL = "equal"
+_LOAD_WEIGHTS_LINE = re.compile(rf"^\s*{LOAD_WEIGHTS_MARKER}( {LOAD_WEIGHTS_EQUAL})?\s*$", re.MULTILINE)
 
 # Символы, которые HAProxy допускает в имени сервера; пробел разорвал бы строку `server`
 _SERVER_NAME = re.compile(r"^[a-zA-Z0-9_.:-]+$")
@@ -233,6 +234,8 @@ class BalancerOptions:
     timeout_queue: Optional[str] = None
 
     load_weights: bool = False
+    # Доля новых клиентов у серверов одна, канал — только потолок, а не мера доли
+    load_weights_equal: bool = False
 
 
 @dataclass
@@ -291,8 +294,8 @@ defaults
     timeout server-fin 5s
     option dontlognull
     option redispatch
+    option contstats
     option tcp-smart-accept
-    option tcp-smart-connect
     option splice-request
     option splice-response
     option clitcpka
@@ -434,7 +437,8 @@ frontend {frontend_name}
             lines.append(f"    balance {alg}")
 
         if opts.load_weights:
-            lines.append(f"    {LOAD_WEIGHTS_MARKER}")
+            equal = f" {LOAD_WEIGHTS_EQUAL}" if opts.load_weights_equal else ""
+            lines.append(f"    {LOAD_WEIGHTS_MARKER}{equal}")
 
         if opts.hash_type and alg in ("source", "uri", "url_param", "hdr"):
             lines.append(f"    hash-type {opts.hash_type}")
@@ -569,7 +573,7 @@ backend {backend_name}
     def replace_rule_in_config(self, config: str, old_rule: HAProxyRule, new_rule: HAProxyRule,
                                old_options: ProfileOptions, new_options: ProfileOptions) -> str:
         """Секция, чей шаблон не изменился, остаётся байт-в-байт; изменившаяся
-        собирается заново, и свои строки из неё (например `no option tcp-smart-connect`
+        собирается заново, и свои строки из неё (например `timeout server 2h`
         поверх defaults) переезжают в новую."""
         lines = config.split("\n")
         spans = self._rule_spans(lines, old_rule)
@@ -712,7 +716,9 @@ backend {backend_name}
             opts.algorithm = bal_m.group(1)
             opts.algorithm_param = bal_m.group(2)
 
-        opts.load_weights = bool(_LOAD_WEIGHTS_LINE.search(block))
+        marker = _LOAD_WEIGHTS_LINE.search(block)
+        opts.load_weights = marker is not None
+        opts.load_weights_equal = bool(marker and marker.group(1))
 
         ht_m = re.search(r'hash-type\s+(\S+)', block)
         if ht_m:

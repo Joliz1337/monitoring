@@ -16,6 +16,7 @@ from app.models import (
     Server, HAProxyConfigProfile, HAProxySyncLog, ServerCache, MetricsSnapshot, PanelSettings,
 )
 from app.auth import verify_auth
+from app.routers.rollouts import profile_rollout_state, start_profile_rollout
 from app.services.haproxy_addresses import MAX_ADDRESSES, InvalidAddressError, ServerAddresses, dump_ips, normalize_ips
 from app.services.haproxy_profile_sync import (
     check_addresses_on_node,
@@ -40,12 +41,17 @@ from app.services.haproxy_config import (
 from app.services.haproxy_load_weights import nic_speed_mbps
 from app.services.haproxy_load_weights_runner import get_load_weights_runner
 from app.services.haproxy_validator import validate_config
+from app.services.latest_metrics import get_latest_metrics
+from app.services.node_ips import nat_public_addresses
+from app.services.profile_rollouts import NO_PROGRESS, RolloutProgress
 from app.services.reserved_ports_sync import _version_tuple
 from app.services.server_ip_owners import load_ip_owners
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/haproxy-profiles", tags=["haproxy-profiles"])
+
+ROLLOUT_KIND = "haproxy"
 
 # Нода младше разбирает только `bind *:PORT` — порт правила с адресом читался бы нулём
 MIN_NODE_VERSION_HAPROXY_ADDRESSES = "10.31.0"
@@ -112,6 +118,7 @@ class BalancerOptionsData(BaseModel):
     fullconn: Optional[int] = None
     timeout_queue: Optional[str] = None
     load_weights: bool = False
+    load_weights_equal: bool = False
 
 
 class ServerAddressesUpdate(BaseModel):
@@ -179,11 +186,10 @@ async def get_server_cores(
         return {}
 
     # Все серверы панели (backend-адреса могут указывать на любой сервер)
-    result = await db.execute(select(Server))
-    servers = list(result.scalars().all())
+    result = await db.execute(select(Server.id, Server.url))
+    servers = result.all()
     # Дальше только DNS-резолвы — освобождаем коннект пула, чтобы не держать его
-    # на всё время (возможно медленных) lookup'ов; expire_on_commit=False оставляет
-    # объекты servers доступными.
+    # на всё время (возможно медленных) lookup'ов.
     await db.commit()
     if not servers:
         return {}
@@ -212,18 +218,20 @@ async def get_server_cores(
                 return None
 
     # Хосты нод с известным числом ядер
+    latest = get_latest_metrics()
     node_hosts: list[tuple[str, int]] = []
-    for s in servers:
+    for server_id, url in servers:
         cores_val = None
-        if s.last_metrics:
+        metrics = latest.get(server_id)
+        if metrics:
             try:
-                cores_val = json.loads(s.last_metrics).get("cpu", {}).get("cores_logical")
-            except (json.JSONDecodeError, AttributeError):
+                cores_val = metrics.get("cpu", {}).get("cores_logical")
+            except AttributeError:
                 pass
         if not cores_val or cores_val <= 0:
             continue
         try:
-            host = urlparse(s.url).hostname or ""
+            host = urlparse(url).hostname or ""
         except Exception:
             continue
         if host:
@@ -255,10 +263,10 @@ async def get_available_servers(db: AsyncSession = Depends(get_db), _=Depends(ve
             Server.haproxy_sync_status,
             Server.folder,
             Server.link_capacity_mbit,
-            Server.last_metrics,
         )
         .order_by(Server.name)
     )
+    latest = get_latest_metrics()
     return [
         {
             "id": row[0],
@@ -268,7 +276,7 @@ async def get_available_servers(db: AsyncSession = Depends(get_db), _=Depends(ve
             "sync_status": row[4],
             "folder": row[5],
             "link_capacity_mbit": row[6],
-            "nic_speed_mbps": nic_speed_mbps(row[7]),
+            "nic_speed_mbps": nic_speed_mbps(latest.get(row[0])),
         }
         for row in result.fetchall()
     ]
@@ -627,17 +635,18 @@ async def update_server_addresses(
 
 # ==================== Sync ====================
 
-@router.post("/{profile_id}/sync")
+@router.post("/{profile_id}/sync", status_code=202)
 async def sync_all(profile_id: int, db: AsyncSession = Depends(get_db), _=Depends(verify_auth)):
-    profile = await _get_profile(profile_id, db)
-    results = await sync_profile_to_servers(profile, db)
+    """Запускает раскатку фоновым заданием и сразу отдаёт его состояние; ход — GET того же пути."""
+    await _get_profile(profile_id, db)
+    return start_profile_rollout(
+        ROLLOUT_KIND, profile_id, lambda progress: _roll_out_profile(profile_id, progress),
+    )
 
-    return {
-        "results": [
-            {"server_id": r.server_id, "server_name": r.server_name, "success": r.success, "message": r.message, "status": r.status}
-            for r in results
-        ]
-    }
+
+@router.get("/{profile_id}/sync")
+async def sync_state(profile_id: int, _=Depends(verify_auth)):
+    return profile_rollout_state(ROLLOUT_KIND, profile_id)
 
 
 @router.post("/{profile_id}/sync/{server_id}")
@@ -739,18 +748,21 @@ async def update_options(
     return {"success": True, "options": options.to_dict(), "config_content": profile.config_content}
 
 
+async def _roll_out_profile(profile_id: int, progress: RolloutProgress = NO_PROGRESS) -> None:
+    """Раскатка в собственной сессии БД: сессия запроса, запустившего её, к этому
+    времени уже закрыта."""
+    async with async_session_maker() as db:
+        profile = await db.get(HAProxyConfigProfile, profile_id)
+        if profile:
+            await sync_profile_to_servers(profile, db, progress=progress)
+
+
 async def _bg_sync_profile(profile_id: int):
     """Фоновая синхронизация профиля на все привязанные серверы."""
-    async with async_session_maker() as db:
-        try:
-            result = await db.execute(
-                select(HAProxyConfigProfile).where(HAProxyConfigProfile.id == profile_id)
-            )
-            profile = result.scalar_one_or_none()
-            if profile:
-                await sync_profile_to_servers(profile, db)
-        except Exception as e:
-            logger.error("Background sync failed for profile %s: %s", profile_id, e)
+    try:
+        await _roll_out_profile(profile_id)
+    except Exception as e:
+        logger.error("Background sync failed for profile %s: %s", profile_id, e)
 
 
 async def _bg_sync_server_start(profile_id: int, server_id: int):
@@ -804,6 +816,7 @@ def _serialize_balancer_options(opts: BalancerOptions) -> dict:
         "allbackups": opts.allbackups,
         "fullconn": opts.fullconn, "timeout_queue": opts.timeout_queue,
         "load_weights": opts.load_weights,
+        "load_weights_equal": opts.load_weights_equal,
     }
 
 
@@ -940,7 +953,9 @@ async def get_servers_status(profile_id: int, db: AsyncSession = Depends(get_db)
     await _get_profile(profile_id, db)
 
     result = await db.execute(
-        select(Server).where(Server.active_haproxy_profile_id == profile_id).order_by(Server.name)
+        select(Server)
+        .where(Server.active_haproxy_profile_id == profile_id)
+        .order_by(Server.name)
     )
     servers = list(result.scalars().all())
     if not servers:
@@ -979,15 +994,16 @@ async def get_servers_status(profile_id: int, db: AsyncSession = Depends(get_db)
     )
     snap_map = {snap.server_id: snap for snap in snap_result.scalars().all()}
 
+    latest = get_latest_metrics()
     items = []
     for s in servers:
         metrics = None
         haproxy_running = None
 
         snap = snap_map.get(s.id)
-        if s.last_metrics:
+        m = latest.get(s.id)
+        if m:
             try:
-                m = json.loads(s.last_metrics)
                 cpu_data = m.get("cpu", {})
                 mem_data = m.get("memory", {}).get("ram", {})
                 metrics = {
@@ -998,7 +1014,7 @@ async def get_servers_status(profile_id: int, db: AsyncSession = Depends(get_db)
                     "la1": cpu_data.get("load_avg_1"),
                     "cores": cpu_data.get("cores_logical"),
                 }
-            except (json.JSONDecodeError, AttributeError):
+            except AttributeError:
                 pass
 
         cache = cache_map.get(s.id)
@@ -1023,6 +1039,7 @@ async def get_servers_status(profile_id: int, db: AsyncSession = Depends(get_db)
             "metrics": metrics,
             "listen_ips": list(addresses.listen),
             "source_ips": list(addresses.source),
+            "public_addresses": nat_public_addresses(m),
             "addresses_supported": _addresses_supported(s),
             "addresses_min_node_version": MIN_NODE_VERSION_HAPROXY_ADDRESSES,
         })

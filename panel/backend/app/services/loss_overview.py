@@ -16,12 +16,17 @@ import httpx
 from app.models import Server
 from app.services.http_client import get_node_client, node_auth_headers
 from app.services.loss_alerts import Episode
-from app.services.loss_registry import TOTAL_LOSS_PCT, RelaySnapshot, TargetMode, TargetRules
+from app.services.loss_registry import NO_REPLY_LOSS_PCT, TOTAL_LOSS_PCT, RelaySnapshot, TargetMode, TargetRules
 from app.services.node_capabilities import learn_from_denial, server_allows_path
 
 logger = logging.getLogger(__name__)
 
 CHECK_PATH = "/api/loss-probe/check"
+WAYS_PATH = "/api/loss-probe/ways"
+ALL_WAYS_PATH = "/api/loss-probe/ways/all"
+# Подсказка открывается по наведению: дольше ждать ноду незачем
+WAYS_TIMEOUT_SEC = 5.0
+WAY_FIELDS = ("local_ip", "used", "loss_pct", "rtt_ms", "samples", "answers", "span_sec", "active")
 CHECK_CONCURRENCY = 20
 # Серия на ноде — пара секунд; запас на медленный канал до ноды
 CHECK_TIMEOUT_SEC = 15.0
@@ -64,6 +69,7 @@ def build_overview(snapshots: list[RelaySnapshot], owners: dict[str, str],
                 "loss_pct": reading.loss_pct,
                 "rtt_ms": reading.rtt_ms,
                 "samples": reading.samples,
+                "answers": reading.answers,
             })
     for key, entry in targets.items():
         entry["relays"].sort(key=lambda relay: (-relay["loss_pct"], relay["name"]))
@@ -112,18 +118,18 @@ def format_endpoint(ip: str, port: Optional[int]) -> str:
     return f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
 
 
-async def check_from_servers(servers: list[Server], ip: str, port: int) -> list[dict]:
+async def check_from_servers(servers: list[Server], ip: str, port: int, client_probe: bool = False) -> list[dict]:
     semaphore = asyncio.Semaphore(CHECK_CONCURRENCY)
 
     async def guarded(server: Server) -> dict:
         async with semaphore:
-            return await _check_one(server, ip, port)
+            return await _check_one(server, ip, port, client_probe)
 
     results = await asyncio.gather(*(guarded(server) for server in servers))
     return sorted(results, key=lambda r: (r["status"] != CheckStatus.OK, -(r.get("loss_pct") or 0), r["name"]))
 
 
-async def _check_one(server: Server, ip: str, port: int) -> dict:
+async def _check_one(server: Server, ip: str, port: int, client_probe: bool) -> dict:
     result = {"server_id": server.id, "name": server.name}
     allowed, _, _ = server_allows_path(server, CHECK_PATH, "POST")
     if not allowed:
@@ -132,7 +138,7 @@ async def _check_one(server: Server, ip: str, port: int) -> dict:
         response = await get_node_client(server).post(
             f"{server.url}{CHECK_PATH}",
             headers=node_auth_headers(server),
-            json={"ip": ip, "port": port},
+            json={"ip": ip, "port": port, **({"client_probe": True} if client_probe else {})},
             timeout=CHECK_TIMEOUT_SEC,
         )
     except httpx.HTTPError as exc:
@@ -146,13 +152,76 @@ async def _check_one(server: Server, ip: str, port: int) -> dict:
     body = _json_or_none(response)
     if response.status_code != 200 or not isinstance(body, dict):
         return {**result, "status": CheckStatus.UNREACHABLE}
+    answers = body.get("answers") if isinstance(body.get("answers"), bool) else None
     return {
         **result,
         "status": CheckStatus.OK,
-        "loss_pct": body.get("loss_pct"),
+        # Как в реестре замеров: сервер, молчащий на проверку «как клиент», не работает целиком
+        "loss_pct": NO_REPLY_LOSS_PCT if answers is False else body.get("loss_pct"),
+        "answers": answers,
         "rtt_ms": body.get("rtt_ms"),
         "samples": body.get("samples"),
     }
+
+
+async def _read_ways(server: Server, path: str, params: Optional[dict]) -> tuple[CheckStatus, Optional[dict]]:
+    """Ответ ноды на запрос разбивки по её адресам: статус и тело, если оно пришло словарём.
+    Нода читает уже набранные окна и по этому запросу никуда не подключается."""
+    allowed, _, _ = server_allows_path(server, path, "GET")
+    if not allowed:
+        return CheckStatus.DENIED, None
+    try:
+        response = await get_node_client(server).get(
+            f"{server.url}{path}", headers=node_auth_headers(server), params=params, timeout=WAYS_TIMEOUT_SEC,
+        )
+    except httpx.HTTPError as exc:
+        logger.info("loss_ways_unreachable server_id=%s error=%s", server.id, exc)
+        return CheckStatus.UNREACHABLE, None
+    if response.status_code == 404:
+        return CheckStatus.UNSUPPORTED, None
+    if response.status_code == 403:
+        await learn_from_denial(server.id, response.status_code, _json_or_none(response))
+        return CheckStatus.DENIED, None
+    body = _json_or_none(response)
+    if response.status_code != 200 or not isinstance(body, dict):
+        return CheckStatus.UNREACHABLE, None
+    return CheckStatus.OK, body
+
+
+def _way_rows(ways: object) -> Optional[list[dict]]:
+    """Строки путей из ответа ноды, только известные поля; None — на месте списка что-то другое."""
+    if not isinstance(ways, list):
+        return None
+    rows = [{field: way.get(field) for field in WAY_FIELDS} for way in ways if isinstance(way, dict)]
+    for row in rows:
+        # Нода старой версии флага не присылает
+        row["active"] = row["active"] is True
+    return rows
+
+
+async def ways_from_server(server: Server, ip: str, port: int) -> dict:
+    """Потери и ответ сервера с каждого своего адреса релея — как их видит сама нода."""
+    status, body = await _read_ways(server, WAYS_PATH, {"ip": ip, "port": port})
+    ways = _way_rows(body.get("ways")) if body is not None else None
+    if status is CheckStatus.OK and ways is None:
+        status = CheckStatus.UNREACHABLE
+    return {"status": status, "ways": ways or []}
+
+
+async def all_ways_from_server(server: Server) -> dict:
+    """То же по всем адресам назначения релея одним запросом — странице HAProxy, которая отмечает
+    по ним строки бэкендов. Ключ — адрес, как его печатает статистика HAProxy (IPv6 в скобках)."""
+    status, body = await _read_ways(server, ALL_WAYS_PATH, None)
+    entries = body.get("targets") if body is not None else None
+    if status is CheckStatus.OK and not isinstance(entries, list):
+        status = CheckStatus.UNREACHABLE
+    targets = []
+    for entry in entries if isinstance(entries, list) else []:
+        ways = _way_rows(entry.get("ways")) if isinstance(entry, dict) else None
+        if ways is None or not isinstance(entry.get("ip"), str) or not isinstance(entry.get("port"), int):
+            continue
+        targets.append({"target": format_endpoint(entry["ip"], entry["port"]), "ways": ways})
+    return {"status": status, "targets": targets}
 
 
 def _json_or_none(response: httpx.Response) -> Optional[object]:

@@ -28,6 +28,13 @@
 # its last address away brings it down again (LINK=down). Rollback returns the
 # link to the state it had before the transaction.
 #
+# A cloud attaches such a NIC to a running VM on a hot-plug slot (enp6s0). After a
+# power cycle the hypervisor assembles the VM anew and the same NIC comes back as
+# enp2s0, while the lists still name enp6s0: nothing would bring it up. nics.list
+# keeps the MAC of every real NIC the lists name; a listed NIC that is gone is
+# looked up by that MAC and the lists are rewritten to its new name (after boot
+# and in the agent self-heal).
+#
 # Verbs:
 #   detect <iface>             backend facts (netplan/networkd/NetworkManager/ifupdown)
 #   apply                      plan on stdin (KEY=value lines)
@@ -35,10 +42,12 @@
 #   rollback <tx>              manual rollback of a pending transaction
 #   rollback-unconfirmed <tx>  timer target: roll back if still unconfirmed
 #   boot-guard                 systemd unit: roll back a transaction left over from the previous boot
-#   restore-runtime            systemd unit after boot: bring up links from links.list, re-add managed
-#                              addresses and gateway routes, drop suppressed addresses
-#   sync-runtime               agent self-heal: restore gateway rules/routes, drop suppressed addresses;
-#                              prints ROUTES_CHANGED=n and ADDRS_DROPPED=n
+#   restore-runtime            systemd unit after boot: follow NICs that came back under another name,
+#                              bring up links from links.list, re-add managed addresses and gateway
+#                              routes, drop suppressed addresses
+#   sync-runtime               agent self-heal: raise a NIC found under another name, restore gateway
+#                              rules/routes, drop suppressed addresses; prints ROUTES_CHANGED=n,
+#                              NICS_RENAMED=n and ADDRS_DROPPED=n
 #   self-test                  check tooling, print SELFTEST=ok
 #
 # Exit codes: 0 ok, 2 bad arguments/plan/status, 3 busy (a transaction is pending),
@@ -54,8 +63,12 @@ ROUTES_FILE="$STATE_DIR/routes.list"
 ROUTES_NEXT="$STATE_DIR/routes.list.next"
 SUPPRESSED_FILE="$STATE_DIR/suppressed.list"
 LINKS_FILE="$STATE_DIR/links.list"
-# Saved in every transaction backup and restored together with the config files
+NICS_FILE="$STATE_DIR/nics.list"
+# Saved in every transaction backup and restored together with the config files.
+# Every line of these lists starts with the name of a NIC.
 STATE_LISTS="managed.list routes.list suppressed.list links.list"
+# Overridable only for tests (dummy NICs in a network namespace have no device/)
+SYS_NET="${EXTRA_IPS_SYS_NET:-/sys/class/net}"
 TX_FILE="$STATE_DIR/transaction.env"
 HISTORY_FILE="$STATE_DIR/history.log"
 BACKUP_ROOT="$STATE_DIR/backups"
@@ -83,6 +96,7 @@ GW_RULE_PRIORITY=1000
 GW_SUPPRESS_PRIORITY=999
 ROUTES_CHANGED=0
 ADDRS_DROPPED=0
+NICS_RENAMED=0
 
 # Transaction fields (mirrored in transaction.env)
 TX_ID=""; TX_STATUS=""; TX_IFACE=""; TX_BACKEND=""; TX_DETAIL=""
@@ -248,12 +262,87 @@ set_link() {
     return 1
 }
 
+# ----------------------------------------------- NICs renamed by a power cycle
+
+# A real NIC that carries addresses itself. Virtual interfaces are named by a
+# config, and a bond or a VLAN takes the MAC of the NIC under it.
+is_real_nic() {
+    [ -e "$SYS_NET/$1/device" ] && [ -d "/sys/class/net/$1" ] && [ ! -e "/sys/class/net/$1/master" ]
+}
+
+nic_mac() { cat "/sys/class/net/$1/address" 2>/dev/null; }
+
+real_nics_with_mac() {
+    local path name
+    for path in "$SYS_NET"/*/device; do
+        name="${path%/device}"
+        name="${name##*/}"
+        is_real_nic "$name" && [ "$(nic_mac "$name")" = "$1" ] && echo "$name"
+    done
+}
+
+listed_nics() {
+    local list
+    for list in $STATE_LISTS; do
+        [ -f "$STATE_DIR/$list" ] && awk 'NF {print $1}' "$STATE_DIR/$list"
+    done | sort -u
+}
+
+# nics.list: "<name> <mac>" of every real NIC the lists name. A NIC that is away
+# keeps its record — that record is what finds it under another name.
+remember_nics() {
+    local name mac records=""
+    for name in $(listed_nics); do
+        if [ -d "/sys/class/net/$name" ]; then
+            is_real_nic "$name" && mac=$(nic_mac "$name") || mac=""
+        else
+            mac=$(awk -v n="$name" '$1 == n {print $2; exit}' "$NICS_FILE" 2>/dev/null)
+        fi
+        case "$mac" in
+            ''|00:00:00:00:00:00) ;;
+            *) records+="$name $mac"$'\n' ;;
+        esac
+    done
+    [ "$(printf '%s' "$records")" != "$(cat "$NICS_FILE" 2>/dev/null)" ] || return 0
+    printf '%s' "$records" > "$NICS_FILE.tmp" && mv -f "$NICS_FILE.tmp" "$NICS_FILE"
+}
+
+# Rewrites the lists to the new name of a listed NIC that is gone, when exactly
+# one real NIC has its MAC and the lists do not name that NIC yet.
+follow_renamed_nics() {
+    local listed name mac found list renames=""
+    [ -s "$NICS_FILE" ] || return 0
+    listed=$(listed_nics)
+    while read -r name mac; do
+        [ -n "$mac" ] && [ ! -d "/sys/class/net/$name" ] || continue
+        contains_word "$name" $listed || continue
+        found=$(real_nics_with_mac "$mac")
+        # None: the NIC is detached. Several: the MAC does not tell which one is ours.
+        [ -n "$found" ] && [ "$(printf '%s\n' "$found" | wc -l)" -eq 1 ] || continue
+        # Listed already: the lines of both names would describe one NIC twice
+        contains_word "$found" $listed && continue
+        renames+="$name $found "
+        listed+=" $found"
+        NICS_RENAMED=$((NICS_RENAMED + 1))
+        log "NIC $name is now $found (MAC $mac): the address lists follow it"
+    done < "$NICS_FILE"
+    [ -n "$renames" ] || return 0
+    for list in $STATE_LISTS nics.list; do
+        [ -f "$STATE_DIR/$list" ] || continue
+        awk -v renames="$renames" '
+            BEGIN { n = split(renames, word, " "); for (i = 1; i < n; i += 2) to[word[i]] = word[i + 1] }
+            $1 in to { $1 = to[$1] }
+            { print }' "$STATE_DIR/$list" > "$STATE_DIR/$list.tmp" && mv -f "$STATE_DIR/$list.tmp" "$STATE_DIR/$list"
+    done
+}
+
 # ------------------------------------------------- gateway routes (policy routing)
 
 # Lines of a routes file (`<iface> <addr> <gateway> <table>`) for one family.
-# A NIC that is gone (the cloud detached it, a reboot renamed it) took its routes
-# with it and `ip route ... dev` fails on it: its lines wait until it is back,
-# instead of failing every verification, rollback and self-heal pass.
+# A NIC that is gone (the cloud detached it, or it came back under another name
+# and its MAC did not find it) took its routes with it and `ip route ... dev`
+# fails on it: its lines wait until it is back, instead of failing every
+# verification, rollback and self-heal pass.
 routes_of_family() {
     local iface rest
     [ -f "$1" ] || return 0
@@ -816,6 +905,7 @@ cmd_apply() {
             && write_b64 "$PLAN_LINKS_B64" "$LINKS_FILE" && mv -f "$ROUTES_NEXT" "$ROUTES_FILE"; }; then
         fail_apply "cannot write address lists"
     fi
+    remember_nics
     # The backend re-applied the hoster config, and with it the addresses suppressed earlier
     drop_suppressed
     sync_persist_unit
@@ -872,24 +962,31 @@ cmd_boot_guard() {
     restore_transaction "$TX_ID" offline "unconfirmed at reboot, restored by boot guard"
 }
 
-cmd_restore_runtime() {
+# No config describes the NICs of links.list and the fallback addresses, so
+# nothing else brings them back after boot or on a NIC found under another name
+raise_links_and_addresses() {
     local iface addr
-    take_lock
-    # No config describes these NICs, so nothing else brings them up after boot
     if [ -f "$LINKS_FILE" ]; then
         while read -r iface; do
             [ -n "$iface" ] || continue
-            [ -d "/sys/class/net/$iface" ] || { log "restore-runtime: $iface is missing"; continue; }
+            [ -d "/sys/class/net/$iface" ] || { log "$iface is missing: its link stays down"; continue; }
             link_is_up "$iface" || set_link "$iface" up
         done < "$LINKS_FILE"
     fi
     if [ -f "$MANAGED_FILE" ]; then
         while read -r iface addr; do
             [ -n "$iface" ] && [ -n "$addr" ] || continue
-            [ -d "/sys/class/net/$iface" ] || { log "restore-runtime: $iface is missing"; continue; }
+            [ -d "/sys/class/net/$iface" ] || { log "$iface is missing: $addr waits for it"; continue; }
             ip_add "$addr" "$iface"
         done < "$MANAGED_FILE"
     fi
+}
+
+cmd_restore_runtime() {
+    take_lock
+    follow_renamed_nics
+    remember_nics
+    raise_links_and_addresses
     routes_sync "$ROUTES_FILE"
     drop_suppressed
 }
@@ -900,9 +997,14 @@ cmd_sync_runtime() {
     exec 9>"$LOCK_FILE"
     # Non-blocking: a running transaction holds the lock and syncs everything itself
     flock -n 9 || die 3 "busy: another extra-ips operation holds the lock"
+    follow_renamed_nics
+    remember_nics
+    # A NIC found under another name is as bare as after boot
+    [ "$NICS_RENAMED" -eq 0 ] || raise_links_and_addresses
     routes_sync "$ROUTES_FILE" || status=1
     drop_suppressed
     echo "ROUTES_CHANGED=$ROUTES_CHANGED"
+    echo "NICS_RENAMED=$NICS_RENAMED"
     echo "ADDRS_DROPPED=$ADDRS_DROPPED"
     return "$status"
 }

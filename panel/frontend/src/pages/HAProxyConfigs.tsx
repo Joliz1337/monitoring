@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState, useCallback, useRef, forwardRef, type ForwardedRef, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, useCallback, useRef, forwardRef, memo, type ForwardedRef, type ReactNode } from 'react'
 import { useOpenIds } from '../hooks/useOpenIds'
+import { useProfileRollout } from '../hooks/useProfileRollout'
+import { useStableHandler } from '../hooks/useStableHandler'
 import { DndContext, closestCenter, KeyboardSensor, PointerSensor, TouchSensor, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core'
 import { arrayMove, SortableContext, sortableKeyboardCoordinates, verticalListSortingStrategy, useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
@@ -11,6 +13,8 @@ import { formatBitsPerSec } from '../utils/format'
 import { uniqueCopyName } from '../utils/ruleClone'
 import { copyToClipboard } from '../utils/clipboard'
 import { formatServerLines } from '../utils/haproxyServerLines'
+import { reuseUnchanged } from '../utils/reuseUnchanged'
+import { withPublicAddress } from '../utils/reserveLink'
 import {
   haproxyProfilesApi,
   proxyApi,
@@ -37,7 +41,7 @@ import { DYNAMIC_ALGORITHMS, capacityWeights, groupBackendsByServer, isCapacityI
 import { formatPortRanges, formatServerPorts, portsInterceptedOnServers, rangesCover, ServerRanges } from '../utils/portConflicts'
 import { Tooltip } from '../components/ui/Tooltip'
 import { FAQIcon } from '../components/FAQ'
-import FolderedServerPicker from '../components/servers/FolderedServerPicker'
+import LinkServerPicker from '../components/haproxy/LinkServerPicker'
 import ServerAddressesEditor from '../components/haproxy/ServerAddressesEditor'
 import ServersPasteBox, { type ServersMergeMode } from '../components/haproxy/ServersPasteBox'
 import ServersFromNodesBox from '../components/haproxy/ServersFromNodesBox'
@@ -240,7 +244,7 @@ function BackendLoadLine({ load }: { load: HAProxyLoadWeightLine }) {
   const { t } = useTranslation()
   return (
     <p className="text-2xs text-dark-400">
-      {t('balancer.load_line', {
+      {t(load.capacity_mbit === null ? 'balancer.load_line_uncapped' : 'balancer.load_line', {
         capacity: load.capacity_mbit,
         load: load.utilization === null ? '—' : `${Math.round(load.utilization * 100)}%`,
         weight: load.weight,
@@ -394,6 +398,12 @@ function BalancerSettingsSection({
         <div className="space-y-1">
           <Toggle value={opts.load_weights ?? false} onChange={v => upd({ load_weights: v })} label={t('balancer.load_weights')} />
           <p className="text-2xs text-dark-500">{t('balancer.load_weights_hint')}</p>
+          {opts.load_weights && (
+            <>
+              <Toggle value={opts.load_weights_equal ?? false} onChange={v => upd({ load_weights_equal: v })} label={t('balancer.load_weights_equal')} />
+              <p className="text-2xs text-dark-500">{t('balancer.load_weights_equal_hint')}</p>
+            </>
+          )}
           {opts.load_weights && opts.sticky_type && (
             <p className="text-2xs text-amber-400">{t('balancer.load_weights_sticky_hint')}</p>
           )}
@@ -693,11 +703,15 @@ function RuleForm({
   const ownerOf = (address: string) => findOwner(ipOwners, address)?.id
   const capacityOf = (serverId: number) => parseCapacity(capacityDraft[serverId])
   const backendGroups = groupBackendsByServer(form.servers, ownerOf)
-  const fallbackWeights = capacityWeights(form.servers, ownerOf, capacityOf)
+  const equalShare = form.balancer_options?.load_weights_equal ?? false
+  const fallbackWeights = capacityWeights(form.servers, ownerOf, capacityOf, equalShare)
 
   const changeBalancerOptions = (options: BalancerOptions) => {
-    const turnedOn = (options.load_weights ?? false) && !(form.balancer_options?.load_weights ?? false)
-    setForm(f => ({ ...f, balancer_options: options, servers: turnedOn && fallbackWeights ? fallbackWeights : f.servers }))
+    const equal = options.load_weights_equal ?? false
+    // Запасные веса раскладываются заново, когда режим включили или сменили способ деления долей
+    const relay = (options.load_weights ?? false) && (!(form.balancer_options?.load_weights ?? false) || equal !== equalShare)
+    const relaid = relay ? capacityWeights(form.servers, ownerOf, capacityOf, equal) : null
+    setForm(f => ({ ...f, balancer_options: options, servers: relaid ?? f.servers }))
   }
 
   const changedCapacities = (): Record<number, number | null> => Object.fromEntries(backendGroups.groups
@@ -932,6 +946,7 @@ function RuleForm({
                 onDraftChange={(serverId, value) => setCapacityDraft(draft => ({ ...draft, [serverId]: value }))}
                 onFillWeights={() => { if (fallbackWeights) setForm(f => ({ ...f, servers: fallbackWeights })) }}
                 canFillWeights={fallbackWeights !== null}
+                equalShare={equalShare}
               />
             )}
 
@@ -1129,9 +1144,139 @@ const SortableProfileItem = forwardRef(function SortableProfileItem(
 })
 
 
+// ==================== Linked server row ====================
+
+const NO_DNAT_RANGES: PortRange[] = []
+
+const loadColor = (percent: number) => percent < 50 ? 'text-green-400' : percent < 80 ? 'text-yellow-400' : 'text-red-400'
+const formatSpeed = (bitsPerSec: number | null | undefined) => bitsPerSec == null ? '-' : formatBitsPerSec(bitsPerSec)
+
+// Строка привязанного сервера — memo с общими для всех строк обработчиками: опрос статусов
+// перерисовывает только строки, у которых что-то изменилось, а не весь список
+const LinkedServerRow = memo(function LinkedServerRow({
+  profileId, server: s, expanded, syncing, starting, dnatRanges, rulePorts,
+  onToggleExpanded, onStart, onSync, onUnlink, onAddressesSaved,
+}: {
+  profileId: number
+  server: HAProxyServerStatus
+  expanded: boolean
+  syncing: boolean
+  starting: boolean
+  dnatRanges: PortRange[]
+  rulePorts: number[]
+  onToggleExpanded: (serverId: number) => void
+  onStart: (serverId: number) => void
+  onSync: (serverId: number) => void
+  onUnlink: (serverId: number) => void
+  onAddressesSaved: () => void
+}) {
+  const { t } = useTranslation()
+  const m = s.metrics
+  const laPercent = m?.la1 != null && m?.cores ? (m.la1 / m.cores * 100) : null
+  const addressSummary = [
+    { label: t('haproxy_configs.addresses_in'), ips: s.listen_ips },
+    { label: t('haproxy_configs.addresses_out'), ips: s.source_ips },
+  ]
+    .filter(part => part.ips.length > 0)
+    .map(part => `${part.label} ${part.ips.map(ip => withPublicAddress(ip, s.public_addresses)).join(', ')}`)
+
+  // Кнопки строки (запуск, синхронизация, отвязка) делают своё и строку не раскрывают
+  const handleRowClick = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest('button')) return
+    onToggleExpanded(s.server_id)
+  }
+
+  return (
+    <div>
+      <div onClick={handleRowClick}
+        className={`flex items-center justify-between px-3 py-2 rounded-lg bg-dark-900/30 border border-dark-800/50 hover:border-dark-700 cursor-pointer transition-colors ${s.online ? '' : 'opacity-60'}`}>
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Tooltip label={t('haproxy_configs.addresses_toggle')}>
+            <button onClick={() => onToggleExpanded(s.server_id)}
+              className="-ml-1 p-1 rounded text-dark-500 hover:text-dark-200 transition-colors">
+              {expanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+            </button>
+          </Tooltip>
+          {/* Сигнализатор сервера: живой / мёртвый */}
+          <Tooltip label={s.online ? t('haproxy_configs.server_online') : t('haproxy_configs.server_offline')}>
+            <span className="relative flex w-2.5 h-2.5 shrink-0">
+              {s.online && <span className="absolute inline-flex w-full h-full rounded-full bg-green-400/60 animate-ping" />}
+              <span className={`relative inline-flex w-2.5 h-2.5 rounded-full ${s.online ? 'bg-green-400' : 'bg-red-500'}`} />
+            </span>
+          </Tooltip>
+          <span className="text-sm text-dark-200 truncate">{s.server_name}</span>
+          {/* Состояние службы HAProxy на ноде; у сервера офлайн — последнее известное,
+              строка при этом приглушена и помечена красной точкой */}
+          {s.haproxy_running != null && (
+            <Tooltip label={s.haproxy_running ? t('haproxy_configs.haproxy_running') : t('haproxy_configs.haproxy_stopped')}>
+              <Activity className={`w-3.5 h-3.5 shrink-0 ${s.haproxy_running ? 'text-green-400/70' : 'text-red-400/70'}`} />
+            </Tooltip>
+          )}
+          <SyncStatusBadge status={s.sync_status} online={s.online} />
+          <DnatChip ranges={dnatRanges} rulePorts={rulePorts} />
+          {/* С адресами в интернете сводка длиннее строки: сжимается она, а не имя сервера,
+              целиком её показывает подсказка */}
+          {addressSummary.length > 0 && (
+            <Tooltip label={<span className="font-mono whitespace-pre-line">{addressSummary.join('\n')}</span>} maxWidth={520}>
+              <span className="hidden md:inline flex-1 min-w-0 text-xs font-mono text-dark-400 truncate">
+                {addressSummary.join(' · ')}
+              </span>
+            </Tooltip>
+          )}
+        </div>
+        <div className="flex items-center gap-3 shrink-0">
+          {m && (
+            <div className="hidden sm:flex items-center gap-3 text-xs font-mono">
+              {m.cpu != null && <span><span className="text-dark-500 mr-1">CPU</span><span className={loadColor(m.cpu)}>{m.cpu.toFixed(0)}%</span></span>}
+              {m.ram != null && <span><span className="text-dark-500 mr-1">RAM</span><span className={loadColor(m.ram)}>{m.ram.toFixed(0)}%</span></span>}
+              {laPercent != null && <span><span className="text-dark-500 mr-1">LA</span><span className={loadColor(laPercent)}>{m.la1!.toFixed(2)}</span></span>}
+              {(m.net_rx != null || m.net_tx != null) && <span><span className="text-dark-500 mr-1">NET</span><span className="text-dark-200">↓{formatSpeed(m.net_rx)} ↑{formatSpeed(m.net_tx)}</span></span>}
+            </div>
+          )}
+          <div className="flex items-center gap-1">
+            {s.online && s.haproxy_running === false && (
+              <Tooltip label={t('haproxy_configs.start_haproxy')}>
+                <button onClick={() => onStart(s.server_id)} disabled={starting}
+                  className="p-1.5 rounded-lg text-dark-400 hover:text-green-400 hover:bg-green-500/10 transition-colors disabled:opacity-50">
+                  {starting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
+                </button>
+              </Tooltip>
+            )}
+            <Tooltip label={t('haproxy_configs.sync_server')}>
+              <button onClick={() => onSync(s.server_id)} disabled={syncing}
+                className="p-1.5 rounded-lg text-dark-400 hover:text-accent-400 hover:bg-accent-500/10 transition-colors">
+                {syncing ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+              </button>
+            </Tooltip>
+            <Tooltip label={t('haproxy_configs.unlink_server')}>
+              <button onClick={() => onUnlink(s.server_id)}
+                className="p-1.5 rounded-lg text-dark-400 hover:text-red-400 hover:bg-red-500/10 transition-colors">
+                <Unlink className="w-4 h-4" />
+              </button>
+            </Tooltip>
+          </div>
+        </div>
+      </div>
+      <AnimatePresence initial={false}>
+        {expanded && (
+          <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }} className="overflow-hidden">
+            <ServerAddressesEditor profileId={profileId} server={s} onSaved={onAddressesSaved} />
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  )
+})
+
+
 // ==================== Profile Detail Panel (with rules GUI) ====================
 
-function ProfileDetailPanel({ profileId, portUsage, onRefreshList }: { profileId: number; portUsage: PortUsageMap; onRefreshList: () => void }) {
+function ProfileDetailPanel({ profileId, profileNames, portUsage, onRefreshList }: {
+  profileId: number
+  profileNames: ReadonlyMap<number, string>
+  portUsage: PortUsageMap
+  onRefreshList: () => void
+}) {
   const { t } = useTranslation()
   const [detail, setDetail] = useState<HAProxyProfileDetail | null>(null)
   const [rules, setRules] = useState<HAProxyProfileRule[]>([])
@@ -1142,7 +1287,6 @@ function ProfileDetailPanel({ profileId, portUsage, onRefreshList }: { profileId
   const [serversStatus, setServersStatus] = useState<HAProxyServerStatus[]>([])
   const [syncLog, setSyncLog] = useState<HAProxySyncLogEntry[]>([])
   const [loading, setLoading] = useState(true)
-  const [syncing, setSyncing] = useState(false)
   const [syncingServerId, setSyncingServerId] = useState<number | null>(null)
   const [startingServerId, setStartingServerId] = useState<number | null>(null)
   const [startingAll, setStartingAll] = useState(false)
@@ -1165,7 +1309,7 @@ function ProfileDetailPanel({ profileId, portUsage, onRefreshList }: { profileId
   const fetchServersStatus = useCallback(async () => {
     try {
       const res = await haproxyProfilesApi.getServersStatus(profileId)
-      setServersStatus(res.data)
+      setServersStatus(prev => reuseUnchanged(prev, res.data))
 
       // Обновить карточку профиля при изменении статусов синхронизации
       const syncKey = res.data.map((s: HAProxyServerStatus) => `${s.server_id}:${s.sync_status}`).join(',')
@@ -1360,21 +1504,26 @@ function ProfileDetailPanel({ profileId, portUsage, onRefreshList }: { profileId
   }
 
   // ---- Sync ----
-  const handleSyncAll = async () => {
-    setSyncing(true)
-    try {
-      const res = await haproxyProfilesApi.syncAll(profileId)
-      const results = res.data.results
-      const ok = results.filter((r: HAProxySyncResult) => r.status === 'success').length
-      const queued = results.filter((r: HAProxySyncResult) => r.status === 'queued').length
-      const fail = results.filter((r: HAProxySyncResult) => r.status === 'failed').length
-      if (fail === 0 && queued === 0) toast.success(t('haproxy_configs.sync_success', { count: ok }))
-      else if (fail === 0 && queued > 0) toast.info(t('haproxy_configs.sync_queued', { ok, queued }))
-      else toast.warning(t('haproxy_configs.sync_partial', { ok, fail }))
-      await fetchDetail(); onRefreshList()
-    } catch { toast.error(t('haproxy_configs.sync_error')) }
-    finally { setSyncing(false) }
+  const reportSyncResults = (results: HAProxySyncResult[]) => {
+    const ok = results.filter(r => r.status === 'success').length
+    const queued = results.filter(r => r.status === 'queued').length
+    const fail = results.filter(r => r.status === 'failed').length
+    if (fail === 0 && queued === 0) toast.success(t('haproxy_configs.sync_success', { count: ok }))
+    else if (fail === 0 && queued > 0) toast.info(t('haproxy_configs.sync_queued', { ok, queued }))
+    else toast.warning(t('haproxy_configs.sync_partial', { ok, fail }))
   }
+
+  const { rollout, start: startRollout } = useProfileRollout(profileId, {
+    fetchState: haproxyProfilesApi.syncState,
+    onCompleted: reportSyncResults,
+    // Раскатка кончается в фоне, иногда через минуты: fetchDetail вернул бы в открытый
+    // редактор конфига сохранённый текст и стёр несохранённые правки
+    onFinished: async () => { await (showConfig ? fetchServersStatus() : fetchDetail()); onRefreshList() },
+    failedText: t('haproxy_configs.sync_error'),
+    lostText: t('haproxy_configs.sync_lost'),
+  })
+
+  const handleSyncAll = () => startRollout(() => haproxyProfilesApi.syncAll(profileId))
 
   const handleSyncOne = async (serverId: number) => {
     setSyncingServerId(serverId)
@@ -1421,20 +1570,14 @@ function ProfileDetailPanel({ profileId, portUsage, onRefreshList }: { profileId
     } catch { toast.error(t('haproxy_configs.link_error')) }
   }
 
-  const toggleServerExpanded = (serverId: number) => {
+  const toggleServerExpanded = useCallback((serverId: number) => {
     setExpandedServers(prev => {
       const next = new Set(prev)
       if (next.has(serverId)) next.delete(serverId)
       else next.add(serverId)
       return next
     })
-  }
-
-  // Кнопки строки (запуск, синхронизация, отвязка) делают своё и строку не раскрывают
-  const handleServerRowClick = (e: React.MouseEvent, serverId: number) => {
-    if ((e.target as HTMLElement).closest('button')) return
-    toggleServerExpanded(serverId)
-  }
+  }, [])
 
   const handleAddressesSaved = () => { fetchServersStatus(); onRefreshList() }
 
@@ -1454,8 +1597,12 @@ function ProfileDetailPanel({ profileId, portUsage, onRefreshList }: { profileId
   }
   const toggleLog = () => { if (!showLog) fetchLog(); setShowLog(!showLog) }
 
-  const unlinkedServers = availableServers.filter(s => s.active_profile_id !== profileId)
-  const rulePorts = rules.map(r => r.listen_port)
+  const startFromRow = useStableHandler(handleStartHaproxy)
+  const syncFromRow = useStableHandler(handleSyncOne)
+  const unlinkFromRow = useStableHandler(handleUnlinkServer)
+  const addressesSavedFromRow = useStableHandler(handleAddressesSaved)
+
+  const rulePorts = useMemo(() => rules.map(r => r.listen_port), [rules])
   const dnatServers = useMemo<ServerRanges[]>(
     () => serversStatus
       .map(s => ({ name: s.server_name, ranges: portUsage[s.server_id]?.dnat_ranges ?? [] }))
@@ -1463,16 +1610,8 @@ function ProfileDetailPanel({ profileId, portUsage, onRefreshList }: { profileId
     [serversStatus, portUsage],
   )
   const interceptedByDnat = portsInterceptedOnServers(dnatServers, rulePorts)
-  const dnatChip = (serverId: number) => (
-    <DnatChip ranges={portUsage[serverId]?.dnat_ranges ?? []} rulePorts={rulePorts} />
-  )
-
-  const renderCandidate = (s: HAProxyAvailableServer) => (
-    <button key={s.id} onClick={() => handleLinkServer(s.id)}
-      className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm text-dark-200 hover:bg-dark-700/50 transition-colors">
-      <span className="flex items-center gap-2"><Server className="w-3.5 h-3.5 text-dark-400" />{s.name}{dnatChip(s.id)}</span>
-      {s.active_profile_id && <span className="text-xs text-dark-500">{t('haproxy_configs.has_other_profile')}</span>}
-    </button>
+  const dnatChip = (server: HAProxyAvailableServer) => (
+    <DnatChip ranges={portUsage[server.id]?.dnat_ranges ?? []} rulePorts={rulePorts} />
   )
 
   if (loading) return <div className="flex items-center justify-center py-12"><Loader2 className="w-6 h-6 text-accent-400 animate-spin" /></div>
@@ -1750,9 +1889,10 @@ function ProfileDetailPanel({ profileId, portUsage, onRefreshList }: { profileId
                 </button>
               )}
               {serversStatus.length > 0 && (
-                <button onClick={handleSyncAll} disabled={syncing}
+                <button onClick={handleSyncAll} disabled={rollout !== null}
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-accent-600 hover:bg-accent-500 text-white transition-colors disabled:opacity-50">
-                  {syncing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />} {t('haproxy_configs.sync_all')}
+                  {rollout ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />} {t('haproxy_configs.sync_all')}
+                  {rollout?.total != null && <span className="tabular-nums">{rollout.done}/{rollout.total}</span>}
                 </button>
               )}
             </div>
@@ -1761,19 +1901,13 @@ function ProfileDetailPanel({ profileId, portUsage, onRefreshList }: { profileId
           <AnimatePresence>
             {showAddServer && (
               <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }} className="mb-3 overflow-hidden">
-                <div className="rounded-lg border border-dark-700/50 bg-dark-900/50 p-3">
-                  <div className="text-xs text-dark-400 mb-2">{t('haproxy_configs.select_server')}</div>
-                  <FolderedServerPicker
-                    servers={unlinkedServers}
-                    renderServer={renderCandidate}
-                    storageKey="haproxy_add_expanded_folders"
-                    labels={{
-                      searchPlaceholder: t('haproxy_configs.search_server'),
-                      empty: t('haproxy_configs.no_available_servers'),
-                      noFolder: t('bulk_actions.no_folder'),
-                    }}
-                  />
-                </div>
+                <LinkServerPicker
+                  servers={availableServers}
+                  profileId={profileId}
+                  profileNames={profileNames}
+                  renderBadge={dnatChip}
+                  onLink={handleLinkServer}
+                />
               </motion.div>
             )}
           </AnimatePresence>
@@ -1782,96 +1916,23 @@ function ProfileDetailPanel({ profileId, portUsage, onRefreshList }: { profileId
             <div className="text-center text-dark-500 text-sm py-6 bg-dark-900/30 rounded-lg border border-dark-800/50">{t('haproxy_configs.no_servers')}</div>
           ) : (
             <div className="space-y-1.5">
-              {serversStatus.map(s => {
-                const m = s.metrics
-                const fmtSpeed = (v: number | null | undefined) => {
-                  if (v == null) return '-'
-                  return formatBitsPerSec(v)
-                }
-                const laPercent = m?.la1 != null && m?.cores ? (m.la1 / m.cores * 100) : null
-                const expanded = expandedServers.has(s.server_id)
-                const hasAddresses = s.listen_ips.length > 0 || s.source_ips.length > 0
-                return (
-                  <div key={s.server_id}>
-                    <div onClick={e => handleServerRowClick(e, s.server_id)}
-                      className={`flex items-center justify-between px-3 py-2 rounded-lg bg-dark-900/30 border border-dark-800/50 hover:border-dark-700 cursor-pointer transition-colors ${s.online ? '' : 'opacity-60'}`}>
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <Tooltip label={t('haproxy_configs.addresses_toggle')}>
-                          <button onClick={() => toggleServerExpanded(s.server_id)}
-                            className="-ml-1 p-1 rounded text-dark-500 hover:text-dark-200 transition-colors">
-                            {expanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
-                          </button>
-                        </Tooltip>
-                        {/* Сигнализатор сервера: живой / мёртвый */}
-                        <Tooltip label={s.online ? t('haproxy_configs.server_online') : t('haproxy_configs.server_offline')}>
-                          <span className="relative flex w-2.5 h-2.5 shrink-0">
-                            {s.online && <span className="absolute inline-flex w-full h-full rounded-full bg-green-400/60 animate-ping" />}
-                            <span className={`relative inline-flex w-2.5 h-2.5 rounded-full ${s.online ? 'bg-green-400' : 'bg-red-500'}`} />
-                          </span>
-                        </Tooltip>
-                        <span className="text-sm text-dark-200 truncate">{s.server_name}</span>
-                        {/* Состояние службы HAProxy на ноде */}
-                        {s.online && s.haproxy_running != null && (
-                          <Tooltip label={s.haproxy_running ? t('haproxy_configs.haproxy_running') : t('haproxy_configs.haproxy_stopped')}>
-                            <Activity className={`w-3.5 h-3.5 shrink-0 ${s.haproxy_running ? 'text-green-400/70' : 'text-red-400/70'}`} />
-                          </Tooltip>
-                        )}
-                        <SyncStatusBadge status={s.sync_status} online={s.online} />
-                        {dnatChip(s.server_id)}
-                        {hasAddresses && (
-                          <span className="hidden md:inline text-xs font-mono text-dark-400 truncate">
-                            {s.listen_ips.length > 0 && `${t('haproxy_configs.addresses_in')} ${s.listen_ips.join(', ')}`}
-                            {s.listen_ips.length > 0 && s.source_ips.length > 0 && ' · '}
-                            {s.source_ips.length > 0 && `${t('haproxy_configs.addresses_out')} ${s.source_ips.join(', ')}`}
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-3 shrink-0">
-                        {m && (() => {
-                          const pctColor = (v: number) => v < 50 ? 'text-green-400' : v < 80 ? 'text-yellow-400' : 'text-red-400'
-                          return (
-                            <div className="hidden sm:flex items-center gap-3 text-xs font-mono">
-                              {m.cpu != null && <span><span className="text-dark-500 mr-1">CPU</span><span className={pctColor(m.cpu)}>{m.cpu.toFixed(0)}%</span></span>}
-                              {m.ram != null && <span><span className="text-dark-500 mr-1">RAM</span><span className={pctColor(m.ram)}>{m.ram.toFixed(0)}%</span></span>}
-                              {laPercent != null && <span><span className="text-dark-500 mr-1">LA</span><span className={pctColor(laPercent)}>{m.la1!.toFixed(2)}</span></span>}
-                              {(m.net_rx != null || m.net_tx != null) && <span><span className="text-dark-500 mr-1">NET</span><span className="text-dark-200">↓{fmtSpeed(m.net_rx)} ↑{fmtSpeed(m.net_tx)}</span></span>}
-                            </div>
-                          )
-                        })()}
-                        <div className="flex items-center gap-1">
-                          {s.online && s.haproxy_running === false && (
-                            <Tooltip label={t('haproxy_configs.start_haproxy')}>
-                              <button onClick={() => handleStartHaproxy(s.server_id)} disabled={startingServerId === s.server_id}
-                                className="p-1.5 rounded-lg text-dark-400 hover:text-green-400 hover:bg-green-500/10 transition-colors disabled:opacity-50">
-                                {startingServerId === s.server_id ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-                              </button>
-                            </Tooltip>
-                          )}
-                          <Tooltip label={t('haproxy_configs.sync_server')}>
-                            <button onClick={() => handleSyncOne(s.server_id)} disabled={syncingServerId === s.server_id}
-                              className="p-1.5 rounded-lg text-dark-400 hover:text-accent-400 hover:bg-accent-500/10 transition-colors">
-                              {syncingServerId === s.server_id ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-                            </button>
-                          </Tooltip>
-                          <Tooltip label={t('haproxy_configs.unlink_server')}>
-                            <button onClick={() => handleUnlinkServer(s.server_id)}
-                              className="p-1.5 rounded-lg text-dark-400 hover:text-red-400 hover:bg-red-500/10 transition-colors">
-                              <Unlink className="w-4 h-4" />
-                            </button>
-                          </Tooltip>
-                        </div>
-                      </div>
-                    </div>
-                    <AnimatePresence initial={false}>
-                      {expanded && (
-                        <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }} className="overflow-hidden">
-                          <ServerAddressesEditor profileId={profileId} server={s} onSaved={handleAddressesSaved} />
-                        </motion.div>
-                      )}
-                    </AnimatePresence>
-                  </div>
-                )
-              })}
+              {serversStatus.map(s => (
+                <LinkedServerRow
+                  key={s.server_id}
+                  profileId={profileId}
+                  server={s}
+                  expanded={expandedServers.has(s.server_id)}
+                  syncing={syncingServerId === s.server_id}
+                  starting={startingServerId === s.server_id}
+                  dnatRanges={portUsage[s.server_id]?.dnat_ranges ?? NO_DNAT_RANGES}
+                  rulePorts={rulePorts}
+                  onToggleExpanded={toggleServerExpanded}
+                  onStart={startFromRow}
+                  onSync={syncFromRow}
+                  onUnlink={unlinkFromRow}
+                  onAddressesSaved={addressesSavedFromRow}
+                />
+              ))}
             </div>
           )}
         </div>
@@ -1994,7 +2055,7 @@ export default function HAProxyConfigs() {
     const generation = listGeneration.current
     try {
       const res = await haproxyProfilesApi.getProfiles()
-      if (generation === listGeneration.current) setProfiles(res.data)
+      if (generation === listGeneration.current) setProfiles(prev => reuseUnchanged(prev, res.data))
     } catch {
       if (!initialLoadDone.current) toast.error(t('haproxy_configs.fetch_error'))
     } finally {
@@ -2004,8 +2065,9 @@ export default function HAProxyConfigs() {
 
   useEffect(() => { fetchProfiles() }, [fetchProfiles])
 
+  // В скрытой вкладке бэкенд не дёргаем
   useEffect(() => {
-    const id = setInterval(fetchProfiles, 3000)
+    const id = setInterval(() => { if (!document.hidden) fetchProfiles() }, 3000)
     return () => clearInterval(id)
   }, [fetchProfiles])
 
@@ -2032,6 +2094,8 @@ export default function HAProxyConfigs() {
     listGeneration.current += 1
     await fetchProfiles()
   }
+
+  const profileNames = useMemo(() => new Map(profiles.map(profile => [profile.id, profile.name])), [profiles])
 
   const handleDelete = async (id: number) => {
     try {
@@ -2086,7 +2150,7 @@ export default function HAProxyConfigs() {
                       <>
                         <ProfileCard profile={p} expanded={openIds.includes(p.id)} dragHandle={dragHandle} onExpand={toggleProfile} onEdit={setModalProfile} onDelete={handleDelete} />
                         <AnimatePresence>
-                          {openIds.includes(p.id) && <ProfileDetailPanel profileId={p.id} portUsage={portUsage} onRefreshList={fetchProfiles} />}
+                          {openIds.includes(p.id) && <ProfileDetailPanel profileId={p.id} profileNames={profileNames} portUsage={portUsage} onRefreshList={fetchProfiles} />}
                         </AnimatePresence>
                       </>
                     )}

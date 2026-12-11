@@ -27,6 +27,28 @@
 когда закрылся последний его адрес. Начинают терять адрес и другие релеи —
 адрес выходит из группы и приходит обычными «новыми потерями».
 
+Уровень сообщений (LossScope). Эпизоды ведутся одинаково при любом уровне, он
+решает только, что уйдёт в Telegram: всё; только общее — адрес теряют не меньше
+заданной доли его релеев либо релей один теряет не меньше той же доли своих
+адресов; только адрес, который почти не отвечает этой доле релеев. Остальные
+события выходят с пометкой quiet — их получает история алертов. О конце пишется,
+только если писали о начале; узкий сбой, ставший общим, объявляется в этот момент.
+
+Упавший сервер. Про сервер, о недоступности которого панель сообщила, потери до
+его адресов — та же новость второй раз. Такой адрес придержан (`held`): эпизод
+не открывается, уровень не растёт, напоминаний нет; «снизились» по уже
+объявленному эпизоду приходит как обычно. Придержка живёт ещё OUTAGE_SETTLE_SEC
+после возвращения сервера (OutageWatch) — окна замеров релеев помнят простой;
+замеры самого вернувшегося сервера это время не учитываются.
+
+Автоотключение. Об адресе, о котором пишет сводка автоотключения (`spoken`), в
+Telegram не пишется: иначе одна авария приходит двумя сообщениями, и о начале, и
+о конце. Эпизод при этом ведётся и идёт в историю. Адрес, объявленный сводкой
+неработающим, отдан ей целиком — уже объявленный эпизод тоже, о возврате скажет
+она. Адрес, отключённый на части релеев, молчит, пока каждый релей, теряющий его
+всё удержание, в сводке назван; появился неназванный либо сводка замолчала, а
+потери остались — приходят «новые потери» с нынешним уровнем.
+
 Эпизоды и проблемы релеев хранятся в базе, поэтому перезапуск панели уже
 известные потери повторно не присылает.
 """
@@ -35,7 +57,7 @@ import html
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Callable, Optional
+from typing import Callable, Mapping, Optional
 
 from app.services.loss_registry import TOTAL_LOSS_PCT, LossReading, RelaySnapshot, TargetMode, TargetRules
 
@@ -56,6 +78,42 @@ RELAY_MIN_TARGETS = 3
 # нельзя: пара давно висящих адресов глушила бы все новые беды релея
 RELAY_JOIN_WINDOW_SEC = 900
 RELAY_OWNERS_SHOWN = 12
+# С какой доли проблема считается общей: адрес теряет половина его релеев,
+# релей один теряет половину своих адресов
+WIDE_SHARE_PCT = 50
+WIDE_SHARE_BOUNDS = (10, 100)
+
+
+class LossScope(str, Enum):
+    """О чём писать в Telegram. В историю алертов идёт всё при любом уровне."""
+    ALL = "all"
+    # Только общее: одиночный сбой на паре релеев — обычная работа парка
+    WIDE = "wide"
+    # Только адрес, который почти не отвечает большинству своих релеев
+    DEAD = "dead"
+
+
+def parse_scope(value: object) -> LossScope:
+    """Запись настроек, сделанная до появления уровня, значит «все события»."""
+    try:
+        return LossScope(value)
+    except ValueError:
+        return LossScope.ALL
+
+
+# Окно замеров ноды — 60 попыток раз в 2 с — помнит простой ещё две минуты после
+# него: и релеи до вернувшегося сервера, и он сам, если пережил обрыв сети.
+# Запас — на сервисы, которые поднимаются позже агента ноды
+OUTAGE_SETTLE_SEC = 300
+# Нода замолчала, а проверка доступности ещё не вынесла вердикт — о потерях до
+# неё ждём его. Начало короче минимального удержания (60 с): «новые потери» не
+# успеют обогнать алерт о недоступности. Конец — чтобы проверка доступности,
+# настроенная на редкий опрос, не задерживала алерт о потерях
+VERDICT_WAIT_FROM_SEC = 45
+VERDICT_WAIT_UNTIL_SEC = 300
+
+# Адрес → релеи, названные сводкой автоотключения; None — адрес объявлен неработающим целиком
+Spoken = Mapping[str, Optional[frozenset[int]]]
 
 
 @dataclass(frozen=True)
@@ -73,9 +131,14 @@ class LossPolicy:
     reminder_sec: float = 0
     first_level: int = 1
     recovery_ratio: float = RECOVERY_RATIO
+    scope: LossScope = LossScope.ALL
+    wide_share_pct: int = WIDE_SHARE_PCT
 
     def level_bounds(self) -> list[float]:
         return [self.threshold] + [bound for bound in SEVERITY_BOUNDS if bound > self.threshold]
+
+    def top_level(self) -> int:
+        return self.first_level + len(self.level_bounds()) - 1
 
     def recovery_bound(self) -> float:
         return self.threshold * self.recovery_ratio
@@ -94,6 +157,8 @@ class Episode:
     notified_at: float
     calm_since: Optional[float] = None
     blamed_relay_id: Optional[int] = None
+    # Писали ли о начале в Telegram: о том, о чём молчали, не пишется и дальше
+    announced: bool = True
 
 
 @dataclass
@@ -103,6 +168,7 @@ class RelayIncident:
     notified_at: float
     # Сколько адресов релея получатель уже знает: рост сверх этого — «+N»
     reported: int
+    announced: bool = True
 
 
 class EventKind(str, Enum):
@@ -126,6 +192,8 @@ class LossEvent:
     level: int
     relays: tuple[RelayReading, ...]
     blamed_relay_id: Optional[int] = None
+    # Только в историю алертов: выбранному уровню сообщений событие не положено
+    quiet: bool = False
 
 
 @dataclass(frozen=True)
@@ -137,21 +205,25 @@ class RelayEvent:
     readings: tuple[LossReading, ...] = ()
     other_relays: int = 0
     added: int = 0
+    quiet: bool = False
 
 
 AlertEvent = LossEvent | RelayEvent
 
 
 def collect_observations(snapshots: list[RelaySnapshot], excluded: set[int],
-                         rules: TargetRules = TargetRules()) -> dict[str, list[RelayReading]]:
-    """Адрес → что видит каждый релей; окно короче MIN_SAMPLES и скрытые
-    адреса не считаются."""
+                         rules: TargetRules = TargetRules(),
+                         on_reserve: frozenset[tuple[int, str]] = frozenset()) -> dict[str, list[RelayReading]]:
+    """Адрес → что видит каждый релей; окно короче MIN_SAMPLES, скрытые адреса и
+    пары на запасном адресе (сервер отвечает оттуда, а замер идёт с основного) не считаются."""
     observations: dict[str, list[RelayReading]] = {}
     for snapshot in snapshots:
         if snapshot.server_id in excluded:
             continue
         for reading in snapshot.readings:
             if reading.samples < MIN_SAMPLES or rules.mode(reading) is TargetMode.HIDDEN:
+                continue
+            if (snapshot.server_id, reading.key) in on_reserve:
                 continue
             observations.setdefault(reading.key, []).append(
                 RelayReading(snapshot.server_id, snapshot.name, reading)
@@ -164,6 +236,28 @@ def total_only_targets(observations: dict[str, list[RelayReading]], rules: Targe
         target for target, relays in observations.items()
         if rules.mode(relays[0].reading) is TargetMode.TOTAL_ONLY
     )
+
+
+def held_targets(observations: dict[str, list[RelayReading]], ips: frozenset[str]) -> frozenset[str]:
+    """Адреса назначения на перечисленных IP — все их порты."""
+    return frozenset(target for target, relays in observations.items() if relays[0].reading.ip in ips)
+
+
+@dataclass
+class OutageWatch:
+    """Серверы, о недоступности которых панель сообщила, и те, что вернулись
+    меньше OUTAGE_SETTLE_SEC назад: окна замеров ещё полны их простоя."""
+    _returned_at: dict[int, float] = field(default_factory=dict)
+
+    def update(self, was_down: frozenset[int], down: frozenset[int], now: float) -> frozenset[int]:
+        """was_down — недоступные до обхода парка, down — после него."""
+        for server_id in was_down - down:
+            self._returned_at[server_id] = now
+        self._returned_at = {
+            server_id: returned_at for server_id, returned_at in self._returned_at.items()
+            if server_id not in down and now - returned_at < OUTAGE_SETTLE_SEC
+        }
+        return down | frozenset(self._returned_at)
 
 
 def blamed_relay(relays: tuple[RelayReading, ...], policy: LossPolicy) -> Optional[int]:
@@ -180,6 +274,8 @@ class LossTracker:
     incidents: dict[int, RelayIncident] = field(default_factory=dict)
     # адрес → (релей, уровень) → с какого момента потери держатся на уровне
     _above: dict[str, dict[tuple[int, int], float]] = field(default_factory=dict)
+    # О чём пишет автоотключение — на время одного evaluate()
+    _spoken: Spoken = field(default_factory=dict)
 
     def reset(self) -> None:
         self.episodes.clear()
@@ -187,8 +283,12 @@ class LossTracker:
         self._above.clear()
 
     def evaluate(self, observations: dict[str, list[RelayReading]], policy: LossPolicy,
-                 now: float, total_only: frozenset[str] = frozenset()) -> list[AlertEvent]:
-        """total_only — адреса с галочкой «только полные потери» (total_only_targets)."""
+                 now: float, total_only: frozenset[str] = frozenset(),
+                 held: frozenset[str] = frozenset(), spoken: Optional[Spoken] = None) -> list[AlertEvent]:
+        """total_only — адреса с галочкой «только полные потери» (total_only_targets),
+        held — адреса серверов, о недоступности которых уже сказано (held_targets),
+        spoken — адреса, о которых пишет сводка автоотключения (QuarantineRunner.spoken_targets)."""
+        self._spoken = spoken or {}
         total_policy = policy.total_only()
 
         def policy_for(target: str) -> LossPolicy:
@@ -198,7 +298,7 @@ class LossTracker:
         events = []
         for target in sorted(set(observations) | set(self.episodes)):
             relays = tuple(sorted(observations.get(target, []), key=lambda r: -r.reading.loss_pct))
-            event = self._step(target, relays, policy_for(target), now)
+            event = self._step(target, relays, policy_for(target), now, target in held)
             if event is not None:
                 events.append(event)
         return self._group_by_relay(events, observations, policy, now)
@@ -226,9 +326,50 @@ class LossTracker:
             default=0,
         )
 
+    def _reach(self, target: str, watchers: int, policy: LossPolicy, now: float) -> int:
+        """Наивысший уровень, который держит не меньше заданной доли релеев адреса.
+        Считается релей, продержавший уровень всё удержание — как при открытии
+        эпизода: минута без ответа всем релеям узкий сбой общим не делает."""
+        timers = self._above.get(target, {})
+        for level in range(policy.top_level(), policy.first_level - 1, -1):
+            lossy = sum(
+                1 for (_, held_level), since in timers.items()
+                if held_level == level and now - since >= policy.sustained_sec
+            )
+            if lossy and lossy * 100 >= policy.wide_share_pct * watchers:
+                return level
+        return 0
+
+    def _declared_dead(self, target: str) -> bool:
+        return target in self._spoken and self._spoken[target] is None
+
+    def _auto_disable_tells(self, target: str, policy: LossPolicy, now: float) -> bool:
+        """Об адресе уже пишет сводка автоотключения: он объявлен неработающим либо каждый
+        релей, который теряет его всё удержание, в ней назван. Счёт по удержанию, а не по
+        нынешним потерям: всплеск на неназванном релее второго сообщения не даёт."""
+        if target not in self._spoken:
+            return False
+        named = self._spoken[target]
+        if named is None:
+            return True
+        return all(
+            relay_id in named for (relay_id, _), since in self._above.get(target, {}).items()
+            if now - since >= policy.sustained_sec
+        )
+
+    def _worth_telling(self, target: str, watchers: int, policy: LossPolicy, now: float) -> bool:
+        if self._auto_disable_tells(target, policy, now):
+            return False
+        if policy.scope is LossScope.ALL:
+            return True
+        needed = policy.top_level() if policy.scope is LossScope.DEAD else policy.first_level
+        return self._reach(target, watchers, policy, now) >= needed
+
     def _step(self, target: str, relays: tuple[RelayReading, ...], policy: LossPolicy,
-              now: float) -> Optional[LossEvent]:
-        level = self._level(target, now, policy.sustained_sec)
+              now: float, held: bool = False) -> Optional[LossEvent]:
+        # Придержанный адрес не открывает эпизод, не повышает уровень и не шлёт
+        # напоминаний. Таймеры идут: потери, пережившие придержку, объявятся сразу
+        level = 0 if held else self._level(target, now, policy.sustained_sec)
         episode = self.episodes.get(target)
         if episode is None:
             if level == 0:
@@ -238,22 +379,28 @@ class LossTracker:
             # через минуту пришло бы «почти не отвечает»
             level = self._level(target, now, 0)
             blamed = blamed_relay(relays, policy)
+            told = self._worth_telling(target, len(relays), policy, now)
             self.episodes[target] = Episode(level=level, opened_at=now, last_data_at=now,
-                                            notified_at=now, blamed_relay_id=blamed)
-            return LossEvent(EventKind.NEW, target, level, relays, blamed)
+                                            notified_at=now, blamed_relay_id=blamed, announced=told)
+            return LossEvent(EventKind.NEW, target, level, relays, blamed, quiet=not told)
 
+        if self._declared_dead(target):
+            # Дальше об адресе пишет сводка автоотключения — и о возврате скажет она
+            episode.announced = False
         blamed = episode.blamed_relay_id
         if blamed is not None:
             if all(r.relay_id != blamed for r in relays):
                 # Без виноватого релея остальные выглядели бы затишьем — ждём его
                 relays = ()
-            elif self._level(target, now, policy.sustained_sec, skip_relay=blamed):
+            elif not held and self._level(target, now, policy.sustained_sec, skip_relay=blamed):
+                told = self._worth_telling(target, len(relays), policy, now)
                 episode.blamed_relay_id = None
                 episode.level = self._level(target, now, 0)
                 episode.last_data_at = now
                 episode.notified_at = now
                 episode.calm_since = None
-                return LossEvent(EventKind.NEW, target, episode.level, relays)
+                episode.announced = episode.announced or told
+                return LossEvent(EventKind.NEW, target, episode.level, relays, quiet=not told)
 
         if not relays:
             episode.calm_since = None
@@ -262,22 +409,35 @@ class LossTracker:
             return None
         episode.last_data_at = now
 
+        calm = all(r.reading.loss_pct < policy.recovery_bound() for r in relays)
+        if level and not episode.announced and self._worth_telling(target, len(relays), policy, now):
+            # Узкий сбой стал общим, уровень сообщений подняли либо об адресе перестало писать
+            # автоотключение: о начале ещё не писали. Нужен релей, теряющий адрес всё удержание, —
+            # остаток потерь ниже порога новостью не делается. Уровень — нынешний: эпизод мог
+            # открыться при полных потерях, а остались частичные. У придержанного адреса уровня
+            # нет: «стал общим» там — упавший сервер, о котором уже сказано
+            episode.announced = True
+            episode.level = self._level(target, now, 0)
+            episode.calm_since = None
+            episode.notified_at = now
+            return LossEvent(EventKind.NEW, target, episode.level, relays, blamed)
+
         if level > episode.level:
             episode.level = level
             episode.calm_since = None
             episode.notified_at = now
-            return LossEvent(EventKind.WORSE, target, level, relays, blamed)
+            return LossEvent(EventKind.WORSE, target, level, relays, blamed, quiet=not episode.announced)
 
-        if all(r.reading.loss_pct < policy.recovery_bound() for r in relays):
+        if calm:
             if episode.calm_since is None:
                 episode.calm_since = now
             if now - episode.calm_since >= policy.calm_sec:
                 del self.episodes[target]
-                return LossEvent(EventKind.RECOVERED, target, 0, relays, blamed)
+                return LossEvent(EventKind.RECOVERED, target, 0, relays, blamed, quiet=not episode.announced)
             return None
         episode.calm_since = None
 
-        if policy.reminder_sec and now - episode.notified_at >= policy.reminder_sec:
+        if not held and episode.announced and policy.reminder_sec and now - episode.notified_at >= policy.reminder_sec:
             episode.notified_at = now
             return LossEvent(EventKind.STILL, target, episode.level, relays, blamed)
         return None
@@ -293,19 +453,33 @@ class LossTracker:
         for event in events:
             if event.blamed_relay_id is not None:
                 events_by_relay.setdefault(event.blamed_relay_id, []).append(event)
-        names = {r.relay_id: r.relay_name for relays in observations.values() for r in relays}
+        names: dict[int, str] = {}
+        # Релей → сколько адресов он проверяет: от этого считается доля потерянных
+        watched: Counter[int] = Counter()
+        for relays in observations.values():
+            for relay in relays:
+                names[relay.relay_id] = relay.relay_name
+                watched[relay.relay_id] += 1
 
         result: list[AlertEvent] = [e for e in events if e.blamed_relay_id is None]
-        for relay_id in sorted(set(blamed_targets) | set(self.incidents)):
+        # Релей из одних событий — закрылся его последний адрес: «снизились» по нему тоже событие
+        for relay_id in sorted(set(blamed_targets) | set(self.incidents) | set(events_by_relay)):
             targets = blamed_targets.get(relay_id, [])
             own_events = events_by_relay.get(relay_id, [])
             incident = self.incidents.get(relay_id)
+            # События адресов проблемы наружу не выходят — их заменяет событие релея. Поэтому
+            # о проблеме пишется и тогда, когда писать положено хотя бы об одном её адресе.
+            # Проблема, каждый адрес которой уже назван сводкой автоотключения, — та же новость
+            told = not all(self._auto_disable_tells(target, policy, now) for target in targets) and (
+                self._relay_worth_telling(len(targets), watched[relay_id], policy)
+                or any(self.episodes[target].announced for target in targets)
+            )
 
             if incident is None:
                 if len(targets) < RELAY_MIN_TARGETS:
                     result.extend(own_events)
                     continue
-                incident = RelayIncident(names.get(relay_id, f"#{relay_id}"), now, now, len(targets))
+                incident = RelayIncident(names.get(relay_id, f"#{relay_id}"), now, now, len(targets), told)
                 self.incidents[relay_id] = incident
                 result.append(self._relay_event(RelayEventKind.OPEN, relay_id, incident, targets, observations))
                 continue
@@ -315,7 +489,15 @@ class LossTracker:
                 # Адреса закрылись без данных (релей пропал) — проблема закрывается так же молча
                 if any(e.kind is EventKind.RECOVERED for e in own_events):
                     result.append(RelayEvent(RelayEventKind.RECOVERED, relay_id, incident.relay_name,
-                                             incident.reported))
+                                             incident.reported, quiet=not incident.announced))
+                continue
+
+            if not incident.announced and told:
+                # Проблема релея доросла до общей либо уровень сообщений подняли: о начале ещё не писали
+                incident.announced = True
+                incident.reported = len(targets)
+                incident.notified_at = now
+                result.append(self._relay_event(RelayEventKind.OPEN, relay_id, incident, targets, observations))
                 continue
 
             if len(targets) > incident.reported:
@@ -327,10 +509,19 @@ class LossTracker:
                                                     observations, added))
                 continue
 
-            if policy.reminder_sec and now - incident.notified_at >= policy.reminder_sec:
+            if incident.announced and policy.reminder_sec and now - incident.notified_at >= policy.reminder_sec:
                 incident.notified_at = now
                 result.append(self._relay_event(RelayEventKind.STILL, relay_id, incident, targets, observations))
         return result
+
+    @staticmethod
+    def _relay_worth_telling(lost: int, watched: int, policy: LossPolicy) -> bool:
+        """Проблема релея общая, когда он один теряет не меньше заданной доли своих адресов."""
+        if policy.scope is LossScope.ALL:
+            return True
+        if policy.scope is LossScope.DEAD:
+            return False
+        return watched > 0 and lost * 100 >= policy.wide_share_pct * watched
 
     @staticmethod
     def _relay_event(kind: RelayEventKind, relay_id: int, incident: RelayIncident, targets: list[str],
@@ -345,7 +536,7 @@ class LossTracker:
                     other_relays.add(relay.relay_id)
         readings.sort(key=lambda reading: -reading.loss_pct)
         return RelayEvent(kind, relay_id, incident.relay_name, len(targets), tuple(readings),
-                          len(other_relays), added)
+                          len(other_relays), added, quiet=not incident.announced)
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +572,14 @@ def _rtt_text(reading: LossReading, ru: bool) -> str:
     return f"{reading.rtt_ms:.0f} {'мс' if ru else 'ms'}"
 
 
+def _loss_text(reading: LossReading, ru: bool) -> str:
+    """Процент потерь; у сервера, молчащего на проверку «как клиент», процента нет —
+    подключения до него доходят."""
+    if reading.answers is False:
+        return "не отвечает как клиент" if ru else "no reply to the client check"
+    return f"{reading.loss_pct:g}%"
+
+
 def _relay_lines(event: LossEvent, policy: LossPolicy, ru: bool) -> list[str]:
     if event.kind is EventKind.RECOVERED:
         worst = max(r.reading.loss_pct for r in event.relays)
@@ -389,7 +588,7 @@ def _relay_lines(event: LossEvent, policy: LossPolicy, ru: bool) -> list[str]:
     quiet_bound = policy.recovery_bound()
     lossy = [r for r in event.relays if r.reading.loss_pct >= quiet_bound]
     lines = [
-        f"• {html.escape(r.relay_name)} — {r.reading.loss_pct:g}% ({_rtt_text(r.reading, ru)})"
+        f"• {html.escape(r.relay_name)} — {_loss_text(r.reading, ru)} ({_rtt_text(r.reading, ru)})"
         for r in lossy
     ]
     quiet = len(event.relays) - len(lossy)
@@ -513,7 +712,9 @@ def _pack(sections: list[tuple[str, list[str]]], limit: int) -> list[str]:
 
 def format_digest(events: list[AlertEvent], owners: dict[str, str], policy: LossPolicy,
                   lang: str, limit: int = MESSAGE_LIMIT) -> list[str]:
-    """Все изменения проверки — одним сообщением, при нехватке места — частями."""
+    """Все изменения проверки — одним сообщением, при нехватке места — частями.
+    События, оставленные уровнем сообщений только истории, сюда не идут."""
+    events = [event for event in events if not event.quiet]
     if not events:
         return []
     lang = _lang(lang)
@@ -548,7 +749,7 @@ def history_text(event: AlertEvent, owners: dict[str, str], lang: str) -> str:
     where = f"{event.target} ({owners[ip]})" if ip in owners else event.target
     if event.kind is EventKind.RECOVERED:
         return f"{title}: {where}"
-    parts = ", ".join(f"{r.relay_name} {r.reading.loss_pct:g}%" for r in event.relays[:5])
+    parts = ", ".join(f"{r.relay_name} {_loss_text(r.reading, ru)}" for r in event.relays[:5])
     return f"{title}: {where} — {LEVEL_NAMES[lang][event.level]} ({parts})"
 
 
@@ -559,6 +760,8 @@ class HistoryRecord:
     recovered: bool
     message: str
     details: dict
+    # В Telegram событие не уходило
+    quiet: bool = False
 
 
 def history_records(events: list[AlertEvent], owners: dict[str, str], lang: str) -> list[HistoryRecord]:
@@ -581,7 +784,7 @@ def history_records(events: list[AlertEvent], owners: dict[str, str], lang: str)
                 ],
             }
             records.append(HistoryRecord(event.relay_id, event.relay_name, recovered,
-                                         history_text(event, owners, lang), details))
+                                         history_text(event, owners, lang), details, event.quiet))
             continue
         if not event.relays:
             continue
@@ -598,5 +801,5 @@ def history_records(events: list[AlertEvent], owners: dict[str, str], lang: str)
         }
         worst = event.relays[0]
         records.append(HistoryRecord(worst.relay_id, worst.relay_name, recovered,
-                                     history_text(event, owners, lang), details))
+                                     history_text(event, owners, lang), details, event.quiet))
     return records

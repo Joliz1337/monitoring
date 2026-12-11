@@ -2,13 +2,17 @@
 
 import asyncio
 import csv
+import hashlib
 import ipaddress
+import json
 import logging
+import os
 import re
 import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -19,9 +23,22 @@ from typing import Optional
 from uuid import uuid4
 
 import psutil
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 
+from app.capabilities import Access, Domain, get_policy
 from app.config import get_settings
 from app.services import cpu_affinity
+from app.services.dest_ban_state import get_dest_ban_state
+from app.services.haproxy_dest_ban_config import ACL_FILE_NAME, ACL_NAME, apply_dest_ban, strip_dest_ban
+from app.services.haproxy_live_apply import (
+    LIVE_MIN_HAPROXY,
+    LivePlan,
+    LiveRefusal,
+    ReloadReason,
+    apply_live,
+    live_plan_or_refusal,
+)
 from app.services.host_executor import get_host_executor
 
 logger = logging.getLogger(__name__)
@@ -61,8 +78,17 @@ CERTBOT_ISSUE_TIMEOUT_SEC = 120
 CERTBOT_RENEW_TIMEOUT_SEC = 300
 
 STATS_SOCKET_TIMEOUT_SEC = 3.0
+LOADED_MARK_NAME = "haproxy_loaded.json"
+DEST_BAN_VERSION_UNKNOWN = "HAProxy is not installed or its version is unknown"
 CONFIG_UNCHANGED_MESSAGE = "Config unchanged, reload skipped"
+CONFIG_RELOADED_MESSAGE = "Config applied and reloaded"
 STATS_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+# Ответ на set ssl cert: открыта новая транзакция или заменено содержимое незавершённой
+SSL_CERT_TRANSACTION_OPENED = ("Transaction created", "Transaction updated")
+SSL_CERT_COMMITTED = "Success!"
+# Строка show ssl cert <путь> об отданном клиентам сертификате: 40 шестнадцатеричных цифр без разделителей
+SSL_CERT_FINGERPRINT_LINE = "SHA1 FingerPrint:"
+_SSL_CERT_FINGERPRINT = re.compile(rf"^{re.escape(SSL_CERT_FINGERPRINT_LINE)}\s*([0-9A-Fa-f]{{40}})\s*$", re.MULTILINE)
 
 
 class StatsSocketUnavailableError(OSError):
@@ -147,9 +173,22 @@ class CertbotResult:
     timed_out: bool = False
 
 
+@dataclass
+class RebuiltCert:
+    """combined.pem после пересборки; rewritten — его байты изменились."""
+    path: Path
+    rewritten: bool
+
+
 class HAProxyManager:
     """Manages HAProxy configuration via native systemd service"""
-    
+
+    # Пробная проверка конфига со вставкой запрета назначений: (отпечаток проверенного текста,
+    # причина отказа) — один и тот же текст HAProxy дважды не проверяет
+    _dest_ban_verdict: Optional[tuple[str, Optional[str]]] = None
+    # Причина, по которой вставка сейчас не стоит, хотя должна
+    _dest_ban_insert_error: Optional[str] = None
+
     def __init__(self):
         self.settings = get_settings()
         self.config_path = self.settings.haproxy_config
@@ -165,8 +204,67 @@ class HAProxyManager:
         self._stats_cache_time: float = 0
         self._stats_cache_ttl: float = 2.0
         self._cert_info_cache: dict[str, tuple[float, dict]] = {}
-        # Конфиг, который агент сам загрузил в HAProxy последним reload
+        # Держится от записи файла до того, как знание о загруженном конфиге устоялось (запомнено
+        # или откачено); повторный вход — у apply_config поверх _config_rollback
+        self._config_change_lock = threading.RLock()
+        # Конфиг, к которому агент сам привёл HAProxy последним reload или правкой через сокет
         self._loaded_config: Optional[str] = None
+        self._loaded_mark_path = Path(self.settings.traffic_db_path).parent / LOADED_MARK_NAME
+        # Долг reload: часть правки ушла в сокет, а запасной reload не прошёл — HAProxy работает не с
+        # восстановленным файлом, пока reload не удастся. Только в памяти: после рестарта агента
+        # загруженное и так неизвестно, и первое применение перезагрузит HAProxy
+        self._reload_owed = False
+        self._owed_reload_failing = False
+        self._recall_loaded()
+
+    @contextmanager
+    def config_settled(self) -> Iterator[None]:
+        """Внутри блока изменение конфига не идёт: файл на диске, HAProxy и знание о загруженном
+        конфиге не в середине правки. Фоновые круги, которые по файлу шлют команды HAProxy,
+        проходят целиком внутри него; чтение конфига и сокета этот замок не берёт."""
+        with self._config_change_lock:
+            yield
+
+    def _remember_loaded(self, content: str) -> None:
+        self._loaded_config = content
+        try:
+            self._replace_mark(json.dumps({"sha256": self._sha256(content)}).encode('utf-8'))
+        except OSError as e:
+            logger.warning("Failed to write the loaded HAProxy config mark: %s", e)
+
+    def _forget_loaded(self) -> None:
+        self._loaded_config = None
+        try:
+            self._loaded_mark_path.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning("Failed to delete the loaded HAProxy config mark: %s", e)
+
+    def _recall_loaded(self) -> None:
+        """После рестарта агента HAProxy продолжает работать с конфигом, который
+        агент загрузил раньше: отметка с хешем это подтверждает, пока файл не менялся."""
+        try:
+            mark = json.loads(self._loaded_mark_path.read_text(encoding='utf-8'))
+            content = self._read_config()
+            if mark["sha256"] == self._sha256(content):
+                self._loaded_config = content
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+
+    @staticmethod
+    def _sha256(content: str) -> str:
+        return hashlib.sha256(content.encode('utf-8')).hexdigest()
+
+    def _replace_mark(self, data: bytes) -> None:
+        self._loaded_mark_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._loaded_mark_path.with_name(f"{self._loaded_mark_path.name}.{uuid4().hex}.tmp")
+        try:
+            with open(tmp_path, 'wb') as tmp:
+                tmp.write(data)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, self._loaded_mark_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     @staticmethod
     def _is_domain(target: str) -> bool:
@@ -211,10 +309,28 @@ class HAProxyManager:
     def _write_config(self, content: str):
         """Write HAProxy config file"""
         # Кто бы ни переписал файл, загружен ли он в HAProxy — агенту уже неизвестно
-        self._loaded_config = None
+        self._forget_loaded()
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        self.config_path.write_text(self._normalize_config(content), encoding='utf-8')
-    
+        self._replace_config(self._normalize_config(content).encode('utf-8'))
+
+    def _replace_config(self, data: bytes) -> None:
+        """Конфиг целиком или никак: запись во временный файл рядом и rename.
+
+        Запись поверх файла при сбое питания или падении агента оставляла конфиг
+        обрезанным — HAProxy не поднимался после перезагрузки, а читающие в этот
+        момент видели пустой файл."""
+        tmp_path = self.config_path.with_name(f"{self.config_path.name}.{uuid4().hex}.tmp")
+        try:
+            with open(tmp_path, 'wb') as tmp:
+                tmp.write(data)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            if self.config_path.exists():
+                shutil.copymode(self.config_path, tmp_path)
+            os.replace(tmp_path, self.config_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
     @contextmanager
     def _config_rollback(self) -> Iterator[Callable[[], None]]:
         """Снимок конфига на время правки; отдаёт функцию отката и удаляет снимок
@@ -222,21 +338,23 @@ class HAProxyManager:
 
         Имя снимка уникально: с общим haproxy.cfg.bak откат одной операции
         подхватывал снимок другой, шедшей параллельно, и возвращал конфиг к
-        чужому состоянию."""
-        backup_path: Optional[Path] = None
-        if self.config_path.exists():
-            backup_path = self.config_path.with_name(f"{self.config_path.name}.{uuid4().hex}.bak")
-            shutil.copy(self.config_path, backup_path)
+        чужому состоянию. Вся правка идёт под замком изменения конфига: файл
+        на диске может откатиться, и фоновым кругам по нему действовать нельзя."""
+        with self._config_change_lock:
+            backup_path: Optional[Path] = None
+            if self.config_path.exists():
+                backup_path = self.config_path.with_name(f"{self.config_path.name}.{uuid4().hex}.bak")
+                shutil.copy(self.config_path, backup_path)
 
-        def rollback() -> None:
-            if backup_path and backup_path.exists():
-                shutil.copy(backup_path, self.config_path)
+            def rollback() -> None:
+                if backup_path and backup_path.exists():
+                    self._replace_config(backup_path.read_bytes())
 
-        try:
-            yield rollback
-        finally:
-            if backup_path:
-                backup_path.unlink(missing_ok=True)
+            try:
+                yield rollback
+            finally:
+                if backup_path:
+                    backup_path.unlink(missing_ok=True)
 
     def _read_nofile_limit(self) -> int:
         """HAProxy's real RLIMIT_NOFILE ceiling, from the tuning facts file.
@@ -393,8 +511,8 @@ defaults
     timeout server-fin 5s
     option dontlognull
     option redispatch
+    option contstats
     option tcp-smart-accept
-    option tcp-smart-connect
     option splice-request
     option splice-response
     option clitcpka
@@ -423,8 +541,9 @@ resolvers mydns
     def init_config(self) -> tuple[bool, str]:
         """Initialize base HAProxy config if not exists"""
         if not self.config_path.exists():
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            self._write_config(self._generate_base_config())
+            with self._config_change_lock:
+                self.config_path.parent.mkdir(parents=True, exist_ok=True)
+                self._write_config(self._generate_base_config())
             logger.info("HAProxy config initialized")
             return True, "Config initialized"
         return True, "Config already exists"
@@ -599,7 +718,11 @@ resolvers mydns
 
     def read_live_proxies(self) -> list[dict]:
         """Срез show stat мимо кэша get_stats: после смены весов нужен текущий."""
-        return self._parse_show_stat(self.runtime_command("show stat"))
+        reply = self.runtime_command("show stat")
+        # Ответ без заголовка — сбой чтения, а не конфиг без серверов
+        if not reply.lstrip().startswith("#"):
+            raise StatsSocketUnavailableError("HAProxy did not answer 'show stat'")
+        return self._parse_show_stat(reply)
 
     def worker_pid(self) -> Optional[str]:
         """Pid воркера, ответившего на сокете: после reload он другой."""
@@ -688,6 +811,7 @@ resolvers mydns
                 "backup": row.get("bck") == "1",
                 "lastchg": cls._stat_int(row.get("lastchg")),
                 "downtime": cls._stat_int(row.get("downtime")),
+                "chkdown": cls._stat_int(row.get("chkdown")),
             }
 
             proxy = proxies.setdefault(pxname, {
@@ -1136,7 +1260,129 @@ resolvers mydns
         except Exception as e:
             logger.error(f"Failed to create combined cert for {domain}: {e}")
             return None
-    
+
+    def _rebuild_combined_cert(self, domain: str) -> Optional[RebuiltCert]:
+        before = self._file_bytes(self._get_cert_path(domain))
+        combined = self._create_combined_cert(domain)
+        if combined is None:
+            return None
+        return RebuiltCert(combined, self._file_bytes(combined) != before)
+
+    @staticmethod
+    def _file_bytes(path: Path) -> Optional[bytes]:
+        try:
+            return path.read_bytes()
+        except OSError:
+            return None
+
+    def refresh_certificate(self, combined: Path) -> bool:
+        """Изменившийся на диске сертификат — в работающий HAProxy без reload. True — reload
+        из-за этого файла не нужен; False — без reload HAProxy отдавал бы старый сертификат."""
+        if not self.is_running():
+            return True
+        try:
+            pem_lines = [line for line in combined.read_text(encoding='utf-8').splitlines() if line.strip()]
+        except (OSError, UnicodeDecodeError) as e:
+            logger.warning("Cannot read certificate %s for HAProxy: %s", combined, e)
+            return False
+
+        path = str(combined)
+        try:
+            with self.config_settled():
+                if path not in self._listed_ssl_certs():
+                    # Путь в конфиге панели начинается со своего каталога сертификатов, поэтому
+                    # сверяется хвост: HAProxy держит файл под другим путём — помочь может только reload
+                    referenced = f"/{combined.parent.name}/{combined.name}" in self._read_config()
+                    if referenced:
+                        logger.info("HAProxy does not list certificate %s the config refers to, "
+                                    "falling back to reload", path)
+                    return not referenced
+                refusal = self._replace_ssl_cert(path, pem_lines)
+                if refusal is not None:
+                    self.runtime_command(f"abort ssl cert {path}")
+                    logger.warning("HAProxy refused certificate %s, falling back to reload: %s",
+                                   path, refusal.strip())
+                    return False
+        except OSError as e:
+            logger.warning("HAProxy socket failed while replacing certificate %s: %s", path, e)
+            return False
+        logger.info("Certificate %s replaced in HAProxy without reload", path)
+        return True
+
+    def _listed_ssl_certs(self) -> set[str]:
+        # Строка «*путь» — незавершённая транзакция, а не загруженный файл
+        return {line.strip() for line in self.runtime_command("show ssl cert").splitlines()}
+
+    def _replace_ssl_cert(self, path: str, pem_lines: list[str]) -> Optional[str]:
+        """set + commit ssl cert; ответ HAProxy, если он отказал, иначе None."""
+        # Ввод после «<<» кончается первой пустой строкой, поэтому внутри PEM их нет, а
+        # завершающую даёт перевод строки, который _query_stats_socket ставит после команды
+        payload = "\n".join(pem_lines)
+        reply = self.runtime_command(f"set ssl cert {path} <<\n{payload}\n")
+        if not any(marker in reply for marker in SSL_CERT_TRANSACTION_OPENED):
+            return reply
+        reply = self.runtime_command(f"commit ssl cert {path}")
+        return None if SSL_CERT_COMMITTED in reply else reply
+
+    def _load_certificates(self, rebuilt: list[RebuiltCert], haproxy_restarted: bool = False) -> None:
+        """Пересобранные сертификаты — в работающий HAProxy: изменившиеся файлы и те, что он отдаёт
+        не такими, как на диске, идут через сокет, а не принятые им — одним reload.
+
+        Сверка с отданным догоняет то, что пропускает сравнение байтов одного прогона: прошлый отказ
+        с несработавшим reload, сбой агента между записью и загрузкой, второе имя того же каталога,
+        ручной старт HAProxy, пока он стоял под certbot."""
+        if not rebuilt or not self.is_running():
+            return
+        # Поднятый после certbot HAProxy прочитал новые файлы сам: по байтам грузить нечего
+        changed = [] if haproxy_restarted else [cert.path for cert in rebuilt if cert.rewritten]
+        # Reload не подхватит чужой непроверенный конфиг, транзакция сертификата не попадёт на reload
+        with self.config_settled():
+            stale = self._stale_certificates([cert.path for cert in rebuilt if cert.path not in changed])
+            # Сначала все через сокет: не пройди reload, принятые уже работают
+            refused = [combined for combined in changed + stale if not self.refresh_certificate(combined)]
+            if not refused:
+                return
+            success, message = self._reload_from_file(auto_start=False)
+            if not success:
+                logger.error("HAProxy still serves old certificates %s: %s",
+                             ", ".join(map(str, refused)), message)
+
+    def _stale_certificates(self, files: list[Path]) -> list[Path]:
+        """Файлы, под чьим путём HAProxy отдаёт другой сертификат; список путей — один на прогон."""
+        if not files:
+            return []
+        try:
+            listed = self._listed_ssl_certs()
+        except OSError as e:
+            logger.warning("HAProxy socket failed while listing certificates: %s", e)
+            return []
+        return [combined for combined in files if str(combined) in listed and self._serves_stale(combined)]
+
+    def _serves_stale(self, combined: Path) -> bool:
+        # При сомнении — не устарел: главный признак остаётся смена байтов, а неожиданный формат
+        # ответа или файла не должен оборачиваться reload на каждом прогоне
+        on_disk = self._file_fingerprint(combined)
+        if on_disk is None:
+            return False
+        path = str(combined)
+        try:
+            match = _SSL_CERT_FINGERPRINT.search(self.runtime_command(f"show ssl cert {path}"))
+        except OSError as e:
+            logger.warning("HAProxy socket failed while checking certificate %s: %s", path, e)
+            return False
+        if match is None or match.group(1).lower() == on_disk:
+            return False
+        logger.info("HAProxy serves another certificate than %s holds", path)
+        return True
+
+    @staticmethod
+    def _file_fingerprint(combined: Path) -> Optional[str]:
+        # Первый сертификат файла HAProxy отдаёт клиентам, его отпечаток и печатает show ssl cert <путь>
+        try:
+            return x509.load_pem_x509_certificate(combined.read_bytes()).fingerprint(hashes.SHA1()).hex()
+        except (OSError, ValueError):
+            return None
+
     def add_rule(self, rule: HAProxyRule) -> tuple[bool, str]:
         """Add new rule to config"""
         if self.rule_exists(rule.name):
@@ -1240,7 +1486,7 @@ backend {backend_name}
 """
 
             content = content.replace(RULES_END_MARKER, new_block + RULES_END_MARKER)
-            self._write_config(content)
+            self._write_config(self._with_dest_ban(content))
 
             is_valid, error = self.check_config()
             if not is_valid:
@@ -1248,13 +1494,13 @@ backend {backend_name}
                 return False, f"Config validation failed: {error}"
 
             # Reload with auto_start=False - don't fail if service not running
-            success, reload_msg = self.reload(auto_start=False)
+            success, reload_msg = self._reload_from_file(auto_start=False)
             if not success:
                 rollback()
                 return False, f"Reload failed: {reload_msg}"
 
         # Return message based on reload result
-        if "not running" in reload_msg or "stopped" in reload_msg:
+        if self._left_stopped(reload_msg):
             return True, f"Rule created ({reload_msg})"
         return True, "Rule created"
 
@@ -1280,7 +1526,8 @@ backend {backend_name}
             )
             content = re.sub(r'\n{3,}', '\n\n', content)
 
-            self._write_config(content)
+            # Второй набор удалённого правила остался бы в файле секцией без хозяина
+            self._write_config(self._with_dest_ban(content))
 
             is_valid, error = self.check_config()
             if not is_valid:
@@ -1288,13 +1535,13 @@ backend {backend_name}
                 return False, f"Config validation failed: {error}"
 
             # Reload with auto_start=False - don't fail if service not running
-            success, reload_msg = self.reload(auto_start=False)
+            success, reload_msg = self._reload_from_file(auto_start=False)
             if not success:
                 rollback()
                 return False, f"Reload failed: {reload_msg}"
 
         # Return message based on reload result
-        if "not running" in reload_msg or "stopped" in reload_msg:
+        if self._left_stopped(reload_msg):
             return True, f"Rule deleted ({reload_msg})"
         return True, "Rule deleted"
     
@@ -1386,7 +1633,7 @@ backend {backend_name}
                         lines[i] = line.replace('send-proxy', 'send-proxy check-send-proxy')
                 content = '\n'.join(lines)
 
-            self._write_config(content)
+            self._write_config(self._with_dest_ban(content))
 
             is_valid, error = self.check_config()
             if not is_valid:
@@ -1394,13 +1641,13 @@ backend {backend_name}
                 return False, f"Config validation failed: {error}"
 
             # Reload with auto_start=False - don't fail if service not running
-            success, reload_msg = self.reload(auto_start=False)
+            success, reload_msg = self._reload_from_file(auto_start=False)
             if not success:
                 rollback()
                 return False, f"Reload failed: {reload_msg}"
 
         # Return message based on reload result
-        if "not running" in reload_msg or "stopped" in reload_msg:
+        if self._left_stopped(reload_msg):
             return True, f"Rule updated ({reload_msg})"
         return True, "Rule updated"
     
@@ -1430,17 +1677,28 @@ backend {backend_name}
             self._sync_silent_drop_guard(config_content)
             return True, CONFIG_UNCHANGED_MESSAGE, False
 
+        # Фоновые круги шлют команды HAProxy по файлу на диске, а он до конца правки может
+        # откатиться: круг, прошедший в этом окне, менял бы HAProxy в обход отката
+        with self._config_change_lock:
+            return self._change_config(config_content, reload_after, ensure_started)
+
+    def _change_config(self, config_content: str, reload_after: bool, ensure_started: bool) -> tuple[bool, str, bool]:
+        """Запись, проверка и применение нового конфига; ответ — как у apply_config."""
+        # До записи: запись стирает знание о загруженном конфиге, а план и откат считаются от него
+        loaded = self.loaded_config()
+        live_plan = self._live_plan(loaded, config_content) if reload_after and not ensure_started else None
+
         with self._config_rollback() as rollback:
             try:
                 self._write_config(config_content)
             except Exception as e:
-                rollback()
+                self._roll_back_untouched(rollback, loaded)
                 return False, f"Failed to write config: {e}", False
 
             # Validate config
             is_valid, error = self.check_config()
             if not is_valid:
-                rollback()
+                self._roll_back_untouched(rollback, loaded)
                 return False, f"Config validation failed: {error}", False
 
             # До reload: иначе новые воркеры успели бы выпустить RST наружу
@@ -1449,36 +1707,225 @@ backend {backend_name}
             if not reload_after:
                 return True, "Config applied (reload skipped)", False
 
+            if isinstance(live_plan, LivePlan):
+                refusal = self._apply_live(live_plan)
+                if refusal is None:
+                    self._remember_loaded(config_content)
+                    return True, f"Config applied without reload: {live_plan.summary()}", False
+            else:
+                refusal = live_plan
+                if refusal is not None:
+                    logger.info("HAProxy config needs a reload: %s", refusal.reason)
+
             # ensure_started=True поднимает остановленный сервис (start + enable),
             # иначе только reload работающего, а остановленный остаётся лежать
-            success, reload_msg = self.reload(auto_start=ensure_started)
+            success, reload_msg = self._reload_from_file(auto_start=ensure_started)
             if not success:
+                # Откат и тут: файл мог пройти haproxy -c, но не подняться
                 rollback()
+                if refusal is not None and refusal.touched:
+                    self._owe_reload(refusal.reason, reload_msg)
                 return False, f"Reload failed: {reload_msg}", False
 
-        # Check if HAProxy was actually reloaded or just config saved
-        if "not running" in reload_msg or "stopped" in reload_msg:
+        if self._left_stopped(reload_msg):
             return True, f"Config applied ({reload_msg})", False
-        self._loaded_config = config_content
-        return True, "Config applied and reloaded", True
+        self._remember_loaded(config_content)
+        # Причина — в журнал синхронизации панели: без неё массовые reload на релеях нечем объяснить
+        if refusal is None:
+            return True, CONFIG_RELOADED_MESSAGE, True
+        return True, f"{CONFIG_RELOADED_MESSAGE} ({refusal.reason})", True
 
     def _prepare_config(self, content: str) -> str:
         """Конфиг панели с поправками под этот сервер — ровно то, что ляжет на диск."""
+        # Первым: остальные поправки (resolvers у доменов) достаются и строкам второго набора
+        content = self._with_dest_ban(content)
         content = self._patch_dns_resolvers(content)
         content = self._ensure_global_maxconn(content)
         content = self._ensure_global_pipesize(content)
         content = cpu_affinity.apply(content, psutil.cpu_count() or 1)
         return self._normalize_config(self._add_silent_drop_rst_ttl(content))
 
+    @property
+    def dest_ban_acl_path(self) -> Path:
+        """Список пойманных клиентов для ACL запрета назначений: лежит рядом с конфигом."""
+        return self.config_path.with_name(ACL_FILE_NAME)
+
+    def dest_ban_refusal(self) -> Optional[str]:
+        """Почему запрет назначений на этой ноде не действует; None — действует."""
+        return self._dest_ban_node_refusal() or self._dest_ban_insert_error
+
+    def _dest_ban_node_refusal(self) -> Optional[str]:
+        policy = get_policy()
+        # Запрет приходит через раздел ipset; без этой проверки он менял бы конфиг в обход закрытого haproxy
+        if not policy.unrestricted and policy.grants.get(Domain.HAPROXY, Access.NONE) is not Access.WRITE:
+            return "HAProxy changes are closed by NODE_CAPABILITIES"
+        version = self._haproxy_version()
+        if version is None:
+            return DEST_BAN_VERSION_UNKNOWN
+        if version < LIVE_MIN_HAPROXY:
+            return (f"HAProxy {'.'.join(map(str, version))} is older than "
+                    f"{'.'.join(map(str, LIVE_MIN_HAPROXY))}")
+        return None
+
+    def _dest_ban_destinations(self) -> Optional[frozenset[str]]:
+        """Адреса для вставки. Пусто — вставок быть не должно. None — сейчас этого не узнать, и
+        конфиг остаётся как есть: `haproxy -v`, не ответивший один раз, — не «HAProxy старый»,
+        и вставку из-за такого сбоя не снимают."""
+        destinations = get_dest_ban_state().destinations
+        # Нода без списка версию HAProxy не спрашивает: таких большинство, а это вызов на хост
+        if not destinations:
+            return frozenset()
+        reason = self._dest_ban_node_refusal()
+        if reason is None:
+            return destinations
+        return None if reason == DEST_BAN_VERSION_UNKNOWN else frozenset()
+
+    def _with_dest_ban(self, content: str) -> str:
+        """Конфиг со вставками запрета назначений; без списка адресов прежние вставки вырезаются."""
+        destinations = self._dest_ban_destinations()
+        if destinations is not None:
+            content = self._dest_ban_checked_insert(
+                apply_dest_ban(content, destinations, self.dest_ban_acl_path.as_posix())
+            )
+        if ACL_NAME in content and not self.dest_ban_acl_path.exists():
+            # HAProxy не загрузит конфиг со ссылкой на отсутствующий файл; адреса в него пишет исполнитель
+            self.dest_ban_acl_path.parent.mkdir(parents=True, exist_ok=True)
+            self.dest_ban_acl_path.touch()
+        return content
+
+    def _dest_ban_checked_insert(self, candidate: str) -> str:
+        """Конфиг со вставкой, если HAProxy его принимает; иначе — без вставки. Профили принимают
+        сырой текст, и строка, которую нельзя повторить во второй секции, сделала бы рабочий
+        конфиг непроходящим проверку: встала бы раскатка профиля, а оператор увидел бы ошибку
+        в строках, которых не писал."""
+        if ACL_NAME not in candidate:
+            self._dest_ban_insert_error = None
+            return candidate
+        digest = self._sha256(candidate)
+        if self._dest_ban_verdict is None or self._dest_ban_verdict[0] != digest:
+            self._dest_ban_verdict = (digest, self._dest_ban_insert_fault(candidate))
+        self._dest_ban_insert_error = self._dest_ban_verdict[1]
+        return candidate if self._dest_ban_insert_error is None else strip_dest_ban(candidate)
+
+    def _dest_ban_insert_fault(self, candidate: str) -> Optional[str]:
+        valid, error = self._config_text_valid(candidate)
+        # Конфиг, который HAProxy не принимает и без вставки, — ошибка в самом конфиге: её покажет обычная проверка
+        if valid or not self._config_text_valid(strip_dest_ban(candidate))[0]:
+            return None
+        logger.error("Destination ban insert makes the HAProxy config invalid, the config is used without it: %s", error)
+        return f"HAProxy rejected the config with the insert: {error.splitlines()[0] if error else 'no details'}"
+
+    def _config_text_valid(self, text: str) -> tuple[bool, str]:
+        """Проверка текста конфига HAProxy в файле рядом с рабочим, сам рабочий не трогается."""
+        probe = self.config_path.with_name(f"{self.config_path.name}.{uuid4().hex}.check")
+        try:
+            probe.write_bytes(self._normalize_config(text).encode('utf-8'))
+            result = self._executor.execute_sync(f"haproxy -c -f {probe}", timeout=30)
+        except OSError as e:
+            # Не смогли проверить — не повод считать вставку виноватой
+            logger.warning("Failed to probe the HAProxy config with the destination ban insert: %s", e)
+            return True, ""
+        finally:
+            probe.unlink(missing_ok=True)
+        return result.success, (result.stderr or result.stdout or "").strip()
+
+    def reapply_dest_ban(self) -> Optional[tuple[bool, str, bool]]:
+        """Привести конфиг на диске к текущему списку адресов запрета назначений; ответ — как у
+        apply_config. None — вставки и так на месте: apply_config при неизвестном загруженном
+        конфиге перезагрузил бы HAProxy впустую, а на ноде без конфига создал бы пустой."""
+        with self._config_change_lock:
+            current = self._read_config()
+            if not current or self._with_dest_ban(current) == current:
+                return None
+            return self.apply_config(current)
+
+    def loaded_config(self) -> Optional[str]:
+        """Конфиг, с которым работает HAProxy: его загрузил сам агент, и файл на диске с тех
+        пор тот же. None — неизвестно: в том числе пока новый файл записан, а проверен или
+        применён ещё нет. После рестарта агента загруженное подтверждает отметка на диске."""
+        loaded = self._loaded_config
+        if loaded is None or loaded != self._read_config():
+            return None
+        return loaded
+
     def _is_loaded(self, content: str) -> bool:
-        """С этим конфигом HAProxy уже работает: его загрузил сам агент, файл с тех
-        пор никто не трогал, сервис запущен. После рестарта агента это неизвестно —
-        первое применение всегда идёт через reload."""
-        return (
-            content == self._loaded_config
-            and content == self._read_config()
-            and self.is_running()
-        )
+        """С этим конфигом HAProxy уже работает и сервис запущен; иначе первое применение идёт через reload."""
+        return content == self.loaded_config() and self.is_running()
+
+    def _roll_back_untouched(self, rollback: Callable[[], None], loaded: Optional[str]) -> None:
+        """Откат до reload и команд сокета: HAProxy не трогали ни мы, ни фоновые круги (они ждут
+        замка изменения конфига), и вернувшийся файл — тот, с которым он работает. Без этого
+        один отклонённый конфиг стоил бы reload при следующем сохранении."""
+        rollback()
+        if loaded is not None and self._read_config() == loaded:
+            self._remember_loaded(loaded)
+
+    def _live_plan(self, loaded: Optional[str], content: str) -> LivePlan | LiveRefusal:
+        """План правки через сокет или причина reload. План есть, только когда HAProxy
+        работает ровно с файлом на диске (`loaded`): от другого конфига разница считалась бы неверно."""
+        if loaded is None:
+            return ReloadReason.LOADED_UNKNOWN.refusal()
+        plan = live_plan_or_refusal(loaded, content)
+        if isinstance(plan, LiveRefusal):
+            return plan
+        if not self.is_running():
+            return ReloadReason.HAPROXY_STOPPED.refusal()
+        # Пустой план сокету ничего не шлёт: правка без смысла не стоит reload и на старом HAProxy
+        if plan.is_empty:
+            return plan
+        version = self._haproxy_version()
+        if version is None:
+            return ReloadReason.VERSION_UNKNOWN.refusal()
+        if version < LIVE_MIN_HAPROXY:
+            return ReloadReason.OLD_HAPROXY.refusal(version=".".join(map(str, LIVE_MIN_HAPROXY)))
+        return plan
+
+    def _apply_live(self, plan: LivePlan) -> Optional[LiveRefusal]:
+        refusal = apply_live(plan, self.runtime_command, self.read_live_proxies)
+        if refusal is not None:
+            logger.warning("HAProxy live apply refused, falling back to reload: %s", refusal.reason)
+            return LiveRefusal(ReloadReason.SOCKET_REFUSED.value.format(detail=refusal.reason), refusal.touched)
+        logger.info("HAProxy config applied without reload: %s", plan.summary())
+        return None
+
+    @staticmethod
+    def _left_stopped(reload_message: str) -> bool:
+        """reload лишь сохранил конфиг: HAProxy остановлен и прочитает файл при старте."""
+        return "not running" in reload_message or "stopped" in reload_message
+
+    def _reload_from_file(self, auto_start: bool) -> tuple[bool, str]:
+        """reload под замком изменения конфига: удавшийся привёл HAProxy к файлу на диске и снял долг reload."""
+        success, message = self.reload(auto_start=auto_start)
+        if success:
+            self._reload_owed = self._owed_reload_failing = False
+        return success, message
+
+    def _owe_reload(self, live_reason: str, reload_message: str) -> None:
+        self._reload_owed, self._owed_reload_failing = True, False
+        logger.error("HAProxy may run servers that are not in its config: the change was partly sent through the "
+                     "stats socket (%s) and the fallback reload failed (%s). The config file is restored; the agent "
+                     "retries the reload until it succeeds", live_reason, reload_message)
+
+    def settle_reload_debt(self) -> None:
+        """Повтор reload, оставшегося долгом: HAProxy должен работать с восстановленным файлом, а не с
+        частью команд сокета. Долга нет — ни файла, ни сокета, ни systemctl."""
+        if not self._reload_owed:
+            return
+        with self.config_settled():
+            # Пока ждали замка, долг мог снять reload применения
+            if not self._reload_owed:
+                return
+            success, message = self._reload_from_file(auto_start=False)
+            if not success:
+                if not self._owed_reload_failing:
+                    logger.warning("Owed HAProxy reload failed again, will retry: %s", message)
+                self._owed_reload_failing = True
+                return
+            if self._left_stopped(message):
+                logger.info("HAProxy is stopped: the owed reload is dropped, it reads the restored config at start")
+                return
+            self._remember_loaded(self._read_config())
+            logger.info("Owed HAProxy reload done: HAProxy runs the restored config")
     
     def get_available_certs(self) -> list[str]:
         """Get list of available certificates from /etc/letsencrypt/live/"""
@@ -1657,6 +2104,7 @@ backend {backend_name}
 
             cmd.extend(["--standalone", "-d", domain])
             error_log = None
+            rebuilt: list[RebuiltCert] = []
 
             try:
                 result = await self._run_certbot(cmd, CERTBOT_ISSUE_TIMEOUT_SEC)
@@ -1669,7 +2117,10 @@ backend {backend_name}
                     # Find the actual cert directory (may have -0001 suffix)
                     cert_dir = await asyncio.to_thread(self._find_cert_dir, domain)
                     if cert_dir:
-                        await asyncio.to_thread(self._create_combined_cert, cert_dir.name)
+                        # certonly продлевает на месте сертификат, которому подошёл срок, — файл может быть в работе
+                        rebuilt_cert = await asyncio.to_thread(self._rebuild_combined_cert, cert_dir.name)
+                        if rebuilt_cert:
+                            rebuilt.append(rebuilt_cert)
                         message = f"Certificate for {domain} generated successfully"
                         logger.info(message)
                         success = True
@@ -1693,6 +2144,7 @@ backend {backend_name}
             finally:
                 await asyncio.to_thread(self._reclaim_port_80, resume_haproxy)
 
+            await asyncio.to_thread(self._load_certificates, rebuilt, resume_haproxy)
             return success, message, error_log
 
         elif method == "webroot":
@@ -1712,7 +2164,9 @@ backend {backend_name}
                 if result.returncode == 0:
                     cert_dir = await asyncio.to_thread(self._find_cert_dir, domain)
                     if cert_dir:
-                        await asyncio.to_thread(self._create_combined_cert, cert_dir.name)
+                        rebuilt_cert = await asyncio.to_thread(self._rebuild_combined_cert, cert_dir.name)
+                        if rebuilt_cert:
+                            await asyncio.to_thread(self._load_certificates, [rebuilt_cert])
                     return True, f"Certificate for {domain} generated successfully", None
 
                 error_log = (
@@ -1740,6 +2194,8 @@ backend {backend_name}
             logger.warning(f"Could not stop HAProxy: {stop_error}")
 
         renewed = []
+        # Отдельно от renewed: файлы, переписанные до сбоя, HAProxy тоже должен получить
+        rebuilt: list[RebuiltCert] = []
         try:
             logger.info("Running certbot renew --non-interactive")
 
@@ -1765,8 +2221,10 @@ backend {backend_name}
 
             for domain in available_certs:
                 logger.info(f"Processing certificate for {domain}")
-                if await asyncio.to_thread(self._create_combined_cert, domain):
+                rebuilt_cert = await asyncio.to_thread(self._rebuild_combined_cert, domain)
+                if rebuilt_cert:
                     renewed.append(domain)
+                    rebuilt.append(rebuilt_cert)
                 else:
                     failed.append(domain)
                     logger.warning(f"Failed to update combined cert for {domain}")
@@ -1788,9 +2246,7 @@ backend {backend_name}
         finally:
             await asyncio.to_thread(self._reclaim_port_80, resume_haproxy)
 
-        if renewed:
-            await asyncio.to_thread(self.reload, auto_start=False)
-
+        await asyncio.to_thread(self._load_certificates, rebuilt, resume_haproxy)
         return success, message, renewed
 
     async def renew_certificate(self, domain: str) -> tuple[bool, str, Optional[str]]:
@@ -1817,6 +2273,7 @@ backend {backend_name}
             logger.warning(f"Could not stop HAProxy: {stop_error}")
 
         output_log = ""
+        rebuilt: list[RebuiltCert] = []
         try:
             # Use certonly --standalone like during generation (more reliable than renew)
             # This explicitly uses standalone authenticator and doesn't depend on renewal config
@@ -1857,7 +2314,9 @@ backend {backend_name}
                 # Find the cert directory (may have suffix like -0001) and update combined cert
                 renewed_cert_dir = await asyncio.to_thread(self._find_cert_dir, domain)
                 if renewed_cert_dir:
-                    await asyncio.to_thread(self._create_combined_cert, renewed_cert_dir.name)
+                    rebuilt_cert = await asyncio.to_thread(self._rebuild_combined_cert, renewed_cert_dir.name)
+                    if rebuilt_cert:
+                        rebuilt.append(rebuilt_cert)
                     message = f"Certificate for {domain} renewed successfully"
                     success = True
                     logger.info(message)
@@ -1878,9 +2337,7 @@ backend {backend_name}
         finally:
             await asyncio.to_thread(self._reclaim_port_80, resume_haproxy)
 
-        if success:
-            await asyncio.to_thread(self.reload, auto_start=False)
-        
+        await asyncio.to_thread(self._load_certificates, rebuilt, resume_haproxy)
         return success, message, output_log
     
     def get_all_certs_info(self) -> list[dict]:
@@ -1975,7 +2432,8 @@ backend {backend_name}
         fullchain_file = cert_dir / "fullchain.pem"
         privkey_file = cert_dir / "privkey.pem"
         combined_file = cert_dir / "combined.pem"
-        
+        combined_before = self._file_bytes(combined_file)
+
         try:
             # Validate certificate before saving
             with tempfile.NamedTemporaryFile(mode='w', suffix='.pem', delete=False) as tmp:
@@ -2008,8 +2466,6 @@ backend {backend_name}
 
             self._invalidate_cert_info(cert_dir)
             logger.info(f"Uploaded certificate for {domain}")
-            return True, f"Certificate for {domain} uploaded successfully"
-            
         except Exception as e:
             # Cleanup on error
             fullchain_file.unlink(missing_ok=True)
@@ -2019,7 +2475,10 @@ backend {backend_name}
                 cert_dir.rmdir()
             logger.error(f"Failed to upload certificate: {e}")
             return False, f"Failed to upload: {e}"
-    
+
+        self._load_certificates([RebuiltCert(combined_file, self._file_bytes(combined_file) != combined_before)])
+        return True, f"Certificate for {domain} uploaded successfully"
+
 
 # Singleton instance
 _manager: Optional[HAProxyManager] = None

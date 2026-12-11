@@ -4,11 +4,12 @@
 цикла (номер цикла — remnawave_geo_ingest.cycle_version()).
 """
 
+import ipaddress
 import math
-from collections import OrderedDict
-from dataclasses import dataclass
+from collections import OrderedDict, defaultdict
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import Literal, Optional
+from typing import Literal, Mapping, Optional, Sequence
 
 from sqlalchemy import distinct, func as sql_func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,8 +26,14 @@ from app.services.remnawave_geo_ingest import (
 COMPARE_LAG = timedelta(hours=24)
 NODE_LIST_FRESHNESS = timedelta(days=1)
 USERS_PER_ROW = 3
+# Ноды подсети собраны со всех её адресов: на большом парке их сотни на строку,
+# а ответ страницы лежит в кэше до следующего цикла сбора
+NODES_PER_SUBNET = 20
 USER_HISTORY_LIMIT = 500
 CACHE_MAX_ENTRIES = 256
+
+SUBNET_PREFIX = 24
+SUBNET_SIZE = 256
 
 SortColumn = Literal["last_seen", "ip", "city", "provider"]
 SORT_SQL: dict[str, str] = {
@@ -35,6 +42,24 @@ SORT_SQL: dict[str, str] = {
     "city": "g.place",
     "provider": "g.as_org",
 }
+SUBNET_SORT_SQL: dict[str, str] = {
+    "last_seen": "t.last_seen",
+    "ip": "t.subnet",
+    "city": "t.place",
+    "provider": "t.as_org",
+}
+GEO_COLUMNS = ("country_code", "place", "asn", "as_org")
+
+# Только канонический IPv4 сворачивается в /24: ровно такие строки перечисляет
+# subnet_hosts, поэтому счётчик подсети сходится со списком, которым она раскрывается
+_OCTET = "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
+IPV4_SQL_PATTERN = f"^({_OCTET}[.]){{3}}{_OCTET}$"
+SUBNET_HOSTS_FILTER = "{column} = ANY(CAST(:subnet_hosts AS text[]))"
+# Запрос со списком адресов планируется под сам список. После нескольких вызовов
+# PostgreSQL переводит подготовленный запрос на общий план, а в нём строка сверяется
+# со списком перебором, а не по хешу: 12 800 адресов страницы на 500 000 строк
+# снимка — 46 с вместо 0,3 с (замер на PostgreSQL 16)
+CUSTOM_PLAN_SQL = "SET LOCAL plan_cache_mode = force_custom_plan"
 
 BBox = tuple[float, float, float, float]
 
@@ -52,6 +77,7 @@ class IpTableQuery:
     place: Optional[tuple[str, str]] = None
     node: Optional[str] = None
     search: Optional[str] = None
+    subnets: tuple[str, ...] = ()
     active_only: bool = True
     sort: SortColumn = "last_seen"
     descending: bool = True
@@ -331,15 +357,37 @@ def _geo_filter_sql(query: IpTableQuery, params: dict) -> Optional[str]:
     return "SELECT g.ip FROM ip_geo g WHERE " + " AND ".join(conditions)
 
 
-def _ips_table_sql(query: IpTableQuery) -> tuple[str, dict]:
-    params: dict = {"limit": query.limit, "offset": query.offset}
+def subnet_hosts(subnet: str) -> list[str]:
+    """Адреса, которые сворачиваются в этот ключ: 256 адресов /24 или сам адрес."""
+    try:
+        network = ipaddress.IPv4Network(subnet)
+    except ValueError:
+        return [subnet]
+    if network.prefixlen != SUBNET_PREFIX:
+        return [subnet]
+    return [str(address) for address in network]
+
+
+def _subnet_sql(ip: str) -> str:
+    """Ключ свёртки: /24 для IPv4, сам адрес для остального (IPv6 не сворачивается)."""
+    return f"CASE WHEN {ip} ~ '{IPV4_SQL_PATTERN}' THEN regexp_replace({ip}, '[0-9]+$', '0/24') ELSE {ip} END"
+
+
+def _ip_rows_sql(query: IpTableQuery, params: dict) -> tuple[str, str]:
+    """CTE и FROM … WHERE строк «один IP» — общая часть таблицы IP и страницы подсетей."""
     geo_ips = _geo_filter_sql(query, params)
+    if query.subnets:
+        # Подсеть задана списком адресов, а не выражением над каждой строкой:
+        # равенство адресу идёт по индексу истории
+        params["subnet_hosts"] = [host for subnet in query.subnets for host in subnet_hosts(subnet)]
     if query.active_only:
         filters = []
         if query.node:
             filters.append(":node = ANY(s.node_uuids)")
         if geo_ips:
             filters.append(f"s.source_ip IN ({geo_ips})")
+        if query.subnets:
+            filters.append(SUBNET_HOSTS_FILTER.format(column="s.source_ip"))
         where = ("WHERE " + " AND ".join(filters)) if filters else ""
         base = f"""
             SELECT s.source_ip AS ip, max(s.last_seen) AS last_seen,
@@ -354,6 +402,8 @@ def _ips_table_sql(query: IpTableQuery) -> tuple[str, dict]:
             filters.append("h.node_uuid = :node")
         if geo_ips:
             filters.append(f"h.source_ip IN ({geo_ips})")
+        if query.subnets:
+            filters.append(SUBNET_HOSTS_FILTER.format(column="h.source_ip"))
         base = f"""
             SELECT h.source_ip AS ip, max(h.last_seen) AS last_seen,
                    array_agg(DISTINCT h.user_id) AS user_ids,
@@ -374,21 +424,78 @@ def _ips_table_sql(query: IpTableQuery) -> tuple[str, dict]:
         params["q"] = f"%{query.search}%"
         params["q_exact"] = query.search
 
-    direction = "DESC" if query.descending else "ASC"
-    sql = f"""
+    online_where = ("WHERE " + SUBNET_HOSTS_FILTER.format(column="source_ip")) if query.subnets else ""
+    ctes = f"""
         WITH b AS ({base}),
-             o AS (SELECT source_ip, max(last_seen) AS last_seen FROM xray_stats GROUP BY source_ip)
-        SELECT b.ip, COALESCE(o.last_seen, b.last_seen) AS last_seen, (o.source_ip IS NOT NULL) AS online,
-               b.user_ids, b.node_uuids,
-               g.country_code, g.place, g.lat, g.lon, g.asn, g.as_org,
-               count(*) OVER () AS total
+             o AS (SELECT source_ip, max(last_seen) AS last_seen FROM xray_stats {online_where} GROUP BY source_ip)"""
+    source = f"""
         FROM b
         LEFT JOIN o ON o.source_ip = b.ip
         LEFT JOIN ip_geo g ON g.ip = b.ip
-        {where}
+        {where}"""
+    return ctes, source
+
+
+def _ips_table_sql(query: IpTableQuery, with_subnet: bool = False) -> tuple[str, dict]:
+    params: dict = {"limit": query.limit, "offset": query.offset}
+    ctes, source = _ip_rows_sql(query, params)
+    subnet_column = f"{_subnet_sql('b.ip')} AS subnet," if with_subnet else ""
+    direction = "DESC" if query.descending else "ASC"
+    sql = f"""{ctes}
+        SELECT b.ip, COALESCE(o.last_seen, b.last_seen) AS last_seen, (o.source_ip IS NOT NULL) AS online,
+               b.user_ids, b.node_uuids, {subnet_column}
+               g.country_code, g.place, g.lat, g.lon, g.asn, g.as_org,
+               count(*) OVER () AS total
+        {source}
         ORDER BY {SORT_SQL[query.sort]} {direction} NULLS LAST, b.ip
         LIMIT :limit OFFSET :offset"""
     return sql, params
+
+
+def _subnets_page_sql(query: IpTableQuery) -> tuple[str, dict]:
+    """Страница подсетей. Сворачивать нужно до LIMIT: подсеть, свёрнутая внутри страницы
+    из 50 IP, рвалась бы между страницами. Город и провайдер здесь — только ключи сортировки."""
+    params: dict = {"limit": query.limit, "offset": query.offset}
+    ctes, source = _ip_rows_sql(query, params)
+    direction = "DESC" if query.descending else "ASC"
+    sql = f"""{ctes}
+        SELECT t.subnet, t.ips, t.last_seen, t.online,
+               count(*) OVER () AS total, sum(t.ips) OVER () AS ips_total
+        FROM (
+            SELECT {_subnet_sql('b.ip')} AS subnet, count(*) AS ips,
+                   max(COALESCE(o.last_seen, b.last_seen)) AS last_seen,
+                   bool_or(o.source_ip IS NOT NULL) AS online,
+                   min(g.place) AS place, min(g.as_org) AS as_org
+            {source}
+            GROUP BY 1
+        ) t
+        ORDER BY {SUBNET_SORT_SQL[query.sort]} {direction} NULLS LAST, t.subnet
+        LIMIT :limit OFFSET :offset"""
+    return sql, params
+
+
+def collapse_subnets(page: Sequence[Mapping], members: Sequence[Mapping]) -> list[dict]:
+    """Строки подсетей страницы: пользователи и ноды — со всех адресов подсети, место и
+    провайдер — с адреса, виденного последним (members идут от свежих к старым)."""
+    by_subnet: dict[str, list[Mapping]] = defaultdict(list)
+    for member in members:
+        by_subnet[member["subnet"]].append(member)
+
+    rows = []
+    for subnet_row in page:
+        group = by_subnet.get(subnet_row["subnet"], [])
+        latest = group[0] if group else {}
+        rows.append({
+            "subnet": subnet_row["subnet"],
+            "ips": subnet_row["ips"],
+            "last_seen": subnet_row["last_seen"],
+            "online": subnet_row["online"],
+            "user_ids": sorted({uid for member in group for uid in member["user_ids"]}),
+            "node_uuids": sorted({uuid for member in group for uuid in (member["node_uuids"] or [])}),
+            "latest_ip": latest.get("ip"),
+            **{column: latest.get(column) for column in GEO_COLUMNS},
+        })
+    return rows
 
 
 async def _usernames(db: AsyncSession, user_ids: set[int]) -> dict[int, Optional[str]]:
@@ -413,6 +520,21 @@ def _node_brief(uuid: str, nodes: dict[str, RemnawaveNodeCache]) -> dict:
     return {"uuid": uuid, "name": node.name if node else None, "country_code": node.country_code if node else None}
 
 
+async def _history_since(db: AsyncSession, query: IpTableQuery, now: datetime) -> Optional[datetime]:
+    if query.active_only:
+        return None
+    return now - timedelta(days=await history_days(db))
+
+
+async def _table_rows(db: AsyncSession, statement: tuple[str, dict], since: Optional[datetime]) -> Sequence[Mapping]:
+    sql, params = statement
+    if since is not None:
+        params["since"] = since
+    if "subnet_hosts" in params:
+        await db.execute(text(CUSTOM_PLAN_SQL))
+    return (await db.execute(text(sql), params)).mappings().all()
+
+
 async def ips_table(db: AsyncSession, query: IpTableQuery, now: datetime) -> dict:
     cycle = cycle_version()
     cache_key = ("ips", query)
@@ -420,10 +542,7 @@ async def ips_table(db: AsyncSession, query: IpTableQuery, now: datetime) -> dic
     if cached:
         return cached
 
-    sql, params = _ips_table_sql(query)
-    if not query.active_only:
-        params["since"] = now - timedelta(days=await history_days(db))
-    rows = (await db.execute(text(sql), params)).mappings().all()
+    rows = await _table_rows(db, _ips_table_sql(query), await _history_since(db, query, now))
 
     shown_users = {uid for r in rows for uid in sorted(r["user_ids"])[:USERS_PER_ROW]}
     usernames = await _usernames(db, shown_users)
@@ -450,6 +569,53 @@ async def ips_table(db: AsyncSession, query: IpTableQuery, now: datetime) -> dic
             for r in rows
         ],
         "total": rows[0]["total"] if rows else 0,
+    })
+
+
+async def subnets_table(db: AsyncSession, query: IpTableQuery, now: datetime) -> dict:
+    """Таблица IP, свёрнутая по /24: строка на подсеть. Сами адреса подсети отдаёт
+    ips_table с тем же фильтром и subnets — ответ страницы остаётся в 50 строк,
+    сколько бы адресов ни было в её подсетях."""
+    cycle = cycle_version()
+    cache_key = ("subnets", query)
+    cached = _cache.get(cycle, cache_key)
+    if cached:
+        return cached
+
+    since = await _history_since(db, query, now)
+    page = await _table_rows(db, _subnets_page_sql(query), since)
+    if not page:
+        return _cache.put(cycle, cache_key, {"rows": [], "total": 0, "ips_total": 0})
+
+    members_query = replace(
+        query, subnets=tuple(r["subnet"] for r in page), sort="last_seen", descending=True,
+        offset=0, limit=len(page) * SUBNET_SIZE,
+    )
+    members = await _table_rows(db, _ips_table_sql(members_query, with_subnet=True), since)
+    subnets = collapse_subnets(page, members)
+
+    usernames = await _usernames(db, {uid for s in subnets for uid in s["user_ids"][:USERS_PER_ROW]})
+    nodes = await _nodes_by_uuid(db, {uuid for s in subnets for uuid in s["node_uuids"][:NODES_PER_SUBNET]})
+    relays = await fleet_ip_names()
+
+    return _cache.put(cycle, cache_key, {
+        "rows": [
+            {
+                "subnet": s["subnet"],
+                "ips": s["ips"],
+                "last_seen": _iso(s["last_seen"]),
+                "online": s["online"],
+                "users": [{"id": uid, "username": usernames.get(uid)} for uid in s["user_ids"][:USERS_PER_ROW]],
+                "users_total": len(s["user_ids"]),
+                "nodes": [_node_brief(uuid, nodes) for uuid in s["node_uuids"][:NODES_PER_SUBNET]],
+                "nodes_total": len(s["node_uuids"]),
+                **{column: s[column] for column in GEO_COLUMNS},
+                "relay": relays.get(s["latest_ip"]),
+            }
+            for s in subnets
+        ],
+        "total": page[0]["total"],
+        "ips_total": int(page[0]["ips_total"]),
     })
 
 

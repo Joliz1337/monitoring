@@ -1,19 +1,31 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { motion } from 'framer-motion'
 import { ArrowDown, ArrowUp, ExternalLink, Globe, MapPin, Search, X } from 'lucide-react'
-import { remnawaveApi, type RemnawaveGeoIpRow, type RemnawaveGeoIpsParams } from '../../api/client'
+import {
+  remnawaveApi, type RemnawaveGeoIpRow, type RemnawaveGeoIpsParams, type RemnawaveGeoSubnetRow,
+} from '../../api/client'
+import { useToggleSet } from '../../hooks/useToggleSet'
 import { getFlag } from '../../utils/format'
+import { isSubnet } from '../../utils/subnet'
 import { CopyableIp } from '../ui/CopyableIp'
 import { Toggle } from '../ui/Toggle'
 import { Tooltip } from '../ui/Tooltip'
 import { formatAgo } from './geo'
 import { ProviderBadge } from './ProviderBadge'
+import { SubnetLabel } from './SubnetLabel'
 
 const PAGE_SIZE = 50
+const SUBNET_SIZE = 256
+const COLUMN_COUNT = 6
 const SEARCH_DEBOUNCE_MS = 300
 
 type SortColumn = NonNullable<RemnawaveGeoIpsParams['sort']>
+// Фильтр таблицы. С ним же подсеть запрашивает свои адреса — раскрытый список
+// сходится со счётчиком в свёрнутой строке
+type TableFilters = Omit<RemnawaveGeoIpsParams, 'subnet' | 'offset' | 'limit'>
+type IpRowData = Omit<RemnawaveGeoIpRow, 'lat' | 'lon'>
+type RowDetails = Omit<IpRowData, 'ip'>
 
 interface IpTableProps {
   bbox: string | null
@@ -31,16 +43,28 @@ export default function IpTable({ bbox, place, node, refreshKey, onClearPlace, o
   const [activeOnly, setActiveOnly] = useState(true)
   const [sort, setSort] = useState<SortColumn>('last_seen')
   const [dir, setDir] = useState<'asc' | 'desc'>('desc')
-  const [rows, setRows] = useState<RemnawaveGeoIpRow[]>([])
+  const [rows, setRows] = useState<RemnawaveGeoSubnetRow[]>([])
   const [total, setTotal] = useState(0)
+  const [ipsTotal, setIpsTotal] = useState(0)
   const [loading, setLoading] = useState(true)
+  const [expanded, toggleExpanded] = useToggleSet<string>()
 
   useEffect(() => {
     const timer = window.setTimeout(() => setSearch(searchInput.trim()), SEARCH_DEBOUNCE_MS)
     return () => window.clearTimeout(timer)
   }, [searchInput])
 
-  const filterKey = JSON.stringify([bbox, place, node, search, activeOnly, sort, dir])
+  const filters = useMemo<TableFilters>(() => ({
+    bbox: place ? undefined : bbox ?? undefined,
+    place: place ?? undefined,
+    node: node ?? undefined,
+    search: search || undefined,
+    active_only: activeOnly,
+    sort,
+    dir,
+  }), [bbox, place, node, search, activeOnly, sort, dir])
+
+  const filterKey = JSON.stringify(filters)
   const [page, setPage] = useState({ key: filterKey, offset: 0 })
   const offset = page.key === filterKey ? page.offset : 0
   const setOffset = (value: number) => setPage({ key: filterKey, offset: value })
@@ -49,24 +73,15 @@ export default function IpTable({ bbox, place, node, refreshKey, onClearPlace, o
   const fetchRows = useCallback(async () => {
     const id = ++requestId.current
     try {
-      const res = await remnawaveApi.getGeoIps({
-        bbox: place ? undefined : bbox ?? undefined,
-        place: place ?? undefined,
-        node: node ?? undefined,
-        search: search || undefined,
-        active_only: activeOnly,
-        sort,
-        dir,
-        offset,
-        limit: PAGE_SIZE,
-      })
+      const res = await remnawaveApi.getGeoSubnets({ ...filters, offset, limit: PAGE_SIZE })
       if (id !== requestId.current) return
       setRows(res.data.rows)
       setTotal(res.data.total)
+      setIpsTotal(res.data.ips_total)
     } catch { /* таблица останется с прошлыми данными до следующего обновления */ } finally {
       if (id === requestId.current) setLoading(false)
     }
-  }, [bbox, place, node, search, activeOnly, sort, dir, offset])
+  }, [filters, offset])
 
   useEffect(() => { fetchRows() }, [fetchRows, refreshKey])
 
@@ -88,8 +103,11 @@ export default function IpTable({ bbox, place, node, refreshKey, onClearPlace, o
         <div className="flex items-center gap-2 text-dark-200 text-sm font-medium">
           <Globe className="w-4 h-4" />
           {t('remnawave.geo.table_title')}
-          <span className="text-dark-500 font-normal">{total.toLocaleString()}</span>
+          <span className="text-dark-500 font-normal">{ipsTotal.toLocaleString()}</span>
         </div>
+        <span className="text-xs text-dark-500">
+          {t('remnawave.geo.table_subnets', { subnets: total.toLocaleString() })}
+        </span>
         {bbox && !place && (
           <span className="text-xs text-dark-500">{t('remnawave.geo.table_visible_area')}</span>
         )}
@@ -126,7 +144,7 @@ export default function IpTable({ bbox, place, node, refreshKey, onClearPlace, o
           <thead>
             <tr className="border-b border-dark-800/50 text-dark-400 text-left">
               <SortHeader label={t('remnawave.geo.table_activity')} column="last_seen" sort={sort} dir={dir} onSort={toggleSort} />
-              <SortHeader label={t('remnawave.geo.table_ip')} column="ip" sort={sort} dir={dir} onSort={toggleSort} />
+              <SortHeader label={t('remnawave.geo.table_subnet')} column="ip" sort={sort} dir={dir} onSort={toggleSort} />
               <th className="px-4 py-3 font-medium">{t('remnawave.geo.table_user')}</th>
               <th className="px-4 py-3 font-medium">{t('remnawave.geo.table_node')}</th>
               <SortHeader label={t('remnawave.geo.table_city')} column="city" sort={sort} dir={dir} onSort={toggleSort} />
@@ -135,15 +153,22 @@ export default function IpTable({ bbox, place, node, refreshKey, onClearPlace, o
           </thead>
           <tbody>
             {loading ? (
-              Array.from({ length: 5 }).map((_, i) => (
-                <tr key={i} className="border-b border-dark-800/30">
-                  <td colSpan={6} className="px-4 py-3"><div className="h-5 bg-dark-700/50 rounded-lg animate-pulse" /></td>
-                </tr>
-              ))
+              Array.from({ length: 5 }).map((_, i) => <SkeletonRow key={i} />)
             ) : rows.length === 0 ? (
-              <tr><td colSpan={6} className="text-center py-10 text-dark-500">{t('remnawave.geo.table_empty')}</td></tr>
+              <tr><td colSpan={COLUMN_COUNT} className="text-center py-10 text-dark-500">{t('remnawave.geo.table_empty')}</td></tr>
             ) : (
-              rows.map(row => <IpRow key={row.ip} row={row} lang={lang} onOpenUser={onOpenUser} />)
+              rows.map(row => (
+                <SubnetRows
+                  key={row.subnet}
+                  row={row}
+                  filters={filters}
+                  refreshKey={refreshKey}
+                  lang={lang}
+                  expanded={expanded.has(row.subnet)}
+                  onToggle={toggleExpanded}
+                  onOpenUser={onOpenUser}
+                />
+              ))
             )}
           </tbody>
         </table>
@@ -197,31 +222,95 @@ function SortHeader({ label, column, sort, dir, onSort }: {
   )
 }
 
-function IpRow({ row, lang, onOpenUser }: { row: RemnawaveGeoIpRow; lang: string; onOpenUser: (id: number) => void }) {
-  const { t } = useTranslation()
-  const [firstNode, ...otherNodes] = row.nodes
-  const firstUser = row.users[0]
+function SkeletonRow() {
+  return (
+    <tr className="border-b border-dark-800/30">
+      <td colSpan={COLUMN_COUNT} className="px-4 py-3"><div className="h-5 bg-dark-700/50 rounded-lg animate-pulse" /></td>
+    </tr>
+  )
+}
 
-  const openFirstUser = (e: React.MouseEvent) => {
-    if (!firstUser) return
-    // Копирование IP, ссылка и имена делают своё; выделение текста мышью — не клик по строке
-    if (e.target instanceof Element && e.target.closest('a, button, [role="button"]')) return
-    if (window.getSelection()?.toString()) return
-    onOpenUser(firstUser.id)
+// Копирование, ссылка и имена делают своё; отпускание мыши после выделения текста — не клик по строке
+function isRowClick(e: React.MouseEvent): boolean {
+  if (e.target instanceof Element && e.target.closest('a, button, [role="button"]')) return false
+  return !window.getSelection()?.toString()
+}
+
+interface RowsProps {
+  filters: TableFilters
+  refreshKey: number
+  lang: string
+  onOpenUser: (userId: number) => void
+}
+
+function SubnetRows({ row, expanded, onToggle, ...rest }: RowsProps & {
+  row: RemnawaveGeoSubnetRow
+  expanded: boolean
+  onToggle: (subnet: string) => void
+}) {
+  // IPv6 в подсети не сворачивается: бэкенд отдаёт такой адрес строкой на адрес
+  if (!isSubnet(row.subnet)) {
+    return <IpRow row={{ ...row, ip: row.subnet }} lang={rest.lang} onOpenUser={rest.onOpenUser} />
   }
 
   return (
+    <>
+      <tr
+        onClick={e => { if (isRowClick(e)) onToggle(row.subnet) }}
+        aria-expanded={expanded}
+        className="border-b border-dark-800/30 hover:bg-dark-800/20 transition-colors cursor-pointer"
+      >
+        <ActivityCell row={row} lang={rest.lang} />
+        <td className="px-4 py-2.5 whitespace-nowrap">
+          <SubnetLabel subnet={row.subnet} count={row.ips} expanded={expanded} />
+        </td>
+        <DetailCells row={row} nodesTotal={row.nodes_total} onOpenUser={rest.onOpenUser} />
+      </tr>
+      {expanded && <SubnetIps subnet={row.subnet} {...rest} />}
+    </>
+  )
+}
+
+function SubnetIps({ subnet, filters, refreshKey, lang, onOpenUser }: RowsProps & { subnet: string }) {
+  const { t } = useTranslation()
+  const [rows, setRows] = useState<RemnawaveGeoIpRow[] | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    remnawaveApi.getGeoIps({ ...filters, subnet, limit: SUBNET_SIZE })
+      .then(res => { if (alive) setRows(res.data.rows) })
+      // Прошлый список остаётся до следующего обновления; пустым он станет, только если его ещё не было
+      .catch(() => { if (alive) setRows(prev => prev ?? []) })
+    return () => { alive = false }
+  }, [subnet, filters, refreshKey])
+
+  if (rows === null) return <SkeletonRow />
+  if (rows.length === 0) {
+    return (
+      <tr className="border-b border-dark-800/30 bg-dark-900/40">
+        <td colSpan={COLUMN_COUNT} className="px-4 py-2.5 pl-12 text-dark-500">{t('remnawave.geo.table_empty')}</td>
+      </tr>
+    )
+  }
+  return <>{rows.map(row => <IpRow key={row.ip} row={row} lang={lang} onOpenUser={onOpenUser} nested />)}</>
+}
+
+function IpRow({ row, lang, onOpenUser, nested = false }: {
+  row: IpRowData
+  lang: string
+  onOpenUser: (id: number) => void
+  nested?: boolean
+}) {
+  const { t } = useTranslation()
+  const firstUser = row.users[0]
+
+  return (
     <tr
-      onClick={openFirstUser}
-      className={`border-b border-dark-800/30 hover:bg-dark-800/20 transition-colors ${firstUser ? 'cursor-pointer' : ''}`}
+      onClick={e => { if (firstUser && isRowClick(e)) onOpenUser(firstUser.id) }}
+      className={`border-b border-dark-800/30 hover:bg-dark-800/20 transition-colors ${nested ? 'bg-dark-900/40' : ''} ${firstUser ? 'cursor-pointer' : ''}`}
     >
-      <td className="px-4 py-2.5 whitespace-nowrap">
-        <span className="inline-flex items-center gap-2 text-dark-300">
-          <span className={`w-2 h-2 rounded-full ${row.online ? 'bg-green-400 shadow-sm shadow-green-400/50' : 'bg-dark-600'}`} />
-          {formatAgo(row.last_seen, lang)}
-        </span>
-      </td>
-      <td className="px-4 py-2.5 whitespace-nowrap">
+      <ActivityCell row={row} lang={lang} />
+      <td className={`px-4 py-2.5 whitespace-nowrap ${nested ? 'pl-12' : ''}`}>
         <span className="inline-flex items-center gap-2">
           <CopyableIp value={row.ip} className="font-mono text-dark-100" />
           <Tooltip label={t('remnawave.geo.check_host')}>
@@ -236,6 +325,36 @@ function IpRow({ row, lang, onOpenUser }: { row: RemnawaveGeoIpRow; lang: string
           </Tooltip>
         </span>
       </td>
+      <DetailCells row={row} onOpenUser={onOpenUser} />
+    </tr>
+  )
+}
+
+function ActivityCell({ row, lang }: { row: RowDetails; lang: string }) {
+  return (
+    <td className="px-4 py-2.5 whitespace-nowrap">
+      <span className="inline-flex items-center gap-2 text-dark-300">
+        <span className={`w-2 h-2 rounded-full ${row.online ? 'bg-green-400 shadow-sm shadow-green-400/50' : 'bg-dark-600'}`} />
+        {formatAgo(row.last_seen, lang)}
+      </span>
+    </td>
+  )
+}
+
+function DetailCells({ row, nodesTotal = row.nodes.length, onOpenUser }: {
+  row: RowDetails
+  // У подсети нод может быть больше, чем пришло в строке: бэкенд отдаёт первые и общее число
+  nodesTotal?: number
+  onOpenUser: (id: number) => void
+}) {
+  const { t } = useTranslation()
+  const [firstNode, ...otherNodes] = row.nodes
+  const otherNodesTotal = nodesTotal - 1
+  const otherNodeNames = otherNodes.map(n => n.name ?? n.uuid.slice(0, 8))
+  if (otherNodesTotal > otherNodes.length) otherNodeNames.push('…')
+
+  return (
+    <>
       <td className="px-4 py-2.5">
         <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5">
           {row.users.map(user => (
@@ -258,9 +377,9 @@ function IpRow({ row, lang, onOpenUser }: { row: RemnawaveGeoIpRow; lang: string
           <span className="inline-flex items-center gap-1.5 text-dark-200">
             <span>{getFlag(firstNode.country_code)}</span>
             <span className="truncate max-w-[140px]">{firstNode.name ?? firstNode.uuid.slice(0, 8)}</span>
-            {otherNodes.length > 0 && (
-              <Tooltip label={otherNodes.map(n => n.name ?? n.uuid.slice(0, 8)).join(', ')}>
-                <span className="text-xs text-dark-500 cursor-default">+{otherNodes.length}</span>
+            {otherNodesTotal > 0 && (
+              <Tooltip label={otherNodeNames.join(', ')}>
+                <span className="text-xs text-dark-500 cursor-default">+{otherNodesTotal}</span>
               </Tooltip>
             )}
           </span>
@@ -279,6 +398,6 @@ function IpRow({ row, lang, onOpenUser }: { row: RemnawaveGeoIpRow; lang: string
       <td className="px-4 py-2.5 max-w-[220px]">
         {row.relay ? <span className="text-dark-600">—</span> : <ProviderBadge asOrg={row.as_org} asn={row.asn} />}
       </td>
-    </tr>
+    </>
   )
 }

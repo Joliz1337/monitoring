@@ -15,17 +15,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session, async_session_maker
 from app.models import Server, FirewallProfile, FirewallSyncLog
+from app.services.blocklist_manager import get_blocklist_manager
 from app.services.firewall_proxy_guard import proxy_lockout_message
 from app.services.haproxy_profile_sync import is_server_online
 from app.services.http_client import get_node_apply_client, node_auth_headers
 from app.services.node_capabilities import Capability, denied_message, server_allows
 from app.services.node_sync_queue import KIND_FIREWALL_PROFILE, enqueue
+from app.services.profile_rollouts import NO_PROGRESS, RolloutProgress
 
 logger = logging.getLogger(__name__)
 
 MAX_CONCURRENT_SYNCS = 10
 APPLY_TIMEOUT_SECONDS = 120.0
 QUEUED_MESSAGE = "Сервер офлайн — синхронизация отложена до восстановления"
+ALLOWLIST_FIRST_MESSAGE = "Белый список не доставлен на ноду ({reason}) — профиль не применён"
 
 
 @dataclass
@@ -150,6 +153,17 @@ async def _sync_single_server(
         if lockout:
             return await _log_failure(db, server, profile_id, lockout, rules_hash)
 
+        # Белый список — раньше профиля: запрет входящих пропускает только свои
+        # правила и его. Без списка профиль отрезал бы от ноды панель и соседние
+        # ноды, и довезти список после этого было бы уже некому
+        allowlist_refusal = await get_blocklist_manager().deliver_allowlist(server)
+        if allowlist_refusal:
+            return await _log_failure(
+                db, server, profile_id,
+                ALLOWLIST_FIRST_MESSAGE.format(reason=allowlist_refusal), rules_hash,
+                retryable=queue_failures,
+            )
+
         try:
             client = get_node_apply_client(server)
             response = await client.post(
@@ -230,14 +244,21 @@ async def sync_profile_to_servers(
     profile: FirewallProfile,
     db: AsyncSession,
     server_ids: list[int] | None = None,
-    force: bool = False,
     queue_failures: bool = True,
+    progress: RolloutProgress = NO_PROGRESS,
 ) -> list[SyncResult]:
     """Раскатать профиль на все привязанные серверы (или подмножество).
+
+    «Принудительно» берётся из профиля, а не от вызывающего: раскатку запускают
+    ещё и правка правил, привязка сервера, очередь и авто-восстановление, и флаг
+    из запроса кнопки до них не доезжал.
 
     `queue_failures=False` — вызов из самой очереди отложенных синков: она разбирается
     с повторами сама, а собственная постановка долга обнулила бы её выдержку и
     превратила бы повторы в непрерывное долбление ноды.
+
+    `progress` узнаёт число серверов и итог по каждому сразу, как тот известен, —
+    по нему страница профиля показывает ход раскатки.
     """
     try:
         rules = json.loads(profile.rules_json) if profile.rules_json else []
@@ -255,6 +276,7 @@ async def sync_profile_to_servers(
 
     result = await db.execute(query)
     servers = list(result.scalars().all())
+    progress.expect(len(servers))
     if not servers:
         return []
 
@@ -287,15 +309,19 @@ async def sync_profile_to_servers(
     # до момента, когда очередь их догонит.
     results: list[SyncResult] = results_denied
     results.extend(await _queue_offline_servers(offline, profile.id, rules_hash))
+    for settled in results:
+        progress.record(settled)
 
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_SYNCS)
 
     async def _guarded(server: Server) -> SyncResult:
         async with semaphore:
-            return await _sync_single_server(
+            result = await _sync_single_server(
                 server, rules, profile.default_incoming, profile.default_outgoing,
-                rules_hash, profile.id, force, queue_failures,
+                rules_hash, profile.id, profile.force_apply, queue_failures,
             )
+        progress.record(result)
+        return result
 
     results.extend(await asyncio.gather(*[_guarded(s) for s in online]))
     return results

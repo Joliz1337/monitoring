@@ -1,10 +1,12 @@
 import asyncio
+import gzip
 import hashlib
 import ipaddress
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from sqlalchemy import select, update, bindparam, func
+from sqlalchemy import Row, select, text, update, bindparam, func
 from sqlalchemy.ext.asyncio import AsyncSession
 import re
 from urllib.parse import urlparse
@@ -20,15 +22,27 @@ from app.services.node_capabilities import (
 )
 
 from app.database import get_db
-from app.models import SERVER_NOTE_MAX_LENGTH, Server, MetricsSnapshot, ServerTraffic
+from app.models import SERVER_NOTE_MAX_LENGTH, Server, ServerTraffic
 from app.auth import verify_auth
-from app.services import ping_block
+from app.services import ping_block, ssh_access
 from app.services.blocklist_manager import get_blocklist_manager
 from app.services.fleet_history import FleetPeriod, load_fleet_history
-from app.services.metrics_rates import enrich_metrics_with_speeds
+from app.services.latest_metrics import get_latest_metrics
+from app.services.loss_registry import get_loss_registry
+from app.services.server_card_metrics import card_metrics
 from app.services.server_status import get_offline_threshold, resolve_status
 from app.services.time_sync import get_time_sync_service
+from app.services.torrent_ban_scope import enroll_folder_newcomers
 from app.services.net_utils import resolve_panel_ip
+from app.services.node_link import (
+    LinkState,
+    clean_link_addresses,
+    get_node_links,
+    link_candidates,
+    own_answer,
+    parse_link_addresses,
+    resolve_primary_ip,
+)
 from app.services.pki import build_installer_token
 from app.services.migration import (
     classify_server,
@@ -116,23 +130,33 @@ def to_iso_utc(dt: Optional[datetime]) -> Optional[str]:
     return dt.strftime('%Y-%m-%dT%H:%M:%S.') + f'{dt.microsecond // 1000:03d}Z'
 
 
-async def get_latest_snapshots_bulk(server_ids: list[int], db: AsyncSession) -> dict[int, MetricsSnapshot]:
-    """Get the most recent metrics snapshot for multiple servers in one query.
-    
-    Uses PostgreSQL DISTINCT ON for efficient index-only lookups on (server_id, timestamp DESC).
+_LATEST_SPEEDS_SQL = text("""
+    SELECT i.server_id,
+           s.net_rx_bytes_per_sec, s.net_tx_bytes_per_sec,
+           s.disk_read_bytes_per_sec, s.disk_write_bytes_per_sec
+    FROM unnest(CAST(:ids AS int[])) AS i(server_id)
+    CROSS JOIN LATERAL (
+        SELECT m.net_rx_bytes_per_sec, m.net_tx_bytes_per_sec,
+               m.disk_read_bytes_per_sec, m.disk_write_bytes_per_sec
+        FROM metrics_snapshots m
+        WHERE m.server_id = i.server_id
+        ORDER BY m.timestamp DESC
+        LIMIT 1
+    ) s
+""")
+
+
+async def get_latest_snapshots_bulk(server_ids: list[int], db: AsyncSession) -> dict[int, Row]:
+    """Скорости из последнего снапшота каждого сервера.
+
+    На сервер — один спуск с конца по индексу (server_id, timestamp). DISTINCT ON
+    по списку серверов читал и сортировал таблицу снапшотов целиком.
     """
     if not server_ids:
         return {}
-    
-    result = await db.execute(
-        select(MetricsSnapshot)
-        .where(MetricsSnapshot.server_id.in_(server_ids))
-        .order_by(MetricsSnapshot.server_id, MetricsSnapshot.timestamp.desc())
-        .distinct(MetricsSnapshot.server_id)
-    )
-    
-    snapshots = result.scalars().all()
-    return {s.server_id: s for s in snapshots}
+
+    result = await db.execute(_LATEST_SPEEDS_SQL, {"ids": server_ids})
+    return {row.server_id: row for row in result}
 
 
 # Окно трафика на карточке сервера — то же, что по умолчанию на странице трафика.
@@ -218,6 +242,7 @@ class ServerUpdate(BaseModel):
     folder: Optional[str] = None
     proxy_url: Optional[str] = None
     note: Optional[str] = None
+    reserve_link_addresses: Optional[str] = None
 
     @field_validator('url')
     @classmethod
@@ -230,6 +255,11 @@ class ServerUpdate(BaseModel):
     @classmethod
     def validate_proxy(cls, v: str | None) -> str | None:
         return validate_proxy_input(v)
+
+    @field_validator('reserve_link_addresses')
+    @classmethod
+    def validate_reserve_link_addresses(cls, v: str | None) -> str | None:
+        return clean_link_addresses(v)
 
     @field_validator('note')
     @classmethod
@@ -265,39 +295,84 @@ class RenameServerFolder(BaseModel):
 # Кэш тяжёлого ответа /servers?include_metrics=true. Метрики меняются раз в цикл
 # коллектора (~10с), поэтому в пределах TTL все вкладки операторов получают готовый
 # JSON без повторных запросов к БД и пересборки. ETag даёт браузеру 304 на неизменных
-# данных — вместо ~1 МБ на каждый поллинг при сотнях нод.
+# данных — вместо сотен килобайт на каждый поллинг при тысячах нод.
 _LIST_CACHE_TTL = 3.0
+# Список сжимается один раз на сборку и вне event loop: сжатие мегабайтного ответа
+# на каждый запрос останавливало бы бэкенд вместе со сбором метрик
+_LIST_GZIP_LEVEL = 5
+_monotonic = time.monotonic
+
+
+@dataclass(frozen=True)
+class CachedList:
+    body: bytes
+    gzipped: bytes
+    etag: str
+    built_at: float
+
+
 _list_cache_lock = asyncio.Lock()
-_list_cache_body: Optional[str] = None
-_list_cache_etag: str = ""
-_list_cache_at: float = 0.0
+_list_cache: Optional[CachedList] = None
+_list_generation = 0
 
 
 def _invalidate_list_cache() -> None:
     # Мутации раскладки (порядок, папки) должны быть видны сразу: иначе поллинг
     # в пределах TTL возвращает старый JSON и фронт откатывает optimistic-обновление.
-    global _list_cache_body, _list_cache_at
-    _list_cache_body = None
-    _list_cache_at = 0.0
+    global _list_cache, _list_generation
+    _list_cache = None
+    _list_generation += 1
 
 
-async def _get_cached_servers_list(db: AsyncSession) -> tuple[str, str]:
-    global _list_cache_body, _list_cache_etag, _list_cache_at
-    now = time.monotonic()
-    if _list_cache_body is not None and (now - _list_cache_at) < _LIST_CACHE_TTL:
-        return _list_cache_body, _list_cache_etag
+def _fresh_list() -> Optional[CachedList]:
+    if _list_cache is not None and (_monotonic() - _list_cache.built_at) < _LIST_CACHE_TTL:
+        return _list_cache
+    return None
+
+
+def _encode_list(payload: dict) -> tuple[bytes, bytes, str]:
+    body = json.dumps(payload, default=str).encode("utf-8")
+    etag = '"' + hashlib.md5(body).hexdigest() + '"'
+    return body, gzip.compress(body, compresslevel=_LIST_GZIP_LEVEL), etag
+
+
+async def _get_cached_servers_list(db: AsyncSession) -> CachedList:
+    global _list_cache
+    cached = _fresh_list()
+    if cached is not None:
+        return cached
 
     async with _list_cache_lock:
         # Повторная проверка: пока ждали лок, другой запрос мог пересобрать кэш.
-        now = time.monotonic()
-        if _list_cache_body is not None and (now - _list_cache_at) < _LIST_CACHE_TTL:
-            return _list_cache_body, _list_cache_etag
+        cached = _fresh_list()
+        if cached is not None:
+            return cached
 
+        generation = _list_generation
         payload = await _build_servers_list(db, include_metrics=True)
-        body = json.dumps(payload, default=str)
-        etag = '"' + hashlib.md5(body.encode("utf-8")).hexdigest() + '"'
-        _list_cache_body, _list_cache_etag, _list_cache_at = body, etag, now
-        return body, etag
+        body, gzipped, etag = await asyncio.to_thread(_encode_list, payload)
+        # TTL отсчитывается от конца сборки: на большом парке она длиннее TTL, и кэш,
+        # помеченный её началом, рождался бы протухшим — каждый запрос собирал бы заново
+        built = CachedList(body=body, gzipped=gzipped, etag=etag, built_at=_monotonic())
+        # Список, собранный до мутации раскладки, в кэш не кладём
+        if generation == _list_generation:
+            _list_cache = built
+        return built
+
+
+def _list_response(
+    cached: CachedList, accept_encoding: str, if_none_match: Optional[str]
+) -> Response:
+    headers = {"ETag": cached.etag, "Cache-Control": "no-cache", "Vary": "Accept-Encoding"}
+    if if_none_match == cached.etag:
+        return Response(status_code=304, headers=headers)
+    if "gzip" in accept_encoding.lower():
+        return Response(
+            content=cached.gzipped,
+            media_type="application/json",
+            headers={**headers, "Content-Encoding": "gzip"},
+        )
+    return Response(content=cached.body, media_type="application/json", headers=headers)
 
 
 @router.get("")
@@ -311,30 +386,37 @@ async def list_servers(
     if not include_metrics:
         return await _build_servers_list(db, include_metrics=False)
 
-    body, etag = await _get_cached_servers_list(db)
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag})
-    return Response(
-        content=body,
-        media_type="application/json",
-        headers={"ETag": etag, "Cache-Control": "no-cache"},
+    cached = await _get_cached_servers_list(db)
+    return _list_response(
+        cached, request.headers.get("accept-encoding", ""), request.headers.get("if-none-match")
     )
+
+
+def _link_info(state: Optional[LinkState]) -> Optional[dict]:
+    if state is None:
+        return None
+    return {"address": state.address, "since": to_iso_utc(state.since)}
+
+
+def _ids_needing_snapshot(latest: dict[int, dict]) -> list[int]:
+    """Скорости из снапшота нужны только старым агентам: остальные присылают свои."""
+    return [server_id for server_id, metrics in latest.items() if not metrics.get("live_rates")]
 
 
 async def _build_servers_list(db: AsyncSession, include_metrics: bool) -> dict:
-    result = await db.execute(
-        select(Server).order_by(Server.position, Server.id)
-    )
+    result = await db.execute(select(Server).order_by(Server.position, Server.id))
     servers = result.scalars().all()
-    
+
+    latest: dict[int, dict] = {}
     snapshots_map = {}
     traffic_map: dict[int, dict] = {}
     offline_threshold = await get_offline_threshold(db)
     if include_metrics:
-        server_ids = [s.id for s in servers]
-        snapshots_map = await get_latest_snapshots_bulk(server_ids, db)
-        traffic_map = await get_traffic_totals_bulk(server_ids, db)
+        latest = get_latest_metrics().get_many(s.id for s in servers)
+        snapshots_map = await get_latest_snapshots_bulk(_ids_needing_snapshot(latest), db)
+        traffic_map = await get_traffic_totals_bulk([s.id for s in servers], db)
 
+    links = get_node_links()
     servers_data = []
     for s in servers:
         server_info = {
@@ -342,6 +424,9 @@ async def _build_servers_list(db: AsyncSession, include_metrics: bool) -> dict:
             "name": s.name,
             "url": s.url,
             "proxy_url": s.proxy_url,
+            "reserve_link_addresses": s.reserve_link_addresses,
+            # Не null — основной адрес молчит, связь с нодой идёт через запасной
+            "reserve_link": _link_info(links.state_of(s.id)),
             "position": s.position,
             "is_active": s.is_active,
             "folder": s.folder,
@@ -359,15 +444,10 @@ async def _build_servers_list(db: AsyncSession, include_metrics: bool) -> dict:
             "node_capabilities": parse_capabilities(s.node_capabilities),
         }
 
-        if include_metrics and s.last_metrics:
-            try:
-                metrics = json.loads(s.last_metrics)
-                snapshot = snapshots_map.get(s.id)
-                server_info["metrics"] = enrich_metrics_with_speeds(metrics, snapshot)
-                server_info["status"] = resolve_status(s, offline_threshold)
-            except json.JSONDecodeError:
-                server_info["metrics"] = None
-                server_info["status"] = "error" if s.last_error else "loading"
+        metrics = latest.get(s.id)
+        if include_metrics and metrics:
+            server_info["metrics"] = card_metrics(metrics, snapshots_map.get(s.id))
+            server_info["status"] = resolve_status(s, offline_threshold)
         elif include_metrics:
             server_info["metrics"] = None
             server_info["status"] = resolve_status(s, offline_threshold) if s.last_seen else "loading"
@@ -455,6 +535,7 @@ async def create_server(
     db.add(new_server)
     await db.commit()
     await db.refresh(new_server)
+    await enroll_folder_newcomers(db, new_server.folder, [new_server.id])
     _invalidate_list_cache()
 
     blocklist = get_blocklist_manager()
@@ -488,9 +569,11 @@ async def move_servers_to_folder(
     folder_value = clean_folder_name(data.folder)
     result = await db.execute(select(Server).where(Server.id.in_(data.server_ids)))
     servers = result.scalars().all()
+    arrived = [s.id for s in servers if s.folder != folder_value]
     for s in servers:
         s.folder = folder_value
     await db.commit()
+    await enroll_folder_newcomers(db, folder_value, arrived)
     _invalidate_list_cache()
     # Папка может быть выбрана для закрытого ping — у перенесённых он меняется
     get_blocklist_manager().request_allowlist_push()
@@ -508,10 +591,14 @@ async def rename_server_folder(
         raise HTTPException(400, "new_name is required")
     result = await db.execute(select(Server).where(Server.folder == data.old_name))
     servers = result.scalars().all()
+    arrived = [s.id for s in servers]
     for s in servers:
         s.folder = new_name
     await db.commit()
+    # Переименование в имя существующей папки — слияние: её серверам пришедшие новички
+    await enroll_folder_newcomers(db, new_name, arrived)
     await ping_block.rename_folder(db, data.old_name, new_name)
+    await ssh_access.rename_folder(db, data.old_name, new_name)
     _invalidate_list_cache()
     # При слиянии с уже выбранной папкой ping закрывается и у пришедших серверов
     get_blocklist_manager().request_allowlist_push()
@@ -530,6 +617,7 @@ async def delete_server_folder(
         s.folder = None
     await db.commit()
     await ping_block.forget_folder(db, folder_name)
+    await ssh_access.forget_folder(db, folder_name)
     _invalidate_list_cache()
     get_blocklist_manager().request_allowlist_push()
     return {"success": True, "unfoldered": len(servers)}
@@ -587,6 +675,10 @@ async def migrate_all_servers(
     """Параллельно мигрировать все per-server ноды и собрать список legacy."""
     result = await db.execute(select(Server))
     servers = result.scalars().all()
+    # Обход большого парка идёт десятки минут, а транзакцию, простоявшую открытой
+    # дольше лимита, PostgreSQL обрывает: флаги нод, уже получивших сертификат,
+    # не сохранились бы. Чтение закрывается здесь, запись — отдельной транзакцией
+    await db.commit()
     keygen = request.app.state.pki
 
     # Ноды на осознанном персональном сертификате (dedicated_cert) не трогаем —
@@ -605,13 +697,18 @@ async def migrate_all_servers(
         async with sem:
             try:
                 await push_shared_cert_to_node(s, keygen)
-                s.uses_shared_cert = True
                 auto_migrated.append({"id": s.id, "name": s.name})
             except Exception as exc:
                 failed.append({"id": s.id, "name": s.name, "error": str(exc)})
 
     if auto_targets:
         await asyncio.gather(*(_one(s) for s in auto_targets))
+    if auto_migrated:
+        await db.execute(
+            update(Server)
+            .where(Server.id.in_([server["id"] for server in auto_migrated]))
+            .values(uses_shared_cert=True)
+        )
         await db.commit()
 
     return {
@@ -640,6 +737,7 @@ async def update_server(
     old_url = server.url
     old_api_key = server.api_key
     old_proxy = server.proxy_url
+    old_reserve_addresses = server.reserve_link_addresses
 
     update_data = data.model_dump(exclude_unset=True)
     if "url" in update_data:
@@ -648,7 +746,14 @@ async def update_server(
     for key, value in update_data.items():
         setattr(server, key, value)
 
+    # Без своего ssh_host по SSH ходят на адрес из URL: новый адрес — другая машина,
+    # закреплённый ключ хоста прежней ей не эталон
+    if not server.ssh_host and urlparse(server.url).hostname != urlparse(old_url).hostname:
+        server.ssh_host_key = None
+
     await db.commit()
+    if server.folder != old_folder:
+        await enroll_folder_newcomers(db, server.folder, [server_id])
     _invalidate_list_cache()
 
     node_changed = (
@@ -657,6 +762,11 @@ async def update_server(
         or server.proxy_url != old_proxy
     )
     activated = not was_active and server.is_active
+
+    # Форма сервера шлёт запасные адреса при каждом сохранении: переименование
+    # сервера не должно рвать связь, которая идёт через запасной адрес
+    if node_changed or not server.is_active or server.reserve_link_addresses != old_reserve_addresses:
+        get_node_links().forget(server_id)
 
     blocklist = get_blocklist_manager()
     if server.is_active and (activated or node_changed):
@@ -683,10 +793,46 @@ async def delete_server(
     
     await db.delete(server)
     await db.commit()
+    get_latest_metrics().forget(server_id)
+    get_node_links().forget(server_id)
+    get_loss_registry().forget(server_id)
     # IP удалённой ноды мог уйти хостеру и достаться чужому — из белого списка его убрать сразу
     get_blocklist_manager().request_allowlist_push()
 
     return {"success": True, "message": "Server deleted"}
+
+
+@router.get("/{server_id}/reserve-link")
+async def get_reserve_link(
+    server_id: int,
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(verify_auth),
+):
+    """Запасные адреса связи сервера: вписанные оператором и названные самой нодой."""
+    result = await db.execute(select(Server).where(Server.id == server_id))
+    server = result.scalar_one_or_none()
+    if not server:
+        raise HTTPException(status_code=404)
+    # Дальше — DNS и память панели: коннект пула на это время не нужен
+    await db.commit()
+
+    links = get_node_links()
+    manual = set(parse_link_addresses(server.reserve_link_addresses))
+    # Ответ, полученный до смены URL сервера, в счёт не идёт — как и при поиске
+    known = own_answer(server, get_latest_metrics().get(server_id))
+    candidates = link_candidates(server, known, await resolve_primary_ip(server.url))
+    return {
+        "enabled": links.enabled,
+        # Legacy-ноде запасной адрес не положен: её сертификат не проверяется
+        "usable": bool(server.pki_enabled),
+        # Нода на персональном сертификате может быть чужой: её адресам панель не верит
+        "node_addresses_trusted": not server.dedicated_cert,
+        "addresses": [
+            {"address": str(address), "manual": address in manual}
+            for address in candidates
+        ],
+        "link": _link_info(links.state_of(server_id)),
+    }
 
 
 @router.post("/reorder")

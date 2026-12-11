@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from app.database import async_session
 from app.models import (
@@ -22,11 +22,15 @@ from app.services.http_client import get_external_client, get_node_client, node_
 from app.services.node_capabilities import Capability, server_allows
 from app.services.remnawave_api import RemnawaveAPI, RemnawaveAPIError
 from app.services.torrent_ban_scope import (
+    LIVE_THRESHOLD_SECONDS,
     MIN_NODE_VERSION_PORT_BAN,
     BanScope,
     NodeBan,
+    is_node_live,
     node_supports_port_ban,
 )
+from app.services.torrent_dest_ban import hold_seconds
+from app.services.torrent_dest_ban_sender import RelaySend, get_dest_ban_sender
 
 logger = logging.getLogger(__name__)
 
@@ -34,9 +38,6 @@ PAGE_SIZE = 500
 BAN_RETENTION_DAYS = 35
 SEND_CONCURRENCY = 30  # макс параллельных POST к нодам — без лимита 100+ одновременных запросов забивают keepalive-пул и роняют поток метрик
 WEBHOOK_CONCURRENCY = 20
-# Нода считается живой, если сборщик метрик видел её не дольше этого окна назад.
-# Сборщик опрашивает ноды каждые ~10с (макс 300с), 300с — заведомо живой запас.
-LIVE_THRESHOLD_SECONDS = 300
 
 
 @dataclass
@@ -52,6 +53,14 @@ class BanTarget:
     short_uuid: Optional[str] = None
     detection: Optional[dict] = None
     remnawave_block: Optional[dict] = None
+
+
+@dataclass(frozen=True)
+class NodeUnban:
+    lifted: bool = False
+    # Нода без команды разбана сняла только бан всего IP
+    whole_ip_only: bool = False
+    error: str = ""
 
 
 class TorrentBlockerService:
@@ -81,17 +90,29 @@ class TorrentBlockerService:
     async def _loop(self):
         await asyncio.sleep(30)
         while self._running:
-            interval = 300
-            try:
-                settings = await self._get_settings()
-                if settings and settings.enabled:
-                    await self._poll_cycle()
-                    interval = max(60, settings.poll_interval_minutes * 60)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.error(f"Torrent blocker cycle error: {e}")
-            await asyncio.sleep(interval)
+            await asyncio.sleep(await self._iteration())
+
+    async def _iteration(self) -> int:
+        """Один виток цикла; ответ — пауза до следующего в секундах."""
+        interval = 300
+        # До проверки выключателя и до запроса отчётов: выключенный блокировщик и виток без
+        # поимок тоже должны донести до релеев изменившийся список запрещённых адресов
+        try:
+            await get_dest_ban_sender().sync_if_changed()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Torrent blocker destination list sync error: {e}")
+        try:
+            settings = await self._get_settings()
+            if settings and settings.enabled:
+                await self._poll_cycle()
+                interval = max(60, settings.poll_interval_minutes * 60)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Torrent blocker cycle error: {e}")
+        return interval
 
     async def _get_settings(self) -> Optional[TorrentBlockerSettings]:
         async with async_session() as db:
@@ -104,7 +125,7 @@ class TorrentBlockerService:
             rw = result.scalar_one_or_none()
             if not rw or not rw.api_url or not rw.api_token:
                 return None
-            return RemnawaveAPI(rw.api_url, rw.api_token, rw.cookie_secret)
+            return RemnawaveAPI(rw.api_url, rw.api_token, rw.cookie_secret, rw.verify_tls)
 
     async def _fetch_all_reports(self, api: RemnawaveAPI) -> list[dict]:
         all_records: list[dict] = []
@@ -249,15 +270,6 @@ class TorrentBlockerService:
         results = await asyncio.gather(*[_send_one(t) for t in targets])
         return sum(1 for ok in results if ok)
 
-    @staticmethod
-    def _is_node_live(server: Server, cutoff: datetime) -> bool:
-        if not server.last_seen:
-            return False
-        last_seen = server.last_seen
-        if last_seen.tzinfo is None:
-            last_seen = last_seen.replace(tzinfo=timezone.utc)
-        return last_seen >= cutoff
-
     @classmethod
     def _plan_bans(
         cls, servers: list[Server], scope: BanScope, cutoff: datetime,
@@ -266,7 +278,7 @@ class TorrentBlockerService:
 
         # Слать бан только на живые ноды: мёртвые лишь висят до таймаута 20с и тормозят
         # весь цикл (gather ждёт всех). Живость — по свежести last_seen от сборщика метрик.
-        live = [(s, ban) for s, ban in planned if cls._is_node_live(s, cutoff)]
+        live = [(s, ban) for s, ban in planned if is_node_live(s, cutoff)]
         allowed = [(s, ban) for s, ban in live if server_allows(s, Capability.IPSET, write=True)]
 
         # Бан всего IP вместо непонятого нодой бана по портам отрезал бы клиенту все серверы моста
@@ -291,20 +303,30 @@ class TorrentBlockerService:
             )
         return targets
 
-    async def _send_to_nodes(self, ips: list[str], ban_seconds: int, scope: BanScope) -> dict[int, dict]:
+    async def _send_to_relays(self, ips: list[str], timeout: int, sem: asyncio.Semaphore) -> RelaySend:
+        """Запрет назначений релеям; его сбой не должен стоить банов на нодах."""
+        try:
+            return await get_dest_ban_sender().send_catch(ips, timeout, sem)
+        except Exception as e:
+            logger.error(f"Torrent blocker destination ban send failed: {e}")
+            return RelaySend()
+
+    async def _active_servers(self) -> list[Server]:
         async with async_session() as db:
             result = await db.execute(
                 select(Server).where(Server.is_active == True)  # noqa: E712
             )
-            servers = result.scalars().all()
+            return list(result.scalars().all())
 
+    async def _send_to_nodes(
+        self, ips: list[str], ban_seconds: int, scope: BanScope, sem: asyncio.Semaphore,
+    ) -> dict[int, dict]:
+        servers = await self._active_servers()
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=LIVE_THRESHOLD_SECONDS)
         targets = self._plan_bans(servers, scope, cutoff)
         if not targets:
             logger.warning("No live target nodes for torrent blocker bans")
             return {}
-
-        sem = asyncio.Semaphore(SEND_CONCURRENCY)
 
         async def _send_one(server: Server, ban: NodeBan) -> dict:
             if ban.whole_ip:
@@ -374,12 +396,20 @@ class TorrentBlockerService:
                     if delay_seconds > 0:
                         await asyncio.sleep(delay_seconds)
 
-                node_results = await self._send_to_nodes(ips, ban_seconds, scope)
+                # Один ограничитель на баны и на запрет назначений: релей получает оба запроса
+                sem = asyncio.Semaphore(SEND_CONCURRENCY)
+                node_results, relays = await asyncio.gather(
+                    self._send_to_nodes(ips, ban_seconds, scope, sem),
+                    self._send_to_relays(ips, hold_seconds(ban_seconds, settings.dest_ban_days), sem),
+                )
 
                 successful = sum(1 for r in node_results.values() if r.get("success"))
                 failed = len(node_results) - successful
+                # Релей идёт в счёт, только если запрет на нём что-то изменил: иначе при молчащих нодах
+                # отчёты Remnawave стёрлись бы, а бан на нодах уже нечем было бы повторить
+                applied = successful > 0 or relays.applied > 0
 
-                if successful > 0:
+                if applied:
                     await self._record_bans(ips, ban_seconds)
                     try:
                         await api.truncate_torrent_blocker_reports()
@@ -392,9 +422,11 @@ class TorrentBlockerService:
                             logger.warning(f"Torrent blocker: node {sid} failed: {r.get('error')}")
 
                 msg = f"Banned {len(ips)} IPs on {successful}/{successful + failed} nodes"
+                if relays.sent:
+                    msg += f"; dest-ban relays {relays.succeeded}/{relays.sent}"
                 if webhook_sent is not None:
                     msg += f"; webhooks {webhook_sent}/{len(targets)}"
-                status = "success" if successful > 0 else "error"
+                status = "success" if applied else "error"
                 await self._update_status(status, msg, len(records), len(ips))
                 logger.info(f"Torrent blocker: {msg}")
 
@@ -417,6 +449,71 @@ class TorrentBlockerService:
             ])
             cutoff = now - timedelta(days=BAN_RETENTION_DAYS)
             await db.execute(delete(TorrentBlockerBan).where(TorrentBlockerBan.banned_at < cutoff))
+            await db.commit()
+
+    async def unban(self, ip: str) -> dict:
+        """Досрочно снять бан адреса: на нодах — весь IP и порты, на релеях — запрет назначений."""
+        servers = await self._active_servers()
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=LIVE_THRESHOLD_SECONDS)
+        # Всем живым, а не по списку «Где банить»: он мог смениться после бана, а запрет
+        # назначений держат и релеи, на которых блокировщик не банит
+        targets = [
+            s for s in servers
+            if is_node_live(s, cutoff) and server_allows(s, Capability.IPSET, write=True)
+        ]
+        sem = asyncio.Semaphore(SEND_CONCURRENCY)
+        outcomes = await asyncio.gather(*[self._unban_on_node(s, ip, sem) for s in targets])
+
+        failed: list[str] = []
+        for server, outcome in zip(targets, outcomes):
+            if outcome.lifted:
+                continue
+            failed.append(server.name)
+            logger.warning(f"Torrent blocker: unban of {ip} on {server.name} failed: {outcome.error}")
+        lifted = len(targets) - len(failed)
+        # Журнал закрывается, только если бан где-то снят: иначе адрес пропал бы из таблицы,
+        # оставаясь забаненным на всех нодах
+        if lifted:
+            await self._close_ban_records(ip)
+        logger.info(f"Torrent blocker: unbanned {ip} on {lifted}/{len(targets)} nodes")
+        return {
+            "ip": ip,
+            "total": len(targets),
+            "lifted": lifted,
+            "failed": failed,
+            "whole_ip_only": [s.name for s, outcome in zip(targets, outcomes) if outcome.whole_ip_only],
+            "skipped": len(servers) - len(targets),
+        }
+
+    async def _unban_on_node(self, server: Server, ip: str, sem: asyncio.Semaphore) -> NodeUnban:
+        client = get_node_client(server)
+        headers = node_auth_headers(server)
+        async with sem:
+            try:
+                response = await client.post(
+                    f"{server.url}/api/ipset/unban", headers=headers, json={"ips": [ip]}, timeout=20.0,
+                )
+                # Команды разбана у ноды нет: из трёх видов бана она умеет снять только бан всего IP
+                whole_ip_only = response.status_code == 404
+                if whole_ip_only:
+                    response = await client.post(
+                        f"{server.url}/api/ipset/bulk-remove", headers=headers,
+                        json={"ips": [ip], "permanent": False, "direction": "in"}, timeout=20.0,
+                    )
+            except Exception as e:
+                return NodeUnban(error=str(e) or type(e).__name__)
+        if response.status_code != 200:
+            return NodeUnban(error=f"HTTP {response.status_code}")
+        return NodeUnban(lifted=True, whole_ip_only=whole_ip_only)
+
+    async def _close_ban_records(self, ip: str):
+        now = datetime.now(timezone.utc)
+        async with async_session() as db:
+            await db.execute(
+                update(TorrentBlockerBan)
+                .where(TorrentBlockerBan.ip == ip, TorrentBlockerBan.expires_at > now)
+                .values(expires_at=now)
+            )
             await db.commit()
 
     async def _update_status(

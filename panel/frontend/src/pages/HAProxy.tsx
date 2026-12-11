@@ -33,6 +33,9 @@ import {
 import { proxyApi, HAProxyRule, HAProxyStatus, HAProxyLiveStats, HAProxyStatRow, Certificate, FirewallRule, haproxyProfilesApi, portUsageApi, PortRange } from '../api/client'
 import { useServersStore } from '../stores/serversStore'
 import NodeRestrictedNotice from '../components/servers/NodeRestrictedNotice'
+import SilentNodeBanner from '../components/servers/SilentNodeBanner'
+import { NoSavedAnswerNote, SavedAnswerNote, formatMoment, isAnswerCopyMissing } from '../components/servers/SavedAnswerNote'
+import { destBanRuleName } from '../utils/destBanGroup'
 import { nodeAllows } from '../utils/nodeCapabilities'
 import { formatBytes, formatUptime } from '../utils/format'
 import { useAutoRefresh } from '../hooks/useAutoRefresh'
@@ -41,7 +44,7 @@ import { useOpenIds } from '../hooks/useOpenIds'
 import { useCachedData, createServerCacheKey } from '../hooks/useCachedData'
 import CachedDataBanner from '../components/ui/CachedDataBanner'
 import { Tooltip } from '../components/ui/Tooltip'
-import LossProbeBadge from '../components/ui/LossProbeBadge'
+import BackendLoss, { useAllWays } from '../components/loss/BackendLoss'
 import { FAQIcon } from '../components/FAQ'
 import { formatPortRanges, rangesCover } from '../utils/portConflicts'
 
@@ -54,11 +57,46 @@ function statsStatusClass(status: string): string {
   return 'bg-dark-700/50 text-dark-400 border-dark-600/30'
 }
 
+// Запасную строку автоотключения нода называет `<основная>_rsv_<IPv4>`
+const RESERVE_ROW_MARK = '_rsv_'
+const reserveBadgeCls = 'ml-2 px-1.5 py-0.5 rounded text-2xs font-medium bg-accent-500/10 text-accent-400 border border-accent-500/20'
+
+// Основная строка правила → запасной адрес, на который автоотключение её перевело
+function reserveExits(servers: HAProxyStatRow[]): Map<string, string> {
+  const exits = new Map<string, string>()
+  for (const row of servers) {
+    if (!row.reserve_exit) continue
+    const suffix = `${RESERVE_ROW_MARK}${row.reserve_exit}`
+    if (row.name.endsWith(suffix)) exits.set(row.name.slice(0, -suffix.length), row.reserve_exit)
+  }
+  return exits
+}
+
+// Строка, выведенная автоотключением; переведённая на запасной адрес называет его
+function QuarantinedBadge({ movedTo }: { movedTo: string | undefined }) {
+  const { t } = useTranslation()
+  return (
+    <Tooltip label={t('haproxy.stats_quarantined_hint')} maxWidth={280}>
+      {movedTo ? (
+        <span className={reserveBadgeCls}>{t('haproxy.stats_moved_badge', { ip: movedTo })}</span>
+      ) : (
+        <span className="ml-2 px-1.5 py-0.5 rounded text-2xs font-medium bg-warning/10 text-warning border border-warning/20">
+          {t('haproxy.stats_quarantined_badge')}
+        </span>
+      )}
+    </Tooltip>
+  )
+}
+
+// У кнопок этой страницы нет своего вида для disabled: без приглушения отключённые
+// при молчащей ноде выглядели бы рабочими
+const SILENT_CONTENT_CLASS = '[&_button:disabled]:opacity-40 [&_button:disabled]:cursor-not-allowed'
+
 export default function HAProxy() {
   const { uid, serverId } = useParams()
   const navigate = useNavigate()
   const { servers, fetchServers } = useServersStore()
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const profilesEnabled = useModuleEnabled('haproxy-configs')
 
   const [status, setStatus] = useState<HAProxyStatus | null>(null)
@@ -66,6 +104,13 @@ export default function HAProxy() {
   const [certs, setCerts] = useState<string[]>([])
   const [certDetails, setCertDetails] = useState<Record<string, Certificate>>({})
   const [stats, setStats] = useState<HAProxyLiveStats | null>(null)
+  // Нода не отвечает: на странице её последний сохранённый ответ, в саму ноду страница
+  // не ходит и менять ничего не даёт
+  const [nodeSilent, setNodeSilent] = useState(false)
+  // Отложенное живое обновление стартует из замыкания прошлого рендера — признак ему нужен свежий
+  const nodeSilentRef = useRef(false)
+  const [panelCopyAt, setPanelCopyAt] = useState<string | null>(null)
+  const waysByAddr = useAllWays(Number(serverId), stats !== null && !nodeSilent)
   // false после 404 от ноды — агент старой версии без эндпоинта /haproxy/stats
   const [statsSupported, setStatsSupported] = useState(true)
   
@@ -117,6 +162,8 @@ export default function HAProxy() {
   const [configPath, setConfigPath] = useState('')
   const [configLoading, setConfigLoading] = useState(false)
   const [configError, setConfigError] = useState<string | null>(null)
+  const [configSavedAt, setConfigSavedAt] = useState<string | null>(null)
+  const [configCopyMissing, setConfigCopyMissing] = useState(false)
   const [configModalMouseDownOnOverlay, setConfigModalMouseDownOnOverlay] = useState(false)
   
   // Firewall states
@@ -152,6 +199,8 @@ export default function HAProxy() {
   const haproxyReadable = nodeAllows(server, 'haproxy', 'read')
   const haproxyWritable = nodeAllows(server, 'haproxy', 'write')
   const firewallReadable = nodeAllows(server, 'firewall', 'read')
+  // Команды HAProxy и сертификатов выполняет сама нода: молчащей их отдать некому
+  const canCommandHaproxy = haproxyWritable && !nodeSilent
 
   // HAProxy config profile info
   const [profileInfo, setProfileInfo] = useState<{ name: string; id: number } | null>(null)
@@ -183,7 +232,17 @@ export default function HAProxy() {
     [firewallRules]
   )
   
-  const applyCachedResponse = useCallback((data: { status?: HAProxyStatus; stats?: HAProxyLiveStats; rules?: { rules: HAProxyRule[] }; certs?: { certificates: Certificate[] }; firewall?: { rules: FirewallRule[]; active: boolean } }) => {
+  const markNodeSilent = useCallback((silent: boolean, copySavedAt: string | null = null) => {
+    nodeSilentRef.current = silent
+    setNodeSilent(silent)
+    setPanelCopyAt(copySavedAt)
+    // Открытое меню «Перезагрузить» осталось бы с пунктами, которые ничего не делают
+    if (silent) setReloadMenuOpen(false)
+  }, [])
+
+  const applyCachedResponse = useCallback((data: { status?: HAProxyStatus; stats?: HAProxyLiveStats; rules?: { rules: HAProxyRule[] }; certs?: { certificates: Certificate[] }; firewall?: { rules: FirewallRule[]; active: boolean }; cached_at?: string; node_silent_since?: string }) => {
+    const silentSince = data.node_silent_since
+    markNodeSilent(Boolean(silentSince), silentSince ? data.cached_at ?? silentSince : null)
     setStatus(data.status || null)
     setRules(data.rules?.rules || [])
     setCerts((data.certs?.certificates || []).map(c => c.domain))
@@ -212,7 +271,7 @@ export default function HAProxy() {
       firewallActive: data.firewall?.active || false,
       stats: data.stats || null,
     })
-  }, [saveToCache, setIsCached, setCachedAt])
+  }, [markNodeSilent, saveToCache, setIsCached, setCachedAt])
 
   // Initial data load — single request from panel DB cache
   const fetchData = useCallback(async () => {
@@ -222,7 +281,10 @@ export default function HAProxy() {
     try {
       const { data } = await proxyApi.getHAProxyCached(Number(serverId))
       applyCachedResponse(data)
-    } catch {
+    } catch (err) {
+      // «Копии нет» панель отвечает только за молчащую ноду: идти в неё за живыми данными бесполезно
+      const copyMissing = isAnswerCopyMissing(err)
+      markNodeSilent(copyMissing)
       const cached = loadFromCache()
       if (cached) {
         setStatus(cached.status)
@@ -234,12 +296,13 @@ export default function HAProxy() {
         setStats(cached.stats ?? null)
         setError(null)
       } else {
-        setError(t('haproxy.failed_fetch'))
+        // Молчащая нода без копии — не сбой загрузки: страница скажет, что показать за неё нечего
+        setError(copyMissing ? null : t('haproxy.failed_fetch'))
       }
     } finally {
       setIsLoading(false)
     }
-  }, [serverId, applyCachedResponse, loadFromCache, t])
+  }, [serverId, applyCachedResponse, markNodeSilent, loadFromCache, t])
 
   // Auto-refresh — single request from panel DB cache (lightweight, no loader)
   // Skips if live data was fetched recently (within 35s) to prevent stale cache overwriting fresh data
@@ -258,6 +321,8 @@ export default function HAProxy() {
   // Each request has its own catch — partial success updates what it can
   const refreshData = useCallback(async () => {
     if (!serverId || isRefreshing) return
+    // Каждый из шести запросов к молчащей ноде провисел бы до таймаута
+    if (nodeSilentRef.current) return
     setIsRefreshing(true)
     
     try {
@@ -334,7 +399,7 @@ export default function HAProxy() {
   
   // Quick status-only refresh
   const refreshStatus = async () => {
-    if (!serverId) return
+    if (!serverId || nodeSilentRef.current) return
     try {
       const statusRes = await proxyApi.getHAProxyStatus(Number(serverId))
       setStatus(statusRes.data)
@@ -342,9 +407,31 @@ export default function HAProxy() {
       // Silent fail
     }
   }
-  
+
+  // Кнопка «Обновить»: у молчащей ноды спрашивать нечего, перечитывается её копия из базы панели
+  const handleRefreshClick = async () => {
+    if (!nodeSilent) {
+      await refreshData()
+      return
+    }
+    setIsRefreshing(true)
+    // Пауза после живого обновления бережёт свежие данные от копии постарше; у
+    // молчащей ноды свежее копии ничего нет — кнопка должна перечитать её сразу
+    lastLiveRefreshRef.current = 0
+    await refreshFromCache()
+    setIsRefreshing(false)
+  }
+
   const liveRefreshRef = useRef<() => Promise<void>>()
   liveRefreshRef.current = refreshData
+
+  // Нода вернулась: копия в базе панели успела от неё отстать, спрашиваем саму ноду
+  const wasSilentRef = useRef(false)
+  useEffect(() => {
+    const nodeReturned = wasSilentRef.current && !nodeSilent
+    wasSilentRef.current = nodeSilent
+    if (nodeReturned) liveRefreshRef.current?.()
+  }, [nodeSilent])
 
   useEffect(() => {
     fetchServers()
@@ -374,7 +461,7 @@ export default function HAProxy() {
 
   useAutoRefresh(refreshStats, {
     immediate: false,
-    enabled: haproxyReadable && statsSupported && !collapsedSections.liveStats,
+    enabled: haproxyReadable && statsSupported && !collapsedSections.liveStats && !nodeSilent,
   })
 
   // Конфиг-генератор кладёт frontend `X` и backend `backend_X` в разные pxname —
@@ -383,25 +470,42 @@ export default function HAProxy() {
     if (!stats?.available) return []
     const byName = new Map(stats.proxies.map(p => [p.name, p]))
     const paired = new Set<string>()
-    const groups: { name: string; mode: string | null; frontend: HAProxyStatRow | null; backend: HAProxyStatRow | null; servers: HAProxyStatRow[] }[] = []
+    const groups: {
+      name: string
+      mode: string | null
+      frontend: HAProxyStatRow | null
+      backend: HAProxyStatRow | null
+      servers: HAProxyStatRow[]
+      movedTo: Map<string, string>
+    }[] = []
     for (const proxy of stats.proxies) {
       if (proxy.name.startsWith('backend_')) continue
       const backendProxy = byName.get(`backend_${proxy.name}`)
       if (backendProxy) paired.add(backendProxy.name)
+      const servers = proxy.servers.length ? proxy.servers : backendProxy?.servers ?? []
       groups.push({
         name: proxy.name,
         mode: proxy.mode ?? backendProxy?.mode ?? null,
         frontend: proxy.frontend,
         backend: proxy.backend ?? backendProxy?.backend ?? null,
-        servers: proxy.servers.length ? proxy.servers : backendProxy?.servers ?? [],
+        servers,
+        movedTo: reserveExits(servers),
       })
     }
     for (const proxy of stats.proxies) {
       if (!proxy.name.startsWith('backend_') || paired.has(proxy.name)) continue
-      groups.push({ name: proxy.name, mode: proxy.mode, frontend: proxy.frontend, backend: proxy.backend, servers: proxy.servers })
+      groups.push({
+        name: proxy.name, mode: proxy.mode, frontend: proxy.frontend, backend: proxy.backend,
+        servers: proxy.servers, movedTo: reserveExits(proxy.servers),
+      })
     }
     return groups
   }, [stats])
+
+  const statsGroupTitle = (name: string) => {
+    const rule = destBanRuleName(name)
+    return rule === null ? name : t('haproxy.stats_dest_ban_group', { rule })
+  }
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -414,7 +518,7 @@ export default function HAProxy() {
   }, [])
 
   const handleReload = async () => {
-    if (!haproxyWritable) return
+    if (!canCommandHaproxy) return
     setActionLoading('reload')
     try {
       await proxyApi.reloadHAProxy(Number(serverId))
@@ -427,7 +531,7 @@ export default function HAProxy() {
   }
 
   const handleRestart = async () => {
-    if (!haproxyWritable) return
+    if (!canCommandHaproxy) return
     setActionLoading('restart')
     try {
       await proxyApi.restartHAProxy(Number(serverId))
@@ -440,7 +544,7 @@ export default function HAProxy() {
   }
   
   const handleRenewCerts = async () => {
-    if (!haproxyWritable) return
+    if (!canCommandHaproxy) return
     if (certs.length === 0) return
     
     setActionLoading('renew')
@@ -501,7 +605,7 @@ export default function HAProxy() {
   }
   
   const handleRenewSingleCert = async (domain: string) => {
-    if (!haproxyWritable) return
+    if (!canCommandHaproxy) return
     setActionLoading(`renew-${domain}`)
     setRenewLog(null)
     setRenewLogExpanded(false)
@@ -539,7 +643,7 @@ export default function HAProxy() {
   }
   
   const handleStartHAProxy = async () => {
-    if (!haproxyWritable) return
+    if (!canCommandHaproxy) return
     setActionLoading('start')
     try {
       await proxyApi.startHAProxy(Number(serverId))
@@ -554,7 +658,7 @@ export default function HAProxy() {
   }
   
   const handleStopHAProxy = async () => {
-    if (!haproxyWritable) return
+    if (!canCommandHaproxy) return
     if (!confirm(t('haproxy.confirm_stop'))) return
     setActionLoading('stop')
     try {
@@ -570,8 +674,8 @@ export default function HAProxy() {
   }
   
   const handleGenerateCert = async (e: FormEvent) => {
-    if (!haproxyWritable) return
     e.preventDefault()
+    if (!canCommandHaproxy) return
     setCertFormError('')
     setCertErrorLog(null)
     setCertErrorExpanded(false)
@@ -616,8 +720,8 @@ export default function HAProxy() {
   }
   
   const handleUploadCert = async (e: FormEvent) => {
-    if (!haproxyWritable) return
     e.preventDefault()
+    if (!canCommandHaproxy) return
     setCertFormError('')
     setActionLoading('upload-cert')
     
@@ -645,7 +749,7 @@ export default function HAProxy() {
   }
   
   const handleDeleteCert = async (domain: string) => {
-    if (!haproxyWritable) return
+    if (!canCommandHaproxy) return
     if (!confirm(t('haproxy.confirm_delete_cert', { domain }))) return
     setActionLoading(`delete-cert-${domain}`)
     try {
@@ -661,6 +765,7 @@ export default function HAProxy() {
   // Firewall handlers
   const handleAddFirewallRule = async (e: FormEvent) => {
     e.preventDefault()
+    if (nodeSilent) return
     setFirewallFormError('')
     setFirewallErrorLog(null)
     setFirewallErrorExpanded(false)
@@ -703,6 +808,7 @@ export default function HAProxy() {
   }
   
   const handleDeleteFirewallRule = async (ruleNumber: number, port: number, protocol: string) => {
+    if (nodeSilent) return
     if (!confirm(t('firewall.confirm_delete', { number: ruleNumber, port, protocol }))) return
     setActionLoading(`delete-fw-${ruleNumber}`)
     try {
@@ -716,6 +822,7 @@ export default function HAProxy() {
   }
   
   const handleEnableFirewall = async () => {
+    if (nodeSilent) return
     setActionLoading('enable-fw')
     setFirewallFormError('')
     setFirewallErrorLog(null)
@@ -748,6 +855,7 @@ export default function HAProxy() {
   }
   
   const handleDisableFirewall = async () => {
+    if (nodeSilent) return
     if (!confirm(t('firewall.confirm_disable'))) return
     setActionLoading('disable-fw')
     setFirewallFormError('')
@@ -785,12 +893,19 @@ export default function HAProxy() {
     setShowConfigModal(true)
     setConfigLoading(true)
     setConfigError(null)
-    
+    setConfigCopyMissing(false)
+
     try {
       const res = await proxyApi.getHAProxyConfig(Number(serverId))
       setConfigContent(res.data.content)
       setConfigPath(res.data.path)
+      setConfigSavedAt(res.data.saved_at ?? null)
     } catch (err: unknown) {
+      // Молчащая нода без копии конфига — не ошибка загрузки: окно скажет, что показать нечего
+      if (isAnswerCopyMissing(err)) {
+        setConfigCopyMissing(true)
+        return
+      }
       const error = err as { response?: { data?: { detail?: string } } }
       setConfigError(error.response?.data?.detail || 'Failed to load config')
     } finally {
@@ -819,7 +934,14 @@ export default function HAProxy() {
       </motion.div>
     )
   }
-  
+
+  // Копии в базе панели может не оказаться — тогда на странице то, что запомнил браузер
+  const copyShownAt = panelCopyAt ?? cachedAt?.toISOString()
+  // Подпись ко всему, что показано за молчащую ноду; null у неё — показать нечего
+  const copyMoment = nodeSilent && copyShownAt ? formatMoment(copyShownAt, i18n.language) : null
+  // Пульсация — знак живых данных, а у молчащей ноды состояние показано как снимок
+  const showsLivePulse = Boolean(status?.running) && !nodeSilent
+
   return (
     <motion.div
       initial={{ opacity: 0 }}
@@ -872,7 +994,7 @@ export default function HAProxy() {
         </div>
         <Tooltip label={t('common.refresh_data')}>
           <motion.button
-            onClick={refreshData}
+            onClick={handleRefreshClick}
             disabled={isRefreshing}
             className="p-2.5 hover:bg-dark-800 rounded-xl text-dark-400 hover:text-dark-200 transition-all disabled:opacity-50"
             whileHover={{ scale: 1.05 }}
@@ -923,19 +1045,27 @@ export default function HAProxy() {
             </motion.div>
             <p className="text-dark-400">{error}</p>
           </motion.div>
+        ) : nodeSilent && !copyMoment ? (
+          <motion.div key="nothing-saved">
+            <SilentNodeBanner>{t('node_silent.nothing_saved')}</SilentNodeBanner>
+          </motion.div>
         ) : !haproxyReadable && !firewallReadable ? (
           <motion.div key="restricted">
             <NodeRestrictedNotice server={server} />
           </motion.div>
         ) : (
-          <motion.div key="content">
+          <motion.div key="content" className={nodeSilent ? SILENT_CONTENT_CLASS : undefined}>
+            {copyMoment && (
+              <SilentNodeBanner>{t('node_silent.saved_readonly', { time: copyMoment })}</SilentNodeBanner>
+            )}
+
             {/* Cached data indicator */}
             <AnimatePresence>
-              {isCached && (
+              {isCached && !nodeSilent && (
                 <CachedDataBanner cachedAt={cachedAt} />
               )}
             </AnimatePresence>
-            
+
             {!haproxyReadable && <NodeRestrictedNotice server={server} compact />}
 
             {haproxyReadable && <>
@@ -975,7 +1105,7 @@ export default function HAProxy() {
                       className={`w-12 h-12 rounded-xl flex items-center justify-center ${
                         status?.running ? 'bg-success/10' : 'bg-danger/10'
                       }`}
-                      animate={status?.running ? { scale: [1, 1.05, 1] } : {}}
+                      animate={showsLivePulse ? { scale: [1, 1.05, 1] } : {}}
                       transition={{ duration: 2, repeat: Infinity }}
                     >
                       {status?.running ? (
@@ -991,7 +1121,7 @@ export default function HAProxy() {
                       </p>
                     </div>
                   </div>
-                  {status?.running && (
+                  {showsLivePulse && (
                     <motion.div
                       className="w-2 h-2 rounded-full bg-success"
                       animate={{ opacity: [1, 0.5, 1] }}
@@ -1055,7 +1185,7 @@ export default function HAProxy() {
                       <div className="relative flex-1" ref={reloadMenuRef}>
                         <motion.button
                           onClick={() => setReloadMenuOpen(!reloadMenuOpen)}
-                          disabled={!!actionLoading}
+                          disabled={!!actionLoading || nodeSilent}
                           className="btn btn-secondary w-full"
                           whileHover={{ scale: 1.02 }}
                           whileTap={{ scale: 0.98 }}
@@ -1085,7 +1215,7 @@ export default function HAProxy() {
                       </div>
                       <motion.button
                         onClick={handleStopHAProxy}
-                        disabled={!!actionLoading}
+                        disabled={!!actionLoading || nodeSilent}
                         className="btn btn-danger flex-1"
                         whileHover={{ scale: 1.02 }}
                         whileTap={{ scale: 0.98 }}
@@ -1097,7 +1227,7 @@ export default function HAProxy() {
                   ) : (
                     <motion.button
                       onClick={handleStartHAProxy}
-                      disabled={!!actionLoading}
+                      disabled={!!actionLoading || nodeSilent}
                       className="btn btn-primary flex-1"
                       whileHover={{ scale: 1.02 }}
                       whileTap={{ scale: 0.98 }}
@@ -1135,6 +1265,9 @@ export default function HAProxy() {
                   {stats?.available && (
                     <span className="text-sm text-dark-500">({statsGroups.length})</span>
                   )}
+                  {copyMoment && stats && (
+                    <span className="text-xs text-warning">{t('node_silent.snapshot', { time: copyMoment })}</span>
+                  )}
                 </button>
                 {stats?.available && (
                   <div className="hidden sm:flex items-center gap-4 text-xs text-dark-400">
@@ -1157,6 +1290,8 @@ export default function HAProxy() {
                   <AlertTriangle className="w-10 h-10 mx-auto mb-3 opacity-50" />
                   <p>{t('haproxy.stats_node_too_old')}</p>
                 </div>
+              ) : !stats && nodeSilent ? (
+                <p className="text-sm text-dark-500 text-center py-8">{t('node_silent.not_in_copy')}</p>
               ) : !stats ? (
                 <div className="text-center py-8 text-dark-500">
                   <Loader2 className="w-6 h-6 mx-auto animate-spin opacity-50" />
@@ -1188,7 +1323,7 @@ export default function HAProxy() {
                   {statsGroups.map(group => (
                     <div key={group.name} className="bg-dark-800/50 rounded-xl border border-dark-700/30 overflow-hidden">
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3">
-                        <span className="font-medium text-dark-100">{group.name}</span>
+                        <span className="font-medium text-dark-100">{statsGroupTitle(group.name)}</span>
                         {group.mode && (
                           <span className="px-2 py-0.5 rounded text-xs font-medium bg-accent-500/10 text-accent-400 border border-accent-500/20 uppercase">
                             {group.mode}
@@ -1236,14 +1371,29 @@ export default function HAProxy() {
                                     )}
                                     {row.addr && <p className="text-xs text-dark-500 font-mono">{row.addr}</p>}
                                   </td>
-                                  <td className="px-4 py-2">
+                                  <td className="px-4 py-2 whitespace-nowrap">
                                     <span className={`px-2 py-0.5 rounded text-xs font-medium border ${statsStatusClass(row.status)}`}>
                                       {row.status}
                                     </span>
+                                    {row.quarantined && <QuarantinedBadge movedTo={group.movedTo.get(row.name)} />}
+                                    {row.reserve_exit && (
+                                      <Tooltip label={t('haproxy.stats_reserve_hint')} maxWidth={280}>
+                                        <span className={reserveBadgeCls}>{t('haproxy.stats_reserve_badge', { ip: row.reserve_exit })}</span>
+                                      </Tooltip>
+                                    )}
                                   </td>
                                   <td className="px-4 py-2 text-xs text-dark-400">{row.check_status || '—'}</td>
                                   <td className="px-4 py-2">
-                                    {row.kind === 'server' && <LossProbeBadge probe={row.probe} />}
+                                    {row.kind === 'server' && (
+                                      <BackendLoss
+                                        serverId={Number(serverId)}
+                                        serverName={server?.name ?? ''}
+                                        addr={row.addr}
+                                        probe={row.probe}
+                                        // Запасная строка и есть путь с другого IP: метке «там лучше» у неё не место
+                                        ways={row.addr && !row.reserve_exit ? waysByAddr.get(row.addr) : undefined}
+                                      />
+                                    )}
                                   </td>
                                   <td className="px-4 py-2 text-dark-200">
                                     {row.scur}<span className="text-dark-500"> / {row.smax}</span>
@@ -1439,6 +1589,7 @@ export default function HAProxy() {
                       setCertForm({ domain: '', email: '', cert_content: '', key_content: '' })
                       setCertFormError('')
                     }}
+                    disabled={nodeSilent}
                     className="btn btn-primary text-sm"
                     whileHover={{ scale: 1.02 }}
                     whileTap={{ scale: 0.98 }}
@@ -1452,6 +1603,7 @@ export default function HAProxy() {
                       setCertForm({ domain: '', email: '', cert_content: '', key_content: '' })
                       setCertFormError('')
                     }}
+                    disabled={nodeSilent}
                     className="btn btn-secondary text-sm"
                     whileHover={{ scale: 1.02 }}
                     whileTap={{ scale: 0.98 }}
@@ -1461,7 +1613,7 @@ export default function HAProxy() {
                   </motion.button>
                   <motion.button
                     onClick={handleRenewCerts}
-                    disabled={actionLoading === 'renew'}
+                    disabled={actionLoading === 'renew' || nodeSilent}
                     className="btn btn-ghost text-sm"
                     whileHover={{ scale: 1.02 }}
                     whileTap={{ scale: 0.98 }}
@@ -1606,7 +1758,7 @@ export default function HAProxy() {
                         <div className="flex gap-3 pt-2">
                           <motion.button
                             type="submit"
-                            disabled={actionLoading === 'generate-cert'}
+                            disabled={actionLoading === 'generate-cert' || nodeSilent}
                             className="btn btn-primary"
                             whileHover={{ scale: 1.02 }}
                             whileTap={{ scale: 0.98 }}
@@ -1660,7 +1812,7 @@ export default function HAProxy() {
                         <div className="flex gap-3 pt-2">
                           <motion.button
                             type="submit"
-                            disabled={actionLoading === 'upload-cert'}
+                            disabled={actionLoading === 'upload-cert' || nodeSilent}
                             className="btn btn-primary"
                             whileHover={{ scale: 1.02 }}
                             whileTap={{ scale: 0.98 }}
@@ -1775,7 +1927,7 @@ export default function HAProxy() {
                             <Tooltip label={t('haproxy.renew')}>
                               <motion.button
                                 onClick={() => handleRenewSingleCert(domain)}
-                                disabled={!!actionLoading}
+                                disabled={!!actionLoading || nodeSilent}
                                 className="btn btn-ghost p-2.5 text-accent-400 hover:bg-accent-500/10"
                                 whileHover={{ scale: 1.1 }}
                                 whileTap={{ scale: 0.9 }}
@@ -1795,7 +1947,7 @@ export default function HAProxy() {
                             <Tooltip label={t('common.delete')}>
                               <motion.button
                                 onClick={() => handleDeleteCert(domain)}
-                                disabled={actionLoading === `delete-cert-${domain}`}
+                                disabled={actionLoading === `delete-cert-${domain}` || nodeSilent}
                                 className="btn btn-ghost p-2.5 text-danger hover:bg-danger/10"
                                 whileHover={{ scale: 1.1 }}
                                 whileTap={{ scale: 0.9 }}
@@ -2069,11 +2221,18 @@ export default function HAProxy() {
                             {t('haproxy.config_loading')}
                           </div>
                         </div>
+                      ) : configCopyMissing ? (
+                        <div className="flex items-center justify-center h-64">
+                          <NoSavedAnswerNote />
+                        </div>
                       ) : (
-                        <pre className="w-full h-[50vh] bg-dark-950 border border-dark-700 rounded-xl p-4
-                                     font-mono text-sm text-dark-200 overflow-auto
-                                     scrollbar-thin scrollbar-thumb-dark-700 scrollbar-track-transparent whitespace-pre"
-                        >{configContent}</pre>
+                        <>
+                          {configSavedAt && <SavedAnswerNote savedAt={configSavedAt} />}
+                          <pre className="w-full h-[50vh] bg-dark-950 border border-dark-700 rounded-xl p-4
+                                       font-mono text-sm text-dark-200 overflow-auto
+                                       scrollbar-thin scrollbar-thumb-dark-700 scrollbar-track-transparent whitespace-pre"
+                          >{configContent}</pre>
+                        </>
                       )}
                       
                       {/* Status messages */}
@@ -2146,7 +2305,7 @@ export default function HAProxy() {
                   {firewallActive ? (
                     <motion.button
                       onClick={handleDisableFirewall}
-                      disabled={!!actionLoading}
+                      disabled={!!actionLoading || nodeSilent}
                       className="btn btn-danger text-sm"
                       whileHover={{ scale: 1.02 }}
                       whileTap={{ scale: 0.98 }}
@@ -2161,7 +2320,7 @@ export default function HAProxy() {
                   ) : (
                     <motion.button
                       onClick={handleEnableFirewall}
-                      disabled={!!actionLoading}
+                      disabled={!!actionLoading || nodeSilent}
                       className="btn btn-success text-sm"
                       whileHover={{ scale: 1.02 }}
                       whileTap={{ scale: 0.98 }}
@@ -2181,6 +2340,7 @@ export default function HAProxy() {
                       setFirewallFormError('')
                       setFirewallErrorLog(null)
                     }}
+                    disabled={nodeSilent}
                     className="btn btn-primary text-sm"
                     whileHover={{ scale: 1.02 }}
                     whileTap={{ scale: 0.98 }}
@@ -2389,7 +2549,7 @@ export default function HAProxy() {
                       <div className="flex gap-3 pt-2">
                         <motion.button
                           type="submit"
-                          disabled={actionLoading === 'add-fw-rule'}
+                          disabled={actionLoading === 'add-fw-rule' || nodeSilent}
                           className="btn btn-primary"
                           whileHover={{ scale: 1.02 }}
                           whileTap={{ scale: 0.98 }}
@@ -2468,7 +2628,7 @@ export default function HAProxy() {
                         <Tooltip label={t('firewall.close_port')}>
                           <motion.button
                             onClick={() => handleDeleteFirewallRule(rule.number, rule.port, rule.protocol)}
-                            disabled={actionLoading === `delete-fw-${rule.number}`}
+                            disabled={actionLoading === `delete-fw-${rule.number}` || nodeSilent}
                             className="btn btn-ghost p-2.5 text-danger hover:bg-danger/10"
                             whileHover={{ scale: 1.1 }}
                             whileTap={{ scale: 0.9 }}

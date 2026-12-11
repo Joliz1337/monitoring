@@ -125,7 +125,9 @@ def _settings(language: str):
 
 
 def _server(proxy_url):
-    return SimpleNamespace(id=1, name="tspu-node", url="https://203.0.113.1:9100", proxy_url=proxy_url)
+    return SimpleNamespace(
+        id=1, name="tspu-node", url="https://203.0.113.1:9100", proxy_url=proxy_url, last_seen=None,
+    )
 
 
 class OfflineAlertTests(unittest.IsolatedAsyncioTestCase):

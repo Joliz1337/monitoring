@@ -115,11 +115,31 @@ export type NodeCapabilityMode = (typeof CAP_MODE)[keyof typeof CAP_MODE]
 /** null — нода без ограничений (в том числе любая нода старой версии) */
 export type NodeCapabilities = Partial<Record<NodeCapabilityDomain, NodeCapabilityMode>>
 
+/** Основной адрес сервера молчит: панель держит связь через запасной */
+export interface ReserveLink {
+  address: string
+  since: string
+}
+
+/** Запасные адреса связи сервера: вписанные оператором и названные самой нодой */
+export interface ServerReserveLink {
+  enabled: boolean
+  /** false — нода на ключе API, запасной адрес ей не положен */
+  usable: boolean
+  /** false — нода на персональном сертификате, её адресам панель не верит */
+  node_addresses_trusted: boolean
+  addresses: { address: string; manual: boolean }[]
+  link: ReserveLink | null
+}
+
 export interface Server {
   id: number
   name: string
   url: string
   proxy_url?: string | null
+  /** Запасные адреса связи, вписанные оператором: «ip» или «ip:порт» через запятую */
+  reserve_link_addresses?: string | null
+  reserve_link?: ReserveLink | null
   position: number
   is_active: boolean
   folder?: string | null
@@ -209,6 +229,10 @@ export interface NumaNode {
 export interface ServerMetrics {
   timestamp: string
   server_name: string
+  // Есть, только когда нода не отвечает: это её последний ответ из памяти панели,
+  // а значение — момент этого ответа
+  node_silent_since?: string
+  reserve_link?: ReserveLink | null
   timezone?: TimezoneInfo
   window?: NodeWindow | null
   cpu: {
@@ -270,7 +294,8 @@ export interface ServerMetrics {
       tx_peak_per_sec?: number
       is_up: boolean
       is_virtual?: boolean
-      addresses?: Array<{ type: 'ipv4' | 'ipv6'; address: string; netmask?: string }>
+      // public_address — под каким адресом в интернете приватный IPv4 выходит через NAT
+      addresses?: Array<{ type: 'ipv4' | 'ipv6'; address: string; netmask?: string; public_address?: string | null }>
     }>
     total: {
       rx_bytes: number
@@ -336,6 +361,29 @@ export interface ServerMetrics {
   }
 }
 
+// Срез ответа ноды в списке серверов (GET /servers?include_metrics=true): только то,
+// что читают карточки дашборда, сводка парка, дерево инфраструктуры и поиск по IP.
+// Полный ответ весил ~15 КБ на сервер — 30 МБ на 2000 нод при каждом опросе.
+// Набор полей обязан совпадать с card_metrics() в backend/app/services/server_card_metrics.py:
+// поля, которого там нет, в списке не будет. Полный ответ — proxyApi.getMetrics()
+export interface ServerCardMetrics {
+  cpu: Pick<
+    ServerMetrics['cpu'],
+    'usage_percent' | 'per_cpu_percent' | 'cores_logical' | 'load_avg_1' | 'load_avg_5' | 'load_avg_15'
+  >
+  memory: { ram: Pick<ServerMetrics['memory']['ram'], 'percent' | 'used' | 'total'> }
+  // Только первый раздел — его показывает карточка
+  disk: { partitions: Array<Pick<ServerMetrics['disk']['partitions'][number], 'percent' | 'used' | 'total'>> }
+  network: {
+    total: Pick<ServerMetrics['network']['total'], 'rx_bytes_per_sec' | 'tx_bytes_per_sec'> | null
+    // Адреса для поиска: без виртуальных карт, петли и link-local; public_address — адрес за NAT
+    interfaces: Array<{ addresses: Array<{ address: string; public_address?: string }> }>
+  }
+  system: Pick<ServerMetrics['system'], 'hostname' | 'os' | 'uptime_seconds'>
+  certificates?: { closest_expiry: Pick<CertificateExpiry, 'domain' | 'days_left' | 'expired'> }
+  window?: Pick<NodeWindow, 'cpu_avg' | 'per_cpu_avg' | 'net_rx_avg' | 'net_tx_avg'>
+}
+
 export interface HAProxyRule {
   name: string
   rule_type: 'tcp' | 'https'
@@ -377,12 +425,18 @@ export interface HAProxyStatRow {
   downtime: number | null
   // Потери до addr по проверке с ноды; нет у старых нод и у не-серверов
   probe?: LossProbeStats | null
+  // Сервер выведен из балансировки автоотключением панели; у старых нод поля нет
+  quarantined?: boolean
+  // Запасная строка `<основная>_rsv_<IPv4>`: свой адрес релея, с которого она ходит к серверу
+  reserve_exit?: string | null
 }
 
 export interface LossProbeStats {
   loss_pct: number
   rtt_ms: number | null
   samples: number
+  // false — подключение проходит, а на проверку «как клиент» сервер не отвечает; нет поля или null — проверка не идёт
+  answers?: boolean | null
 }
 
 export interface HAProxyProxyStats {
@@ -469,6 +523,8 @@ export interface TrafficSummary {
     tx_bytes: number
   }>
   tracked_ports: number[]
+  // Сервер молчит: дни сводки отсчитаны от его последнего ответа (это он), а не от «сегодня»
+  frozen_at?: string | null
 }
 
 export type TrafficImportStatus =
@@ -543,6 +599,10 @@ export interface TrafficSeries {
   key: string
   points: TrafficSeriesPoint[]
   gaps: TrafficGap[]
+  // Сервер молчит: окно периода кончается на его последнем ответе
+  frozen_at?: string | null
+  // Часовых бакетов у молчащего сервера уже нет: точки — суточные за последний месяц
+  coarser_than_period?: boolean
 }
 
 export const authApi = {
@@ -553,7 +613,7 @@ export const authApi = {
 }
 
 export interface ServerWithMetrics extends Server {
-  metrics?: ServerMetrics | null
+  metrics?: ServerCardMetrics | null
   status?: 'online' | 'offline' | 'loading' | 'error'
 }
 
@@ -862,8 +922,13 @@ export const imageDeliveryJobStreamUrl = (jobId: string) =>
 export interface ImageDeliverySettings {
   image_delivery: 'auto' | 'ssh'
   ssh_host: string
+  // действующие порт и пользователь: свои, папки или общие
   ssh_port: number
   ssh_user: string
+  // откуда сервер берёт вход; null — входа нет ни на одном уровне
+  ssh_access_level: 'server' | 'folder' | 'global' | null
+  ssh_access_folder: string | null
+  // свой вход сервера
   has_ssh_password: boolean
   has_ssh_private_key: boolean
 }
@@ -925,6 +990,84 @@ export const nodeImageApi = {
   jobs: () => api.get<{ jobs: ImageDeliveryJobInfo[] }>('/servers/deliver-image/jobs'),
 }
 
+// SSH-доступ панели к серверам: общий, для папки, свой у сервера. Секреты write-only —
+// наружу только способ входа; прокси приходит без логина и пароля
+export type SshAccessScope = 'global' | 'folders' | 'servers'
+export type SshProxyMode = 'fallback' | 'always' | 'off'
+export type SshAccessPart = 'login' | 'port' | 'proxy'
+export type SshAccessLevelName = 'server' | 'folder' | 'global'
+
+export interface SshAccessLevel {
+  ssh_user: string | null
+  ssh_port: number | null
+  auth: 'password' | 'key' | null
+  proxy: string | null
+  proxy_mode: SshProxyMode | null
+}
+
+export interface SshAccessOverview {
+  global: SshAccessLevel | null
+  // servers === 0 — папка опустела, её доступ остался
+  folders: (SshAccessLevel & { folder: string; servers: number })[]
+  // серверы со своим входом или своим прокси
+  servers: (SshAccessLevel & { server_id: number; name: string; folder: string | null })[]
+  // откуда активные серверы берут вход
+  summary: { total: number; server: number; folder: number; global: number; none: number }
+  without_login: { server_id: number; name: string; folder: string | null }[]
+  without_login_total: number
+}
+
+export interface SshAccessTarget {
+  scope: SshAccessScope
+  folders?: string[]
+  server_ids?: number[]
+}
+
+// Поле не передано — не менять
+export type SshAccessChange = Omit<ImageDeliveryCreds, 'ssh_host'> & {
+  ssh_proxy?: string
+  ssh_proxy_mode?: SshProxyMode
+}
+
+export type SshCheckStatus =
+  | 'ok' | 'auth_failed' | 'unreachable' | 'host_key_changed' | 'bad_key' | 'no_creds' | 'not_root' | 'no_host'
+
+export interface SshCheckFailure {
+  server_id: number
+  name: string
+  status: SshCheckStatus
+  detail: string | null
+  // с какого уровня был вход, который не подошёл
+  login_level: SshAccessLevelName | null
+}
+
+export interface SshCheckState {
+  job_id: string
+  status: 'running' | 'done' | 'cancelled'
+  total: number
+  done: number
+  counts: Partial<Record<SshCheckStatus, number>>
+  // успешные входы, которым понадобился прокси
+  ok_via_proxy: number
+  // не больше лимита бэкенда; counts — по всем серверам
+  failed: SshCheckFailure[]
+  started_at: number
+  finished_at: number | null
+}
+
+export const sshAccessApi = {
+  overview: () => api.get<SshAccessOverview>('/ssh-access'),
+  save: (target: SshAccessTarget, change: SshAccessChange) =>
+    api.put<{ changed: number }>('/ssh-access', { ...target, ...change }),
+  clear: (target: SshAccessTarget, parts: SshAccessPart[]) =>
+    api.post<{ changed: number }>('/ssh-access/clear', { ...target, parts }),
+  startCheck: (target: SshAccessTarget) => api.post<{ job_id: string }>('/ssh-access/check', target),
+  checkState: () => api.get<{ check: SshCheckState | null }>('/ssh-access/check'),
+  cancelCheck: () => api.post<{ cancelled: boolean }>('/ssh-access/check/cancel'),
+  forgetHostKeys: (serverIds: number[]) =>
+    api.post<{ forgotten: number }>('/ssh-access/forget-host-keys', { server_ids: serverIds }),
+}
+
 export const serversApi = {
   list: (includeMetrics?: boolean) =>
     api.get<{ count: number; servers: ServerWithMetrics[] }>('/servers', {
@@ -955,6 +1098,7 @@ export const serversApi = {
       token: string | null
     }>('/servers/migrate-all'),
   update: (id: number, data: Partial<Server>) => api.put(`/servers/${id}`, data),
+  reserveLink: (id: number) => api.get<ServerReserveLink>(`/servers/${id}/reserve-link`),
   delete: (id: number) => api.delete(`/servers/${id}`),
   reorder: (serverIds: number[]) => api.post('/servers/reorder', { server_ids: serverIds }),
   test: (id: number) => api.post<{ success: boolean; status: string; message?: string }>(`/servers/${id}/test`),
@@ -1084,6 +1228,11 @@ export interface HistoryResponse {
   count: number
   data: HistoryPoint[]
   gaps: ChartGap[]
+  // Нода молчит: окно периода кончается на её последнем ответе (это он), а не на «сейчас».
+  // Оба поля необязательны — в кэше браузера лежат ответы, сохранённые до их появления
+  frozen_at?: string | null
+  // Источника периода у молчащей ноды уже нет: data_source — ближайший более грубый
+  coarser_than_period?: boolean
   // undefined — блок не запрашивали, null — запрашивали, но истории по ядрам нет
   per_cpu?: PerCpuHistory | null
 }
@@ -1098,9 +1247,10 @@ export const proxyApi = {
   getHistory: (serverId: number, params: { period: string; include_per_cpu?: boolean }) =>
     api.get<HistoryResponse>(`/proxy/${serverId}/metrics/history`, { params }),
   
-  // Cached HAProxy data (status, stats, rules, certs, firewall) - updated every 30s
+  // Cached HAProxy data (status, stats, rules, certs, firewall) - updated every 30s.
+  // node_silent_since — нода молчит с этого момента, а cached_at — когда снята сама копия
   getHAProxyCached: (serverId: number) =>
-    api.get<{ status?: HAProxyStatus; stats?: HAProxyLiveStats; rules?: { count: number; rules: HAProxyRule[] }; certs?: { certificates: Certificate[]; count: number }; firewall?: { rules: FirewallRule[]; count: number; active: boolean }; cached_at?: string }>(`/proxy/${serverId}/haproxy/cached`),
+    api.get<{ status?: HAProxyStatus; stats?: HAProxyLiveStats; rules?: { count: number; rules: HAProxyRule[] }; certs?: { certificates: Certificate[]; count: number }; firewall?: { rules: FirewallRule[]; count: number; active: boolean }; cached_at?: string; node_silent_since?: string }>(`/proxy/${serverId}/haproxy/cached`),
 
   getHAProxyStatus: (serverId: number) => api.get<HAProxyStatus>(`/proxy/${serverId}/haproxy/status`),
   getHAProxyStats: (serverId: number) => api.get<HAProxyLiveStats>(`/proxy/${serverId}/haproxy/stats`),
@@ -1111,7 +1261,7 @@ export const proxyApi = {
   startHAProxy: (serverId: number) => api.post(`/proxy/${serverId}/haproxy/start`),
   stopHAProxy: (serverId: number) => api.post(`/proxy/${serverId}/haproxy/stop`),
   getHAProxyConfig: (serverId: number) =>
-    api.get<{ content: string; path: string }>(`/proxy/${serverId}/haproxy/config`),
+    api.get<{ content: string; path: string; saved_at?: string }>(`/proxy/${serverId}/haproxy/config`),
   
   getHAProxyCerts: (serverId: number) => 
     api.get<{ certificates: string[] }>(`/proxy/${serverId}/haproxy/certs`),
@@ -1342,6 +1492,25 @@ export interface SyncStatus {
   error?: string | null
 }
 
+export type BlocklistRuleCounts = Record<BlocklistDirection, number>
+
+/** Счётчики правил для карточек серверов; сервера без собственных правил в servers нет */
+export interface BlocklistServersSummary {
+  global: BlocklistRuleCounts
+  servers: Record<number, BlocklistRuleCounts>
+}
+
+/** Список IP/CIDR по URL (Cloudflare, Yandex Cloud…) — часть белого списка входящих */
+export interface AllowlistSource {
+  id: number
+  name: string
+  url: string
+  enabled: boolean
+  ip_count: number
+  last_updated: string | null
+  error_message: string | null
+}
+
 export const blocklistApi = {
   // Global rules
   getGlobal: (direction: BlocklistDirection = 'in', list_type: BlocklistListType = 'block') =>
@@ -1353,6 +1522,7 @@ export const blocklistApi = {
     api.post<{ success: boolean; deleted: number; not_found: number }>('/blocklist/global/bulk-delete', { rule_ids }),
 
   // Server rules
+  getServersSummary: () => api.get<BlocklistServersSummary>('/blocklist/servers/summary'),
   getServer: (serverId: number, direction: BlocklistDirection = 'in') => 
     api.get<{ server_id: number; count: number; global_count: number; direction: string; rules: BlocklistRule[] }>(
       `/blocklist/server/${serverId}`, { params: { direction } }
@@ -1374,7 +1544,17 @@ export const blocklistApi = {
   deleteSource: (id: number) => api.delete(`/blocklist/sources/${id}`),
   refreshSource: (id: number) => api.post(`/blocklist/sources/${id}/refresh`),
   refreshAll: () => api.post('/blocklist/sources/refresh-all'),
-  
+
+  // Белый список: списки по URL
+  getAllowSources: () => api.get<{ sources: AllowlistSource[] }>('/blocklist/allow-sources'),
+  addAllowSource: (data: { name: string; url: string }) =>
+    api.post<{ success: boolean; source: AllowlistSource }>('/blocklist/allow-sources', data),
+  updateAllowSource: (id: number, data: { enabled?: boolean; name?: string }) =>
+    api.put<{ success: boolean; source: AllowlistSource }>(`/blocklist/allow-sources/${id}`, data),
+  deleteAllowSource: (id: number) => api.delete(`/blocklist/allow-sources/${id}`),
+  refreshAllowSources: () =>
+    api.post<{ success: boolean; sources: AllowlistSource[] }>('/blocklist/allow-sources/refresh'),
+
   // Sync status
   getSyncStatus: () => api.get<SyncStatus>('/blocklist/sync/status'),
 
@@ -1441,6 +1621,8 @@ export interface VersionBaseInfo {
   }
   nodes: VersionBaseNode[]
   update_in_progress: boolean
+  // Ноды из «Обновить всё», которым панель ещё не разослала обновление
+  pending_node_rollout?: number
 }
 
 // Сводка для значка в меню: версии нод панель берёт из своей БД, к нодам не ходит
@@ -1691,6 +1873,9 @@ export const systemApi = {
   nodeUpdates: () => api.get<{ updates: NodeUpdateProgress[] }>('/system/node-updates'),
   updatePanel: (targetRef?: string) =>
     api.post<UpdateResponse>('/system/update', undefined, targetRef ? { params: { target_ref: targetRef } } : undefined),
+  // Панель обновляется первой и сама рассылает обновление этим нодам, когда поднимется
+  updateEverything: (serverIds: number[]) =>
+    api.post<UpdateResponse>('/system/update-everything', { server_ids: serverIds }),
   
   // Node updates via proxy
   updateNode: (serverId: number, targetVersion?: string) =>
@@ -1723,7 +1908,6 @@ export interface AntiDdosSettings {
   whitelist_push_interval: number
   status_poll_interval: number
   watchdog_default_enabled: boolean
-  user_cidrs: string[]
   last_push_at: string | null
   last_push_status: string | null
   last_push_count: number
@@ -1740,20 +1924,45 @@ export interface NodeAntiDdosState {
   last_sync_at: string | null
 }
 
+export interface AntiDdosFailedNode {
+  server_id: number
+  server_name: string
+  message: string
+}
+
+// Команда на весь парк: идёт в фоне, пока finished_at пуст
+export interface AntiDdosFleetAction {
+  action: 'emergency' | 'watchdog' | 'install'
+  enabled: boolean | null
+  started_at: string
+  finished_at: string | null
+  total: number
+  ok: number
+  failed_count: number
+  failed: AntiDdosFailedNode[]   // не больше 200 первых
+}
+
+export interface AntiDdosRollout {
+  version: string
+  confirmed: number
+  pending: number
+  failed: number
+  halted: boolean
+  failed_nodes: AntiDdosFailedNode[]
+}
+
 export interface AntiDdosStatus {
   nodes: NodeAntiDdosState[]
   active_count: number
   total: number
+  last_action: AntiDdosFleetAction | null
+  rollout: AntiDdosRollout | null
 }
 
-export interface AntiDdosSource {
-  id: number
-  name: string
-  url: string
-  enabled: boolean
-  ip_count: number
-  last_updated: string | null
-  error_message: string | null
+interface AntiDdosActionStarted {
+  success: boolean
+  started: boolean
+  action: AntiDdosFleetAction
 }
 
 export const antiDdosApi = {
@@ -1762,23 +1971,14 @@ export const antiDdosApi = {
     api.put<AntiDdosSettings>('/antiddos/settings', data),
   getStatus: () => api.get<AntiDdosStatus>('/antiddos/status'),
   emergencyAll: (enabled: boolean) =>
-    api.post<{ success: boolean; nodes: number; ok: number }>('/antiddos/emergency-all', { enabled }),
-  pushWhitelist: () =>
-    api.post<{ success: boolean; whitelist_size: number; nodes: number; ok: number }>('/antiddos/whitelist/push'),
+    api.post<AntiDdosActionStarted>('/antiddos/emergency-all', { enabled }),
+  retryFailed: () => api.post<AntiDdosActionStarted>('/antiddos/retry-failed'),
 
   // per-node (proxy)
   setNodeEmergency: (serverId: number, enabled: boolean) =>
     api.post(`/proxy/${serverId}/antiddos/emergency`, { enabled }),
   setNodeWatchdog: (serverId: number, enabled: boolean) =>
     api.post(`/proxy/${serverId}/antiddos/watchdog`, { enabled }),
-
-  // whitelist auto-source lists
-  getSources: () => api.get<{ sources: AntiDdosSource[] }>('/antiddos/sources'),
-  addSource: (data: { name: string; url: string }) => api.post('/antiddos/sources', data),
-  updateSource: (id: number, data: { enabled?: boolean; name?: string }) =>
-    api.put(`/antiddos/sources/${id}`, data),
-  deleteSource: (id: number) => api.delete(`/antiddos/sources/${id}`),
-  refreshSources: () => api.post('/antiddos/sources/refresh'),
 }
 
 // Remnawave types
@@ -1786,6 +1986,7 @@ export interface RemnawaveSettings {
   api_url: string | null
   api_token: string | null
   cookie_secret: string | null
+  verify_tls: boolean
   enabled: boolean
   collection_interval: number
   ip_history_days: number
@@ -1925,11 +2126,18 @@ export interface RemnawaveGeoIpRow {
   relay: string | null
 }
 
+export type RemnawaveGeoSubnetRow = Omit<RemnawaveGeoIpRow, 'ip' | 'lat' | 'lon'> & {
+  subnet: string
+  ips: number
+  nodes_total: number
+}
+
 export interface RemnawaveGeoIpsParams {
   bbox?: string
   place?: string
   node?: string
   search?: string
+  subnet?: string
   active_only?: boolean
   sort?: 'last_seen' | 'ip' | 'city' | 'provider'
   dir?: 'asc' | 'desc'
@@ -2025,7 +2233,9 @@ export const remnawaveApi = {
   updateSettings: (data: Partial<RemnawaveSettings>) =>
     api.put<{ success: boolean; message: string }>('/remnawave/settings', data),
   testConnection: () =>
-    api.post<{ success: boolean; api_reachable: boolean; error: string | null }>('/remnawave/settings/test'),
+    api.post<{ success: boolean; api_reachable: boolean; error: string | null; error_code?: string | null }>(
+      '/remnawave/settings/test',
+    ),
 
   getIgnoredUsers: () => api.get<IgnoredUsersResponse>('/remnawave/ignored-users'),
   addIgnoredUser: (userId: number) =>
@@ -2061,6 +2271,8 @@ export const remnawaveApi = {
     api.get<RemnawaveGeoMap>('/remnawave/geo/map', { params: { node } }),
   getGeoIps: (params: RemnawaveGeoIpsParams) =>
     api.get<{ rows: RemnawaveGeoIpRow[]; total: number }>('/remnawave/geo/ips', { params }),
+  getGeoSubnets: (params: Omit<RemnawaveGeoIpsParams, 'subnet'>) =>
+    api.get<{ rows: RemnawaveGeoSubnetRow[]; total: number; ips_total: number }>('/remnawave/geo/subnets', { params }),
   getGeoStatus: () => api.get<RemnawaveGeoStatus>('/remnawave/geo/status'),
   updateGeoDb: () => api.post<{ started: boolean }>('/remnawave/geo/update'),
   clearStats: () =>
@@ -2073,8 +2285,12 @@ export const remnawaveApi = {
 }
 
 // Server Alerts
+// О чём алерт «Потери с релеев» пишет в Telegram: обо всём, без одиночных сбоев, только об умерших адресах
+export type PacketLossScope = 'all' | 'wide' | 'dead'
+
 export interface AlertSettingsData {
   enabled: boolean
+  // В ответе — маска '***', если токен сохранён, иначе ''. В PUT: новый токен, '' стирает
   telegram_bot_token: string
   telegram_chat_id: string
   language: string
@@ -2134,6 +2350,14 @@ export interface AlertSettingsData {
   packet_loss_sustained_seconds: number
   packet_loss_calm_seconds: number
   packet_loss_reminder_hours: number
+  packet_loss_scope: PacketLossScope
+  // С какой доли релеев адреса проблема считается общей, %
+  packet_loss_wide_share: number
+  panel_host_enabled: boolean
+  panel_cpu_threshold: number
+  panel_ram_threshold: number
+  panel_disk_threshold: number
+  panel_host_sustained_seconds: number
   excluded_server_ids: number[]
   offline_excluded_server_ids: number[]
   cpu_excluded_server_ids: number[]
@@ -2148,7 +2372,8 @@ export interface AlertSettingsData {
 
 export interface AlertHistoryItem {
   id: number
-  server_id: number
+  // null — алерт о хосте самой панели
+  server_id: number | null
   server_name: string
   alert_type: string
   severity: string
@@ -2172,6 +2397,7 @@ export interface LossRelay {
   loss_pct: number
   rtt_ms: number | null
   samples: number
+  answers?: boolean | null
 }
 
 export interface LossTarget {
@@ -2184,6 +2410,10 @@ export interface LossTarget {
   worst_loss: number
   relays: LossRelay[]
   episode: { level: number; opened_at: number } | null
+  // Релеи, на которых адрес сейчас выведен из балансировки автоотключением
+  quarantined: number[]
+  // id релея → его запасной адрес, через который релей сейчас ведёт этот сервер
+  reserve: Record<string, string>
 }
 
 export interface LossExcludedTarget {
@@ -2193,12 +2423,118 @@ export interface LossExcludedTarget {
   total_only: boolean
 }
 
-export interface LossExclusions {
+export type QuarantineMode = 'off' | 'observe' | 'enforce'
+
+export type QuarantineNotifyScope = 'all' | 'dead'
+
+export interface QuarantineSettingsData {
+  mode: QuarantineMode
+  loss_threshold: number
+  sustained_seconds: number
+  downs_threshold: number
+  calm_seconds: number
+  chronic_strikes: number
+  max_share_pct: number
+  drop_sessions: boolean
+  notify: boolean
+  // О чём писать: о каждой паре «релей — адрес» или только об адресе, отключённом почти на всех релеях
+  notify_scope: QuarantineNotifyScope
+  // С какой доли релеев адрес считается умершим, %
+  notify_dead_share_pct: number
+  // Релеи проверяют адреса назначения «как клиент» (TLS-рукопожатие)
+  client_probe: boolean
+  // Неотвечающий сервер переводится на другой адрес релея, с которого он отвечает; без client_probe не работает
+  reserve_exit: boolean
+  exempt_server_ids: number[]
+  // Формат адресов — как у excluded_targets
+  exempt_targets: string[]
+}
+
+export interface LossSettingsData {
   excluded_server_ids: number[]
   excluded_targets: LossExcludedTarget[]
+  quarantine: QuarantineSettingsData
+  // С какой версии нода умеет запасную строку — для подсказки у выключателя
+  reserve_exit_min_node: string
+}
+
+// Версию ноды панель только сообщает: при сохранении её не шлют
+export type LossSettingsUpdate = Omit<LossSettingsData, 'reserve_exit_min_node'>
+
+export type QuarantineBlockedReason =
+  | 'last_server'
+  | 'share_limit'
+  | 'manual_maint'
+  | 'not_found'
+  | 'unsupported'
+  | 'denied'
+  | 'offline'
+  | 'error'
+
+// Почему нода не поставила запасную строку
+export type QuarantineExitRefusal = 'static_balance' | 'unsupported' | 'no_address' | 'error'
+
+// Пара «релей → адрес»: одна запись на каждый релей, где адрес отключён или должен быть отключён
+export interface QuarantineItem {
+  target: string
+  ip: string
+  port: number
+  owner: string | null
+  server_id: number
+  server_name: string
+  state: 'pending' | 'disabled' | 'blocked' | 'would_disable'
+  reason: { kind: 'loss' | 'downs' | 'stalled' | 'no_reply'; loss_pct: number; downs: number }
+  // Unix-секунды; у would_disable — когда панель так решила
+  disabled_at: number | null
+  // Раньше этого времени адрес не вернётся; есть только у disabled
+  until: number | null
+  strikes: number
+  // Сколько соединений было на сервере в момент отключения
+  sessions: number
+  blocked_reason: QuarantineBlockedReason | null
+  // Только у disabled: в части правил релея нода отключить сервер отказалась
+  partial_reason: QuarantineBlockedReason | null
+  // Запасной адрес релея, через который пара сейчас работает; только у disabled
+  exit: string | null
+  exit_refused: QuarantineExitRefusal | null
+}
+
+export interface QuarantineOverview {
+  mode: QuarantineMode
+  items: QuarantineItem[]
+  // Адреса может не быть в items: за сутки отключался не раз, а сейчас в работе
+  chronic: { target: string; ip: string; port: number; owner: string | null; strikes: number }[]
+  paused_relays: { server_id: number; name: string; since: number }[]
 }
 
 export type LossCheckStatus = 'ok' | 'unsupported' | 'denied' | 'unreachable'
+
+// Путь релея к адресу назначения: с какого своего IP он идёт и что там с потерями
+export interface LossWay {
+  // null — адрес по умолчанию, который нода не смогла назвать
+  local_ip: string | null
+  // Ходит ли этим адресом правило; false — адрес проверяется для сравнения
+  used: boolean
+  loss_pct: number
+  rtt_ms: number | null
+  samples: number
+  answers: boolean | null
+  // За сколько секунд набрано окно попыток
+  span_sec: number
+  // Автоотключение перевело сервер на этот адрес: трафик сейчас идёт через него
+  active?: boolean
+}
+
+export interface LossWaysResult {
+  status: LossCheckStatus
+  ways: LossWay[]
+}
+
+export interface LossAllWaysResult {
+  status: LossCheckStatus
+  // target — адрес бэкенда, как его печатает статистика HAProxy
+  targets: { target: string; ways: LossWay[] }[]
+}
 
 export interface LossCheckResult {
   server_id: number
@@ -2207,6 +2543,7 @@ export interface LossCheckResult {
   loss_pct?: number | null
   rtt_ms?: number | null
   samples?: number | null
+  answers?: boolean | null
 }
 
 export type BackendEditAction = 'replace' | 'delete'
@@ -2312,8 +2649,14 @@ export const lossApi = {
   backendsApply: (edits: BackendEditBody[]) =>
     api.post<{ job: BackendEditJob }>('/loss/backends/apply', { edits }),
   jobs: () => api.get<{ jobs: BackendEditJob[] }>('/loss/jobs'),
-  settings: () => api.get<LossExclusions>('/loss/settings'),
-  updateSettings: (data: LossExclusions) => api.put<LossExclusions>('/loss/settings', data),
+  settings: () => api.get<LossSettingsData>('/loss/settings'),
+  updateSettings: (data: LossSettingsUpdate) => api.put<LossSettingsData>('/loss/settings', data),
+  quarantine: () => api.get<QuarantineOverview>('/loss/quarantine'),
+  releaseQuarantine: (serverId: number, target: string) =>
+    api.post<{ released: boolean }>('/loss/quarantine/release', { server_id: serverId, target }),
+  allWays: (serverId: number) => api.get<LossAllWaysResult>('/loss/ways/all', { params: { server_id: serverId } }),
+  ways: (serverId: number, target: string) =>
+    api.get<LossWaysResult>('/loss/ways', { params: { server_id: serverId, target } }),
   check: (target: string, serverIds: number[]) =>
     api.post<{ ip: string; port: number; results: LossCheckResult[] }>('/loss/check', {
       target,
@@ -2325,9 +2668,8 @@ export const alertsApi = {
   getSettings: () => api.get<AlertSettingsData>('/alerts/settings'),
   updateSettings: (data: Partial<AlertSettingsData>) =>
     api.put<AlertSettingsData>('/alerts/settings', data),
-  testTelegram: (botToken: string, chatId: string) =>
+  testTelegram: (chatId: string) =>
     api.post<{ success: boolean; message?: string; error?: string }>('/alerts/test-telegram', {
-      bot_token: botToken,
       chat_id: chatId,
     }),
   getStatus: () => api.get<AlertStatus>('/alerts/status'),
@@ -2429,6 +2771,7 @@ export const billingApi = {
 // Backup & Restore
 export interface BackupInfo {
   filename: string
+  encrypted: boolean
   size: number
   created_at: string
   version: string | null
@@ -2820,6 +3163,23 @@ export const wildcardSSLApi = {
     api.delete<{ success: boolean; presets: WildcardReloadCmdPreset[] }>('/wildcard-ssl/reload-cmd-presets', { data: { name } }),
 }
 
+// ==================== Раскатка профилей ====================
+
+// «Синхронизировать всё» в профилях HAProxy, Remnawave nginx, Firewall и DNAT идёт
+// на бэкенде фоновой задачей: POST …/sync запускает её, GET …/sync отдаёт последнюю.
+// R — итог по одному серверу
+export interface ProfileRollout<R> {
+  job_id: string
+  status: 'running' | 'completed' | 'failed'
+  // null, пока бэкенд не посчитал серверы
+  total: number | null
+  done: number
+  // Заполнено только у упавшей раскатки
+  error: string | null
+  // Приходят один раз — когда раскатка уже не идёт
+  results?: R[]
+}
+
 // ==================== HAProxy Config Profiles ====================
 
 export interface HAProxyConfigProfile {
@@ -2891,9 +3251,10 @@ export interface HAProxyLoadWeightLine {
   server_name: string
   panel_server_id: number
   weight: number
-  /** null — свежих данных о нагрузке нет, стоит вес по каналу */
+  /** null — свежих данных о нагрузке нет, стоит базовый вес */
   utilization: number | null
-  capacity_mbit: number
+  /** null — канал не задан: при равных долях у сервера нет потолка по каналу */
+  capacity_mbit: number | null
 }
 
 export interface HAProxyLoadWeights {
@@ -2930,6 +3291,8 @@ export interface HAProxyServerStatus {
   } | null
   listen_ips: string[]
   source_ips: string[]
+  // Локальный адрес сервера → адрес в интернете, под которым он выходит через NAT
+  public_addresses: Record<string, string>
   addresses_supported: boolean
   addresses_min_node_version: string
 }
@@ -2977,6 +3340,8 @@ export interface BalancerOptions {
   fullconn?: number | null
   timeout_queue?: string | null
   load_weights?: boolean
+  /** Доли новых клиентов у серверов равные, канал — только потолок */
+  load_weights_equal?: boolean
 }
 
 export interface HAProxyProfileRule {
@@ -3022,7 +3387,9 @@ export const haproxyProfilesApi = {
   updateServerAddresses: (profileId: number, serverId: number, data: { listen_ips: string[]; source_ips: string[] }) =>
     api.put<HAProxyServerAddressesResult>(`/haproxy-profiles/${profileId}/servers/${serverId}/addresses`, data, { timeout: 60000 }),
   syncAll: (profileId: number) =>
-    api.post<{ results: HAProxySyncResult[] }>(`/haproxy-profiles/${profileId}/sync`),
+    api.post<{ job: ProfileRollout<HAProxySyncResult> }>(`/haproxy-profiles/${profileId}/sync`),
+  syncState: (profileId: number) =>
+    api.get<{ job: ProfileRollout<HAProxySyncResult> | null }>(`/haproxy-profiles/${profileId}/sync`),
   syncOne: (profileId: number, serverId: number) =>
     api.post<HAProxySyncResult>(`/haproxy-profiles/${profileId}/sync/${serverId}`),
   getSyncLog: (profileId: number, limit?: number) =>
@@ -3153,6 +3520,7 @@ export interface RemnawaveNginxServerStatus {
   sync_status: 'synced' | 'pending' | 'failed' | 'denied' | null
   is_synced: boolean
   detected: boolean
+  nginx_enabled: boolean
   last_sync_at: string | null
 }
 
@@ -3189,9 +3557,18 @@ export const remnawaveNginxApi = {
   updateServerDomain: (profileId: number, serverId: number, domain: string) =>
     api.put(`/remnawave-nginx-profiles/${profileId}/servers/${serverId}/domain`, { domain }),
   unlinkServer: (profileId: number, serverId: number) =>
-    api.delete(`/remnawave-nginx-profiles/${profileId}/servers/${serverId}`),
+    api.delete<{ success: boolean; nginx_stop_scheduled: boolean; nginx_stop_skipped: 'offline' | 'denied' | 'old_agent' | null }>(
+      `/remnawave-nginx-profiles/${profileId}/servers/${serverId}`,
+    ),
+  // Запуск на ноде ждёт docker compose up и проверку, что nginx не упал сразу
+  setServerPower: (profileId: number, serverId: number, enabled: boolean) =>
+    api.put<{ success: boolean; message: string; nginx_enabled: boolean }>(
+      `/remnawave-nginx-profiles/${profileId}/servers/${serverId}/power`, { enabled }, { timeout: 140000 },
+    ),
   syncAll: (profileId: number) =>
-    api.post<{ results: RemnawaveNginxSyncResult[] }>(`/remnawave-nginx-profiles/${profileId}/sync`, undefined, { timeout: 120000 }),
+    api.post<{ job: ProfileRollout<RemnawaveNginxSyncResult> }>(`/remnawave-nginx-profiles/${profileId}/sync`),
+  syncState: (profileId: number) =>
+    api.get<{ job: ProfileRollout<RemnawaveNginxSyncResult> | null }>(`/remnawave-nginx-profiles/${profileId}/sync`),
   syncOne: (profileId: number, serverId: number) =>
     api.post<RemnawaveNginxSyncResult>(`/remnawave-nginx-profiles/${profileId}/sync/${serverId}`, undefined, { timeout: 90000 }),
   getSyncLog: (profileId: number, limit?: number) =>
@@ -3246,6 +3623,8 @@ export interface FirewallProfile {
   rules: FirewallProfileRuleData[]
   default_incoming: FirewallDefaultPolicy
   default_outgoing: FirewallDefaultPolicy
+  // «Принудительно»: нода применяет профиль и без allow на свой порт API — при любой раскатке
+  force_apply: boolean
   position: number
   linked_servers_count: number
   synced_servers_count: number
@@ -3326,6 +3705,7 @@ export const firewallProfilesApi = {
       rules: FirewallProfileRuleData[]
       default_incoming: FirewallDefaultPolicy
       default_outgoing: FirewallDefaultPolicy
+      force_apply: boolean
     }>,
   ) => api.put<FirewallProfile>(`/firewall-profiles/${id}`, data),
   delete: (id: number) =>
@@ -3368,18 +3748,16 @@ export const firewallProfilesApi = {
     api.post<{ success: boolean; unlinked: number }>(
       `/firewall-profiles/${profileId}/servers/bulk-unlink`, { server_ids: serverIds },
     ),
-  syncAll: (profileId: number, force = false) =>
-    api.post<{ results: FirewallSyncResult[] }>(
-      `/firewall-profiles/${profileId}/sync`, null, { params: { force } },
+  syncAll: (profileId: number) =>
+    api.post<{ job: ProfileRollout<FirewallSyncResult> }>(`/firewall-profiles/${profileId}/sync`),
+  syncSelected: (profileId: number, serverIds: number[]) =>
+    api.post<{ job: ProfileRollout<FirewallSyncResult> }>(
+      `/firewall-profiles/${profileId}/sync`, { server_ids: serverIds },
     ),
-  syncSelected: (profileId: number, serverIds: number[], force = false) =>
-    api.post<{ results: FirewallSyncResult[] }>(
-      `/firewall-profiles/${profileId}/sync`, { server_ids: serverIds }, { params: { force } },
-    ),
-  syncOne: (profileId: number, serverId: number, force = false) =>
-    api.post<FirewallSyncResult>(
-      `/firewall-profiles/${profileId}/sync/${serverId}`, null, { params: { force } },
-    ),
+  syncState: (profileId: number) =>
+    api.get<{ job: ProfileRollout<FirewallSyncResult> | null }>(`/firewall-profiles/${profileId}/sync`),
+  syncOne: (profileId: number, serverId: number) =>
+    api.post<FirewallSyncResult>(`/firewall-profiles/${profileId}/sync/${serverId}`),
   getLog: (profileId: number, limit = 50) =>
     api.get<FirewallSyncLogEntry[]>(
       `/firewall-profiles/${profileId}/log`, { params: { limit } },
@@ -3547,6 +3925,9 @@ export interface NetworkJobSnapshot {
   rolled_back: boolean
   warnings: string[]
   reachability: Record<string, boolean> | null
+  /** Ответы через свою карту, которые панель включала сама; null — не понадобились */
+  nic_routing_enabled: boolean | null
+  nic_routing_error: string | null
 }
 
 /** primary — карта основного default, отвечает через неё и так; routed — через свою таблицу */
@@ -3596,6 +3977,10 @@ export interface NetworkState {
   job: NetworkJobSnapshot | null
   /** Ответы через свою карту; нет у нод старше min_node_version_nic_routing */
   nic_routing?: NicRoutingState | null
+  /** Нода не отвечает: это копия её ответа, снятая панелью в этот момент */
+  saved_at?: string
+  /** Копии не было — интерфейсы и адреса взяты из последних метрик ноды, без шлюзов и пометок «добавлен панелью» */
+  from_metrics?: boolean
 }
 
 export interface NetworkPreview {
@@ -3613,6 +3998,8 @@ export interface BandwidthLimitState {
   applied_mbit: number | null
   qdisc: 'cake' | 'tbf' | null
   in_sync: boolean
+  /** Нода не отвечает: это копия её ответа, снятая панелью в этот момент */
+  saved_at?: string
 }
 
 export interface HosterFinding {
@@ -3633,6 +4020,8 @@ export interface HosterScanState {
   hoster_hint?: string | null
   generated_at?: string | null
   findings: HosterFinding[]
+  /** Нода не отвечает: это копия её ответа, снятая панелью в этот момент */
+  saved_at?: string
 }
 
 export interface HosterPurgeResultItem {
@@ -3658,6 +4047,8 @@ export interface DnatRuleCounters {
 }
 
 export interface DnatNodeState {
+  /** Нода не отвечает: это копия её ответа, снятая панелью в этот момент */
+  saved_at?: string
   available: boolean
   ip_forward: boolean
   rules: DnatRuleData[]
@@ -3690,7 +4081,9 @@ export const dnatProfilesApi = {
   unlinkServer: (profileId: number, serverId: number) =>
     api.delete(`/dnat-profiles/${profileId}/servers/${serverId}`),
   syncAll: (profileId: number) =>
-    api.post<{ results: DnatSyncResult[] }>(`/dnat-profiles/${profileId}/sync`),
+    api.post<{ job: ProfileRollout<DnatSyncResult> }>(`/dnat-profiles/${profileId}/sync`),
+  syncState: (profileId: number) =>
+    api.get<{ job: ProfileRollout<DnatSyncResult> | null }>(`/dnat-profiles/${profileId}/sync`),
   syncOne: (profileId: number, serverId: number) =>
     api.post<DnatSyncResult>(`/dnat-profiles/${profileId}/sync/${serverId}`),
   getLog: (profileId: number, limit = 50) =>
@@ -3754,6 +4147,15 @@ export interface TorrentBlockerSettings {
   webhook_delay_seconds: number
   port_ban_min_node_version: string
   port_ban_unsupported_server_ids: number[]
+  /** В смешанном балансере релея пойманный клиент попадает только на серверы без запрета торрентов */
+  dest_ban_enabled: boolean
+  /** Сколько дней релей держит пойманного на серверах без запрета; 0 — столько же, сколько длится бан */
+  dest_ban_days: number
+  /** Сервер, созданный в папке или перенесённый в неё, сам попадает в список, где папка стоит целиком */
+  folder_auto_add: boolean
+  dest_ban_min_node_version: string
+  /** Активные релеи с HAProxy-профилем, чья нода запрет назначений ещё не умеет */
+  dest_ban_unsupported_server_ids: number[]
 }
 
 export interface TorrentBlockerStatus {
@@ -3788,6 +4190,15 @@ export interface TorrentBlockerActiveBan {
   expires_at: string | null
 }
 
+export interface TorrentBlockerUnbanResult {
+  ip: string
+  total: number
+  lifted: number
+  failed: string[]
+  whole_ip_only: string[]
+  skipped: number
+}
+
 export const torrentBlockerApi = {
   getSettings: () =>
     api.get<TorrentBlockerSettings>('/torrent-blocker/settings'),
@@ -3799,6 +4210,8 @@ export const torrentBlockerApi = {
     api.get<TorrentBlockerInternalStats>('/torrent-blocker/stats-internal', { params: { range } }),
   getActiveBans: (start = 0, size = 50) =>
     api.get<{ records: TorrentBlockerActiveBan[]; total: number }>('/torrent-blocker/active-bans', { params: { start, size } }),
+  unban: (ip: string) =>
+    api.post<TorrentBlockerUnbanResult>('/torrent-blocker/unban', { ip }),
   pollNow: () =>
     api.post('/torrent-blocker/poll-now'),
   testWebhook: (webhookUrl: string, webhookSecret: string) =>

@@ -17,9 +17,8 @@
 
 import asyncio
 import ipaddress
-import json
 from itertools import islice
-from typing import Iterable, Optional
+from typing import Iterable, Iterator, Optional
 from urllib.parse import urlparse
 
 from app.services.net_utils import host_to_ip
@@ -34,31 +33,31 @@ def url_host(url: str) -> Optional[str]:
         return None
 
 
-def public_interface_ipv4(last_metrics: Optional[str]) -> list[str]:
-    """Публичные IPv4 всех интерфейсов в порядке появления, без повторов:
-    адреса карт и адреса, под которыми приватные выходят через NAT."""
-    if not last_metrics:
-        return []
-    try:
-        metrics = json.loads(last_metrics)
-    except json.JSONDecodeError:
-        return []
-    network = metrics.get("network") if isinstance(metrics, dict) else None
-    interfaces = network.get("interfaces") if isinstance(network, dict) else None
+def public_interface_ipv4(metrics: Optional[dict]) -> list[str]:
+    """Публичные IPv4 всех интерфейсов из последнего ответа ноды в порядке
+    появления, без повторов: адреса карт и адреса, под которыми приватные
+    выходят через NAT."""
     # Один адрес бывает на двух интерфейсах
     return list(dict.fromkeys(
         address
-        for interface in interfaces or []
-        if isinstance(interface, dict)
-        for entry in interface.get("addresses") or []
-        if isinstance(entry, dict) and entry.get("type") == "ipv4"
+        for entry in _ipv4_entries(metrics)
         for address in (entry.get("address"), entry.get("public_address"))
         if _is_public_ipv4(address)
     ))
 
 
-async def collect_node_ips(nodes: Iterable[tuple[str, Optional[str], bool]]) -> set[str]:
-    """Все адреса нод для белых списков по тройкам (url, last_metrics, dedicated_cert).
+def nat_public_addresses(metrics: Optional[dict]) -> dict[str, str]:
+    """Локальный IPv4 ноды → адрес, под которым он выходит в интернет через NAT,
+    из её последнего ответа."""
+    return {
+        entry["address"]: entry["public_address"]
+        for entry in _ipv4_entries(metrics)
+        if isinstance(entry.get("address"), str) and _is_public_ipv4(entry.get("public_address"))
+    }
+
+
+async def collect_node_ips(nodes: Iterable[tuple[str, Optional[dict], bool]]) -> set[str]:
+    """Все адреса нод для белых списков по тройкам (url, последний ответ ноды, dedicated_cert).
 
     Сюда попадают доп. адреса и вторые карты — трафик ноды с них не должен
     упираться в блок-лист или лимиты Анти-DDoS соседей. Домены из URL
@@ -66,11 +65,24 @@ async def collect_node_ips(nodes: Iterable[tuple[str, Optional[str], bool]]) -> 
     nodes = list(nodes)
     resolved = await asyncio.gather(*(host_to_ip(url_host(url) or "") for url, _, _ in nodes))
     ips = {ip for ip in resolved if ip}
-    for _, last_metrics, dedicated_cert in nodes:
+    for _, metrics, dedicated_cert in nodes:
         if dedicated_cert:
             continue
-        ips.update(islice(public_interface_ipv4(last_metrics), MAX_METRIC_ADDRESSES_PER_NODE))
+        ips.update(islice(public_interface_ipv4(metrics), MAX_METRIC_ADDRESSES_PER_NODE))
     return ips
+
+
+def _ipv4_entries(metrics: Optional[dict]) -> Iterator[dict]:
+    if not metrics:
+        return
+    network = metrics.get("network")
+    interfaces = network.get("interfaces") if isinstance(network, dict) else None
+    for interface in interfaces or []:
+        if not isinstance(interface, dict):
+            continue
+        for entry in interface.get("addresses") or []:
+            if isinstance(entry, dict) and entry.get("type") == "ipv4":
+                yield entry
 
 
 def _is_public_ipv4(address: object) -> bool:

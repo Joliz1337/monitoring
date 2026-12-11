@@ -3,13 +3,13 @@ import { motion, AnimatePresence } from 'framer-motion'
 import {
   Radio, Settings, Users, BarChart3, Check, X,
   Search, Server, Trash2, Eye, EyeOff, ChevronDown, ChevronUp,
-  Loader2, Smartphone, Globe, ArrowUp, ArrowDown, AlertTriangle, Shield, ExternalLink,
+  Loader2, Smartphone, Globe, ArrowUp, ArrowDown, AlertTriangle, Shield,
   Download, Plus, Save, Terminal
 } from 'lucide-react'
 import { remnawaveApi, serversApi, remnawaveInstallApi, remnawaveInstallStreamUrl, nodeImageApi } from '../api/client'
 import type {
   RemnawaveHwidDevice, RemnawaveAnomaly,
-  Server as ServerInfo, RemnawaveCertProfile, RemnawaveInstallEvent,
+  Server as ServerInfo, RemnawaveCertProfile, RemnawaveInstallEvent, ImageDeliverySettings,
 } from '../api/client'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -23,10 +23,12 @@ import { nodeAllows } from '../utils/nodeCapabilities'
 import { cleanInstallLogLine } from '../utils/installLog'
 import { Checkbox } from '../components/ui/Checkbox'
 import SshCredsFields, {
-  SSH_CREDS_DEFAULTS, SshCredsValue, credsFromSettings, hasSshSecret, hasStoredSshSecret, toDeliveryCreds,
+  SSH_CREDS_DEFAULTS, SshCredsValue, credsFromSettings, hasSshLogin, hasSshSecret, hasStoredSshSecret,
+  sshAccessSourceText, toDeliveryCreds,
 } from '../components/servers/SshCredsFields'
 import OverviewTab from '../components/remnawave/OverviewTab'
 import UserGeoDetails from '../components/remnawave/UserGeoDetails'
+import SubnetIpList from '../components/remnawave/SubnetIpList'
 import GeoDbStatus from '../components/remnawave/GeoDbStatus'
 
 type TabType = 'overview' | 'users' | 'anomalies' | 'install' | 'settings'
@@ -682,37 +684,7 @@ function AnomaliesTab() {
                                   <Globe className="w-3.5 h-3.5" />
                                   {t('remnawave.ipAddresses')}
                                 </div>
-                                {userDetails.ips.map((ip: any) => (
-                                  <div key={ip.source_ip} className="flex items-center justify-between py-2 px-3 bg-dark-800/40 rounded-xl group transition-colors hover:bg-dark-800/60">
-                                    <div className="flex items-center gap-2">
-                                      <span className="text-dark-100 font-mono text-sm">{ip.source_ip}</span>
-                                      <a
-                                        href={`https://check-host.net/ip-info?host=${ip.source_ip}`}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        onClick={e => e.stopPropagation()}
-                                        className="text-dark-500 hover:text-accent-400 transition-colors"
-                                      >
-                                        <ExternalLink className="w-3.5 h-3.5" />
-                                      </a>
-                                    </div>
-                                    <div className="flex items-center gap-3">
-                                      {ip.last_seen && (
-                                        <span className="text-dark-500 text-xs">
-                                          {new Date(ip.last_seen).toLocaleString()}
-                                        </span>
-                                      )}
-                                      <Tooltip label={t('common.delete')}>
-                                        <button
-                                          onClick={(e) => { e.stopPropagation(); deleteIp(a.email!, ip.source_ip) }}
-                                          className="opacity-60 group-hover:opacity-100 p-1.5 hover:bg-danger/20 rounded-lg text-danger transition-all"
-                                        >
-                                          <Trash2 className="w-4 h-4" />
-                                        </button>
-                                      </Tooltip>
-                                    </div>
-                                  </div>
-                                ))}
+                                <SubnetIpList ips={userDetails.ips} onDeleteIp={ip => deleteIp(a.email!, ip)} />
                               </div>
                             )}
 
@@ -805,7 +777,9 @@ function InstallTab() {
   const [jobName, setJobName] = useState('')
   const [viaPanel, setViaPanel] = useState(false)
   const [sshCreds, setSshCreds] = useState<SshCredsValue>(SSH_CREDS_DEFAULTS)
-  const [hasStoredSsh, setHasStoredSsh] = useState(false)
+  // SSH-доступ выбранного сервера: свой, папки или общий; null — не загружен или входа нет
+  const [sshAccess, setSshAccess] = useState<ImageDeliverySettings | null>(null)
+  const hasStoredSsh = sshAccess !== null && hasSshLogin(sshAccess)
   const [editSsh, setEditSsh] = useState(false)
   const [saveSsh, setSaveSsh] = useState(false)
   // Сервер, чей сохранённый SSH-доступ уже загружен: до ответа форму не показываем,
@@ -837,12 +811,12 @@ function InstallTab() {
       .then(({ data }) => {
         if (cancelled) return
         setSshCreds(credsFromSettings(data))
-        setHasStoredSsh(hasStoredSshSecret(data))
+        setSshAccess(data)
       })
       .catch(() => {
         if (cancelled) return
         setSshCreds(SSH_CREDS_DEFAULTS)
-        setHasStoredSsh(false)
+        setSshAccess(null)
       })
       .finally(() => {
         if (cancelled) return
@@ -934,7 +908,7 @@ function InstallTab() {
       const cert = certMode === 'saved'
         ? { remnawave_cert_profile_id: certProfileId }
         : { remnawave_cert_inline: certInline.trim() }
-      // Пустое ssh — бэк возьмёт сохранённый у сервера доступ
+      // Пустое ssh — бэк возьмёт доступ сервера: свой, папки или общий
       const useSshForm = !hasStoredSsh || editSsh
       const ssh = useSshForm ? toDeliveryCreds(sshCreds) : {}
       if (viaPanel && useSshForm && saveSsh) {
@@ -1144,13 +1118,11 @@ function InstallTab() {
         {viaPanel && selectedServer && (
           sshLoadedFor !== selectedId ? (
             <Loader2 className="w-4 h-4 animate-spin text-dark-500" />
-          ) : hasStoredSsh && !editSsh ? (
+          ) : sshAccess && hasStoredSsh && !editSsh ? (
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
-              <span className="text-dark-300">
-                {t('imageDelivery.using_stored', { user: sshCreds.user, host: sshCreds.host, port: sshCreds.port })}
-              </span>
+              <span className="text-dark-300">{sshAccessSourceText(sshAccess, t)}</span>
               <button type="button" onClick={() => setEditSsh(true)} className="text-xs text-accent-400 hover:underline">
-                {t('imageDelivery.change_creds')}
+                {t(hasStoredSshSecret(sshAccess) ? 'imageDelivery.change_creds' : 'imageDelivery.set_own_creds')}
               </button>
             </div>
           ) : (
@@ -1232,7 +1204,8 @@ function SettingsTab() {
   const [showCookie, setShowCookie] = useState(false)
   const [showAnomalyToken, setShowAnomalyToken] = useState(false)
   const [form, setForm] = useState({
-    api_url: '', api_token: '', cookie_secret: '', enabled: false, collection_interval: 300, ip_history_days: 30,
+    api_url: '', api_token: '', cookie_secret: '', verify_tls: true,
+    enabled: false, collection_interval: 300, ip_history_days: 30,
     anomaly_enabled: false, anomaly_use_custom_bot: false,
     anomaly_ip_enabled: true, anomaly_hwid_enabled: true,
     anomaly_ua_enabled: true, anomaly_devdata_enabled: true,
@@ -1266,6 +1239,7 @@ function SettingsTab() {
         api_url: s.api_url || '',
         api_token: '',
         cookie_secret: '',
+        verify_tls: s.verify_tls ?? true,
         enabled: s.enabled,
         collection_interval: s.collection_interval,
         ip_history_days: s.ip_history_days ?? 30,
@@ -1323,6 +1297,7 @@ function SettingsTab() {
       await handleSave()
       const res = await remnawaveApi.testConnection()
       if (res.data.success) toast.success(t('remnawave.connectionOk'))
+      else if (res.data.error_code === 'tls_untrusted') toast.error(t('remnawave.tlsUntrusted'))
       else toast.error(res.data.error || 'Connection failed')
     } catch { toast.error('Error') } finally { setTesting(false) }
   }
@@ -1413,6 +1388,14 @@ function SettingsTab() {
                     {showCookie ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
+              </div>
+
+              <div>
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <Checkbox checked={form.verify_tls} onChange={e => updateField('verify_tls', e.target.checked)} />
+                  <span className="text-sm text-dark-300">{t('remnawave.verifyTls')}</span>
+                </label>
+                <p className="text-xs text-dark-500 mt-1 ml-6">{t('remnawave.verifyTlsHint')}</p>
               </div>
 
               <motion.button onClick={handleTest} disabled={testing}

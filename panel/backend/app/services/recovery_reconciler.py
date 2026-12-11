@@ -148,7 +148,7 @@ async def _reconcile_firewall(server_id: int) -> str:
         if not drift:
             return "in_sync"
 
-        results = await sync_firewall_profile(profile, db, server_ids=[server_id], force=False)
+        results = await sync_firewall_profile(profile, db, server_ids=[server_id])
         ok = bool(results) and results[0].success
         return "reapplied" if ok else "reapply_failed"
 

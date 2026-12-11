@@ -4,6 +4,7 @@ import asyncio
 import logging
 from fastapi import APIRouter, HTTPException
 
+from app.capabilities import exec_denial_response, haproxy_config_runs_code
 from app.models.haproxy import (
     AllCertificatesResponse,
     CertificateDeleteResponse,
@@ -32,11 +33,21 @@ from app.models.haproxy import (
     HAProxyStatsResponse,
     HAProxyStatusResponse,
     HAProxyValidateResponse,
+    QuarantineAppliedRow,
+    QuarantineRequest,
+    QuarantineReserveRow,
+    QuarantineReserveSkipped,
+    QuarantineResponse,
+    QuarantineSkippedBackend,
+    QuarantineTargetResult,
     RuntimeWeightResult,
     RuntimeWeightsRequest,
     RuntimeWeightsResponse,
 )
 from app.services.haproxy_manager import HAProxyRule, StatsSocketUnavailableError, get_haproxy_manager
+from app.services.haproxy_quarantine import get_quarantine
+from app.services.haproxy_removed_rows import get_removed_rows
+from app.services.haproxy_reserve_rows import parse_reserve_row, reserve_rows
 from app.services.haproxy_runtime_weights import SocketPermissionError, WeightItem, get_runtime_weights
 from app.models.haproxy import BackendServerModel, BalancerOptionsModel
 from app.services.firewall_manager import get_firewall_manager
@@ -104,6 +115,13 @@ async def get_haproxy_stats():
     manager = get_haproxy_manager()
     # Менеджер отдаёт свой кэш словарём: модель — свежая копия, разметка его не трогает
     stats = HAProxyStatsResponse.model_validate(await asyncio.to_thread(manager.get_stats))
+    quarantined = get_quarantine().quarantined_rows()
+    rows = [(proxy.name, server.name) for proxy in stats.proxies for server in proxy.servers]
+    reserve = await asyncio.to_thread(reserve_rows, rows, manager.get_config)
+    for proxy in stats.proxies:
+        for server in proxy.servers:
+            server.quarantined = (proxy.name, server.name) in quarantined
+            server.reserve_exit = parse_reserve_row(server.name)[1] if (proxy.name, server.name) in reserve else None
     return get_loss_probe().annotate_haproxy(stats)
 
 
@@ -121,6 +139,38 @@ async def set_runtime_weights(request: RuntimeWeightsRequest):
         results=[RuntimeWeightResult(backend=r.backend, server=r.server, ok=r.ok, error=r.error) for r in result.results],
         guarded_backends=result.guarded_backends,
     )
+
+
+@router.put("/runtime/quarantine", response_model=QuarantineResponse)
+async def set_quarantine(request: QuarantineRequest):
+    """Адреса, выведенные панелью из балансировки: полный список релея, на лету, с ограниченным сроком"""
+    targets = [(target.ip, target.port) for target in request.targets]
+    dead = frozenset((target.ip, target.port) for target in request.targets if target.dead)
+    exits = {(target.ip, target.port): target.exit for target in request.targets if target.exit}
+    try:
+        results = await asyncio.to_thread(
+            get_quarantine().apply, targets, request.ttl_seconds, request.max_share_pct, request.drop_sessions, dead,
+            exits,
+        )
+    except SocketPermissionError:
+        raise HTTPException(status_code=409, detail="HAProxy stats socket is not admin level")
+    except OSError as e:
+        # Сокет не ответил — это не «адреса нет»: панель не должна закрыть запись по такому ответу
+        raise HTTPException(status_code=503, detail=str(e) or "HAProxy stats socket is unavailable")
+    return QuarantineResponse(results=[
+        QuarantineTargetResult(
+            ip=result.ip, port=result.port, found=result.found,
+            applied=[QuarantineAppliedRow(backend=row.backend, server=row.server, sessions=row.sessions)
+                     for row in result.applied],
+            skipped=[QuarantineSkippedBackend(backend=skip.backend, reason=skip.reason.value)
+                     for skip in result.skipped],
+            reserve=[QuarantineReserveRow(backend=row.backend, server=row.server, exit=row.exit_ip)
+                     for row in result.reserve],
+            reserve_skipped=[QuarantineReserveSkipped(backend=skip.backend, reason=skip.reason.value)
+                             for skip in result.reserve_skipped],
+        )
+        for result in results
+    ])
 
 
 @router.get("/rules", response_model=HAProxyRulesListResponse)
@@ -293,6 +343,8 @@ async def get_config():
 @router.post("/config/apply", response_model=ConfigApplyResponse)
 async def apply_config(request: ConfigApplyRequest):
     """Apply HAProxy config from panel (replaces file and optionally reloads)"""
+    if haproxy_config_runs_code(request.config_content) and (denied := exec_denial_response()):
+        return denied
     manager = get_haproxy_manager()
     async with _config_lock:
         success, message, reloaded = await asyncio.to_thread(
@@ -305,7 +357,8 @@ async def apply_config(request: ConfigApplyRequest):
     if success:
         logger.info(f"HAProxy config applied from panel (reloaded: {reloaded})")
         get_loss_probe().request_refresh()
-    
+        get_removed_rows().request_sweep()
+
     return ConfigApplyResponse(
         success=success,
         message=message,

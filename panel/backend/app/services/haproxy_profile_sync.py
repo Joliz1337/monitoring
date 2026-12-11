@@ -15,8 +15,12 @@ from app.models import Server, HAProxyConfigProfile, HAProxySyncLog
 from app.services.haproxy_addresses import ServerAddresses, load_ips, missing_on_node, render_for_server
 from app.services.http_client import get_node_client, node_auth_headers
 from app.services.node_capabilities import Capability, denied_message, server_allows
+from app.services.profile_rollouts import NO_PROGRESS, RolloutProgress
+from app.services.rollout_guard import RolloutGuard
 
 logger = logging.getLogger(__name__)
+
+rollout_guard = RolloutGuard()
 
 MAX_CONCURRENT_SYNCS = 10
 
@@ -153,9 +157,12 @@ async def _sync_single_server(
                         status="success", message=msg, config_hash=config_hash,
                     ))
                     await db.commit()
-                    # Reload вернул веса к конфигу; импорт здесь — исполнитель сам импортирует этот модуль
+                    # Reload вернул веса к конфигу, а отключённые серверы — в работу; импорт здесь —
+                    # исполнители сами импортируют этот модуль
+                    from app.services.backend_quarantine_runner import get_quarantine_runner
                     from app.services.haproxy_load_weights_runner import get_load_weights_runner
                     get_load_weights_runner().request_push(server.id)
+                    get_quarantine_runner().request_push(server.id)
                     return SyncResult(server.id, server.name, True, msg, status="success")
 
                 return await _record_failure(db, server, profile_id, config_hash, msg)
@@ -212,7 +219,10 @@ async def sync_profile_to_servers(
     db: AsyncSession,
     server_ids: list[int] | None = None,
     ensure_started: bool = False,
+    progress: RolloutProgress = NO_PROGRESS,
 ) -> list[SyncResult]:
+    """`progress` узнаёт число серверов и итог по каждому сразу, как тот известен, —
+    по нему страница профиля показывает ход раскатки."""
     query = select(Server).where(
         Server.active_haproxy_profile_id == profile.id,
         Server.is_active.is_(True),
@@ -222,6 +232,7 @@ async def sync_profile_to_servers(
 
     result = await db.execute(query)
     servers = list(result.scalars().all())
+    progress.expect(len(servers))
     if not servers:
         return []
 
@@ -268,16 +279,21 @@ async def sync_profile_to_servers(
         *[_queue_offline_server(s, profile.id, hashes[s.id]) for s in offline_pending]
     )
     results.extend(offline_results)
+    for settled in results:
+        progress.record(settled)
 
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_SYNCS)
 
     async def _guarded(server: Server) -> SyncResult:
         async with semaphore:
-            return await _sync_single_server(
+            result = await _sync_single_server(
                 server, rendered[server.id], hashes[server.id], profile.id, ensure_started,
             )
+        progress.record(result)
+        return result
 
-    online_results = await asyncio.gather(*[_guarded(s) for s in online])
+    with rollout_guard.hold(s.id for s in online):
+        online_results = await asyncio.gather(*[_guarded(s) for s in online])
     results.extend(online_results)
     return results
 
@@ -295,6 +311,10 @@ async def retry_pending_haproxy_syncs(db: AsyncSession) -> int:
         )
     )
     revived = [s for s in result.scalars().all() if is_server_online(s)]
+    # «pending» у сервера и пока до него не дошла идущая раскатка: повтор поверх неё
+    # слал бы конфиг второй раз, с ensure_started — то есть с reload даже без правок
+    waiting = set(rollout_guard.idle(s.id for s in revived))
+    revived = [s for s in revived if s.id in waiting]
     if not revived:
         return 0
 

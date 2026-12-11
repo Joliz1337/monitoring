@@ -6,6 +6,8 @@
 """
 import asyncio
 import logging
+import os
+import tempfile
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -18,6 +20,10 @@ from app.services import backup_telegram
 logger = logging.getLogger(__name__)
 
 CHECK_INTERVAL = 60
+_BYTES_PER_MB = 1024 * 1024
+# Строку длиннее колонки Postgres отклоняет целиком, и запуск остался бы
+# незаписанным; а pg_dump в тексте ошибки перечисляет все колонки таблицы
+_LAST_ERROR_MAX_LEN = BackupSettings.__table__.c.last_error.type.length
 _task: asyncio.Task | None = None
 
 
@@ -64,29 +70,31 @@ async def run_backup_to_telegram(s: BackupSettings) -> tuple[bool, str | None]:
     if not password:
         return False, "Не задан пароль архива"
 
-    loop = asyncio.get_event_loop()
-    data, err = await loop.run_in_executor(None, backup_router._run_pg_dump)
-    if err or not data:
-        msg = err or "Пустой дамп"
-        await backup_telegram.send_message(token, chat_id, f"🔴 Бэкап панели не выполнен: {msg}")
-        return False, msg
+    # Бэкап лежит на диске, а не в памяти; файл безымянный — исчезает сам,
+    # даже если процесс убит посреди заливки
+    with tempfile.TemporaryFile() as archive:
+        loop = asyncio.get_event_loop()
+        dump_bytes, err = await loop.run_in_executor(None, backup_router.write_backup, archive)
+        if err or not dump_bytes:
+            err = err or "Пустой дамп"
+            await backup_telegram.send_message(token, chat_id, f"🔴 Бэкап панели не выполнен: {err}")
+            return False, err
 
-    framed = backup_router._frame_backup(data, backup_router.read_panel_env())
+        volume_bytes = max(1, s.volume_size_mb or 45) * _BYTES_PER_MB
+        try:
+            volumes = backup_telegram.EncryptedVolumes(archive, password, volume_bytes)
+            size_mb = archive.seek(0, os.SEEK_END) // _BYTES_PER_MB
+            ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            caption = (
+                f"🗄 Бэкап панели\n📅 {ts} UTC\n"
+                f"📦 {size_mb} МБ · томов: {len(volumes)}\n🔐 AES-256"
+            )
+            await backup_telegram.send_volumes(token, chat_id, volumes, f"panel-backup_{ts}.enc", caption)
+        except Exception as exc:  # noqa: BLE001 — граница: крипто/сеть Telegram
+            await backup_telegram.send_message(token, chat_id, f"🔴 Бэкап панели: {exc}")
+            return False, str(exc)
 
-    volume_bytes = max(1, s.volume_size_mb or 45) * 1024 * 1024
-    try:
-        parts = backup_telegram.encrypt_and_split(framed, password, volume_bytes)
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        caption = (
-            f"🗄 Бэкап панели\n📅 {ts} UTC\n"
-            f"📦 {len(framed) // (1024 * 1024)} МБ · томов: {len(parts)}\n🔐 AES-256"
-        )
-        await backup_telegram.send_volumes(token, chat_id, parts, f"panel-backup_{ts}.enc", caption)
-    except Exception as exc:  # noqa: BLE001 — граница: крипто/сеть Telegram
-        await backup_telegram.send_message(token, chat_id, f"🔴 Бэкап панели: {exc}")
-        return False, str(exc)
-
-    logger.info("Auto-backup delivered to Telegram (%d volumes)", len(parts))
+    logger.info("Auto-backup delivered to Telegram (%d volumes)", len(volumes))
     return True, None
 
 
@@ -95,8 +103,22 @@ async def _record_run(now: datetime, ok: bool, err: str | None) -> None:
         s = await get_or_create_settings(db)
         s.last_run_at = now
         s.last_status = "ok" if ok else "error"
-        s.last_error = err
+        s.last_error = err[:_LAST_ERROR_MAX_LEN] if err else err
         await db.commit()
+
+
+async def run_and_record(settings: BackupSettings, now: datetime) -> None:
+    """Выполнить бэкап и записать исход запуска — при любом сбое.
+
+    Незаписанный запуск расписание считает несостоявшимся и стартует новый дамп
+    каждую минуту, поэтому неожиданное исключение — тоже записанный провал.
+    """
+    try:
+        ok, err = await run_backup_to_telegram(settings)
+    except Exception as exc:  # noqa: BLE001 — записать нужно любой исход
+        logger.exception("Auto-backup failed unexpectedly")
+        ok, err = False, f"{type(exc).__name__}: {exc}"
+    await _record_run(now, ok, err)
 
 
 async def _loop() -> None:
@@ -107,8 +129,7 @@ async def _loop() -> None:
             now = datetime.now(timezone.utc)
             if should_run(settings, now):
                 logger.info("Auto-backup: scheduled run starting")
-                ok, err = await run_backup_to_telegram(settings)
-                await _record_run(now, ok, err)
+                await run_and_record(settings, now)
         except Exception as exc:  # noqa: BLE001 — верхняя граница фонового цикла
             logger.error("Auto-backup scheduler error: %s", exc)
         await asyncio.sleep(CHECK_INTERVAL)

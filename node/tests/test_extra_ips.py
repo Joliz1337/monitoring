@@ -710,13 +710,20 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(routes_line.split("=", 1)[1]).decode(),
                          "eth1 10.0.0.9 10.0.0.1 1001\neth0 198.51.100.5 198.51.100.1 1002\n")
 
-    def test_sync_runs_only_when_there_are_routes_or_removed_hoster_addresses(self):
-        answer = {"extra-ips.sh sync-runtime": FakeResult(stdout="ROUTES_CHANGED=0\nADDRS_DROPPED=1\n")}
+    def test_sync_runs_only_when_a_list_is_not_empty(self):
+        answer = {"extra-ips.sh sync-runtime": FakeResult(stdout="ROUTES_CHANGED=0\nNICS_RENAMED=1\nADDRS_DROPPED=1\n")}
         manager, executor = self.manager(answer)
         run(manager.sync_runtime())
         self.assertEqual(executor.commands, [])
-        for name, line in (("routes.list", "eth0 198.51.100.5 198.51.100.1 1001\n"), ("suppressed.list", "eth0 198.51.100.9/32\n")):
-            for other in ("routes.list", "suppressed.list"):
+        # Карта без шлюза тоже: её MAC нужно запомнить до холодного старта
+        lists = (
+            ("routes.list", "eth0 198.51.100.5 198.51.100.1 1001\n"),
+            ("suppressed.list", "eth0 198.51.100.9/32\n"),
+            ("links.list", "enp6s0\n"),
+            ("managed.list", "enp6s0 198.51.100.7/32\n"),
+        )
+        for name, line in lists:
+            for other, _ in lists:
                 (self.state_dir / other).unlink(missing_ok=True)
             (self.state_dir / name).write_text(line)
             manager, executor = self.manager(answer)

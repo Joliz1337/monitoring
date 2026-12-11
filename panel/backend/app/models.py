@@ -1,8 +1,10 @@
 from sqlalchemy import Column, Integer, String, Boolean, DateTime, Text, Float, BigInteger, Index, ForeignKey, UniqueConstraint
 from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.orm import deferred, validates
 from sqlalchemy.sql import func
-from app.database import Base
-from app.crypto import EncryptedString
+from sqlalchemy.types import TypeDecorator
+from app.database import Base, SECRET_SETTING_KEYS
+from app.crypto import EncryptedString, decrypt_secret, encrypt_secret
 
 SERVER_NOTE_MAX_LENGTH = 40
 
@@ -82,6 +84,9 @@ class Server(Base):
     api_key = Column(EncryptedString, nullable=True)
     # SOCKS5-прокси панель→нода: "ip:port" или "ip:port@login:pass"
     proxy_url = Column(String(255), nullable=True)
+    # Запасные адреса связи, вписанные оператором: "ip" или "ip:port" через запятую
+    # (services/node_link). Остальные запасные адреса нода называет сама
+    reserve_link_addresses = Column(String(255), nullable=True)
     position = Column(Integer, default=0)
     is_active = Column(Boolean, default=True)
     folder = Column(String(200), nullable=True)
@@ -95,8 +100,11 @@ class Server(Base):
     last_error = Column(String(500), nullable=True)
     error_code = Column(Integer, nullable=True)
     
-    # Cached full metrics JSON (updated by background collector)
-    last_metrics = Column(Text, nullable=True)
+    # Копия последнего ответа ноды, ~15 КБ: коллектор пишет её раз в пять минут и
+    # читает при старте, остальные берут ответ из памяти (services/latest_metrics).
+    # Отложена, чтобы обычный select(Server) не тянул её из базы у всего парка;
+    # читается только запросом по имени колонки, не с загруженного объекта.
+    last_metrics = deferred(Column(Text, nullable=True))
     
     # Xray node detection (updated periodically)
     has_xray_node = Column(Boolean, default=False, server_default="false")
@@ -112,6 +120,12 @@ class Server(Base):
     ssh_password = Column(EncryptedString, nullable=True)
     ssh_private_key = Column(EncryptedString, nullable=True)
     ssh_passphrase = Column(EncryptedString, nullable=True)
+    # Ключ хоста, принятый при первом SSH-подключении; смена ключа = отказ, а не молчаливое доверие
+    ssh_host_key = Column(Text, nullable=True)
+    # SOCKS5-прокси только для SSH ("ip:port" или "ip:port@login:pass") и его режим
+    # (ssh_target.ProxyMode). proxy_url выше заворачивает весь трафик панели к ноде
+    ssh_proxy = Column(EncryptedString, nullable=True)
+    ssh_proxy_mode = Column(String(10), nullable=True)
 
     # Кэш фактического порта sshd с ноды (из /api/ssh/status и применений SSH-конфига).
     # Не путать с ssh_port выше — это порт из кредов доставки образа.
@@ -126,6 +140,10 @@ class Server(Base):
     wildcard_ssl_custom_path_enabled = Column(Boolean, default=False, server_default="false")
     wildcard_ssl_custom_fullchain_path = Column(String(500), nullable=True)
     wildcard_ssl_custom_privkey_path = Column(String(500), nullable=True)
+    # sha256 всего, что раскатка последний раз положила на сервер: цепочки сертификатов,
+    # пути, имена файлов и reload-команда (services/wildcard_ssl.deployment_fingerprint).
+    # Расходится с текущим — сверка раскатывает сервер заново
+    wildcard_ssl_deployed_fingerprint = Column(String(64), nullable=True)
 
     # HAProxy config profile binding
     active_haproxy_profile_id = Column(Integer, ForeignKey("haproxy_config_profiles.id", ondelete="SET NULL"), nullable=True)
@@ -183,6 +201,10 @@ class Server(Base):
     remnawave_nginx_last_sync_at = Column(DateTime(timezone=True), nullable=True)
     remnawave_nginx_sync_status = Column(String(20), nullable=True)  # synced | pending | failed
     remnawave_nginx_detected = Column(Boolean, default=False, server_default="false", nullable=False)
+    # nginx выключен оператором в панели: раскатки и досинхронизация его не
+    # запускают, а запущенный в обход панели останавливается снова.
+    # Имеет смысл только у привязанного сервера — отвязка флаг сбрасывает
+    remnawave_nginx_disabled = Column(Boolean, default=False, server_default="false", nullable=False)
 
     # Учёт трафика: версия агента решает, умеет ли нода отдавать счётчики портов,
     # tracked_ports — JSON-список портов, за которыми нода их ведёт
@@ -199,6 +221,27 @@ class Server(Base):
     reserved_ports = Column(Text, nullable=True)
 
 
+class SshAccessProfile(Base):
+    """SSH-доступ панели для группы серверов: общий (folder == "") или для папки.
+
+    Свой доступ сервера лежит в servers.ssh_*; какой уровень достанется серверу,
+    решает services/ssh_target.resolve_ssh_target. Папка — по имени, как в
+    servers.folder: отдельной таблицы папок в панели нет.
+    """
+    __tablename__ = "ssh_access_profiles"
+
+    id = Column(Integer, primary_key=True)
+    folder = Column(String(200), nullable=False, unique=True, server_default="")
+    ssh_user = Column(String(100), nullable=True)
+    ssh_port = Column(Integer, nullable=True)
+    ssh_password = Column(EncryptedString, nullable=True)
+    ssh_private_key = Column(EncryptedString, nullable=True)
+    ssh_passphrase = Column(EncryptedString, nullable=True)
+    ssh_proxy = Column(EncryptedString, nullable=True)
+    ssh_proxy_mode = Column(String(10), nullable=True)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
 class ServerCache(Base):
     """Отдельная таблица для тяжёлых JSON-кешей, часто обновляемых фоновыми задачами.
     
@@ -212,6 +255,22 @@ class ServerCache(Base):
     server_id = Column(Integer, ForeignKey("servers.id", ondelete="CASCADE"), primary_key=True)
     last_haproxy_data = Column(Text, nullable=True)
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+
+class NodeAnswerCopy(Base):
+    """Последний удачный ответ ноды на запрос, который панель обычно делает вживую.
+
+    Лимит полосы, адреса интерфейсов и находки сканера доступов хостера есть
+    только на самой ноде. Пока она отвечает, страница сервера спрашивает её;
+    когда замолчала — показывает эту копию, а не крутит загрузку до таймаута.
+    Строка на пару «сервер, вид ответа» (`services/node_answer_copy.AnswerKind`).
+    """
+    __tablename__ = "node_answer_copies"
+
+    server_id = Column(Integer, ForeignKey("servers.id", ondelete="CASCADE"), primary_key=True)
+    kind = Column(String(32), primary_key=True)
+    data = Column(Text, nullable=False)
+    saved_at = Column(DateTime(timezone=True), nullable=False)
 
 
 class NodePendingSync(Base):
@@ -406,12 +465,42 @@ class AggregatedMetrics(Base):
     )
 
 
+class _SecretSettingValue(str):
+    """Значение секретного ключа panel_settings: по этой метке колонка шифрует его при записи."""
+
+
+class SettingValue(TypeDecorator):
+    """Значение настройки: у секретных ключей в БД шифротекст, у остальных — как есть.
+
+    Колонка не видит ключ строки. Читая, она расшифровывает всё с префиксом
+    enc:v1:, а шифрует только значения, помеченные валидатором PanelSettings."""
+
+    impl = Text
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if isinstance(value, _SecretSettingValue):
+            return encrypt_secret(value)
+        return value
+
+    def process_result_value(self, value, dialect):
+        return decrypt_secret(value)
+
+
 class PanelSettings(Base):
     __tablename__ = "panel_settings"
-    
+
     id = Column(Integer, primary_key=True)
     key = Column(String(100), unique=True, nullable=False)
-    value = Column(Text)
+    value = Column(SettingValue)
+
+    # key берётся из уже загруженного состояния: обращение к атрибуту сброшенной
+    # строки запросило бы базу из синхронного кода. В конструкторе key идёт раньше value
+    @validates("value")
+    def _mark_secret_value(self, _attr: str, value: str | None) -> str | None:
+        if value and self.__dict__.get("key") in SECRET_SETTING_KEYS:
+            return _SecretSettingValue(value)
+        return value
 
 
 class FailedLogin(Base):
@@ -471,8 +560,10 @@ class RemnawaveSettings(Base):
 
     id = Column(Integer, primary_key=True)
     api_url = Column(String(500), nullable=True)
-    api_token = Column(String(500), nullable=True)
-    cookie_secret = Column(String(500), nullable=True)
+    api_token = Column(EncryptedString, nullable=True)
+    cookie_secret = Column(EncryptedString, nullable=True)
+    # Проверять TLS-сертификат Remnawave API; выключается только для самоподписанного
+    verify_tls = Column(Boolean, default=True, server_default="true", nullable=False)
     enabled = Column(Boolean, default=False)
     collection_interval = Column(Integer, default=300)
     ignored_user_ids = Column(Text, nullable=True)  # JSON array of user IDs
@@ -493,7 +584,7 @@ class RemnawaveSettings(Base):
     anomaly_devdata_smart_traffic_gb = Column(Float, default=20.0)  # меньше этого за сутки — не уведомлять о невалидных данных
     anomaly_ua_patterns = Column(Text, nullable=True)        # реестр известных UA; NULL = встроенный
     anomaly_use_custom_bot = Column(Boolean, default=False)
-    anomaly_tg_bot_token = Column(String(200), nullable=True)
+    anomaly_tg_bot_token = Column(EncryptedString, nullable=True)
     anomaly_tg_chat_id = Column(String(100), nullable=True)
     anomaly_ignore_ip = Column(Text, nullable=True)      # JSON array of user IDs to ignore IP checks
     anomaly_ignore_hwid = Column(Text, nullable=True)     # JSON array of user IDs to ignore HWID checks
@@ -665,12 +756,20 @@ class TorrentBlockerSettings(Base):
     included_servers = Column(Text, nullable=True)
     excluded_folders = Column(Text, nullable=True)
     included_folders = Column(Text, nullable=True)
+    # Запрет назначений (services/torrent_dest_ban): в балансере релея, где есть серверы и с запретом
+    # торрентов, и без него, пойманный клиент попадает только на серверы без запрета
+    dest_ban_enabled = Column(Boolean, default=False)
+    # Сколько дней релей держит пойманного на серверах без запрета; 0 — столько же, сколько длится бан
+    dest_ban_days = Column(Integer, default=0)
+    # Сервер, созданный в папке или перенесённый в неё, сам попадает в список «Где банить»,
+    # если папка стоит там целиком (services/torrent_ban_scope.enroll_folder_newcomers)
+    folder_auto_add = Column(Boolean, default=True)
 
     # Вебхук-предупреждение: панель уведомляет внешний сервис (бота) о грядущем бане,
     # ждёт webhook_delay_seconds (грейс-период для пользователя), затем банит IP.
     webhook_enabled = Column(Boolean, default=False)
     webhook_url = Column(Text, nullable=True)
-    webhook_secret = Column(Text, nullable=True)
+    webhook_secret = Column(EncryptedString, nullable=True)
     webhook_delay_seconds = Column(Integer, default=60)
 
     last_poll_at = Column(DateTime(timezone=True), nullable=True)
@@ -701,9 +800,8 @@ Index("ix_torrent_blocker_bans_expires_at", TorrentBlockerBan.expires_at)
 class AntiDdosSettings(Base):
     """Настройки анти-DDoS защиты (singleton, одна запись).
 
-    Whitelist из двух частей: авто (IP всех нод + IP панели, вычисляется на лету)
-    и ручная (user_cidrs — подсети CDN и пр.). Панель ежечасно объединяет их и
-    рассылает нодам одним набором."""
+    Своего белого списка у анти-DDoS нет: набор, который аварийный режим не
+    ограничивает, панель собирает из общего белого списка (IP Blocklist)."""
     __tablename__ = "antiddos_settings"
 
     id = Column(Integer, primary_key=True)
@@ -711,6 +809,7 @@ class AntiDdosSettings(Base):
     whitelist_push_interval = Column(Integer, default=3600)   # seconds
     status_poll_interval = Column(Integer, default=60)        # seconds
     watchdog_default_enabled = Column(Boolean, default=True)
+    # Прежний ручной список; при старте панели переезжает в общий белый список
     user_cidrs = Column(Text, nullable=True)                  # JSON array of IP/CIDR
 
     last_push_at = Column(DateTime(timezone=True), nullable=True)
@@ -718,12 +817,12 @@ class AntiDdosSettings(Base):
     last_push_count = Column(Integer, default=0)
 
 
-class AntiDdosWhitelistSource(Base):
-    """Авто-источник IP/CIDR для анти-DDoS whitelist (Cloudflare, Yandex Cloud и т.п.).
+class AllowlistSource(Base):
+    """Список IP/CIDR по URL для общего белого списка (Cloudflare, Yandex Cloud и т.п.).
 
     Панель периодически тянет URL, извлекает IPv4/CIDR (JSON, текст — не важно) и
-    добавляет их в набор antiddos_allow на нодах. Этот набор ACCEPT'ится только
-    внутри цепочки ANTIDDOS, т.е. работает лишь когда включён аварийный режим."""
+    добавляет их во входящий белый список. Таблица названа по анти-DDoS: до
+    объединения белых списков эти адреса проходили только мимо его лимитов."""
     __tablename__ = "antiddos_whitelist_sources"
 
     id = Column(Integer, primary_key=True)
@@ -745,7 +844,7 @@ class AlertSettings(Base):
     id = Column(Integer, primary_key=True)
     enabled = Column(Boolean, default=False)
     
-    telegram_bot_token = Column(String(200), nullable=True)
+    telegram_bot_token = Column(EncryptedString, nullable=True)
     telegram_chat_id = Column(String(100), nullable=True)
     language = Column(String(5), default="en")
     
@@ -838,6 +937,18 @@ class AlertSettings(Base):
     packet_loss_calm_seconds = Column(Integer, default=900)
     # Напоминание об открытых эпизодах; 0 — выключено
     packet_loss_reminder_hours = Column(Integer, default=0)
+    # О чём писать в Telegram (loss_alerts.LossScope): all / wide / dead
+    packet_loss_scope = Column(String(8), default="all")
+    # Доля релеев адреса, с которой проблема считается общей, %
+    packet_loss_wide_share = Column(Integer, default=50)
+
+    # Хост самой панели (см. panel_host_alerts): CPU и память — среднее
+    # за интервал проверки, диск — заполнение раздела с базой
+    panel_host_enabled = Column(Boolean, default=True)
+    panel_cpu_threshold = Column(Float, default=90.0)
+    panel_ram_threshold = Column(Float, default=90.0)
+    panel_disk_threshold = Column(Float, default=90.0)
+    panel_host_sustained_seconds = Column(Integer, default=300)
 
     # Excluded servers (JSON array of server IDs)
     excluded_server_ids = Column(Text, nullable=True)
@@ -868,6 +979,7 @@ class PacketLossEpisode(Base):
     notified_at = Column(Float, nullable=False)
     calm_since = Column(Float, nullable=True)
     blamed_relay_id = Column(Integer, nullable=True)  # адрес теряет только этот релей
+    announced = Column(Boolean, default=True)  # о начале писали в Telegram
 
 
 class PacketLossRelayIncident(Base):
@@ -879,6 +991,21 @@ class PacketLossRelayIncident(Base):
     opened_at = Column(Float, nullable=False)
     notified_at = Column(Float, nullable=False)
     reported = Column(Integer, nullable=False)
+    announced = Column(Boolean, default=True)
+
+
+class BackendQuarantine(Base):
+    """Пара «релей → адрес» автоотключения (см. backend_quarantine): отключена,
+    ждёт ответа ноды или хранит счёт отключений за сутки.
+
+    Хранится, чтобы перезапуск панели не вернул всё отключённое разом и не
+    прислал уже известные отключения заново."""
+    __tablename__ = "backend_quarantines"
+
+    relay_id = Column(Integer, primary_key=True)
+    target = Column(String(64), primary_key=True)  # ip:port
+    state = Column(String(20), nullable=False)
+    payload = Column(Text, nullable=False)  # JSON записи Pair без таймеров
 
 
 class AlertHistory(Base):
@@ -886,7 +1013,8 @@ class AlertHistory(Base):
     __tablename__ = "alert_history"
     
     id = Column(Integer, primary_key=True)
-    server_id = Column(Integer, ForeignKey("servers.id", ondelete="CASCADE"), nullable=False, index=True)
+    # NULL — алерт о хосте самой панели, его нет в списке серверов
+    server_id = Column(Integer, ForeignKey("servers.id", ondelete="CASCADE"), nullable=True, index=True)
     server_name = Column(String(100), nullable=False)
     alert_type = Column(String(50), nullable=False)
     severity = Column(String(20), default="warning")
@@ -1120,6 +1248,8 @@ class FirewallProfile(Base):
     rules_json = Column(Text, nullable=False, default="[]")
     default_incoming = Column(String(20), nullable=False, default="deny")
     default_outgoing = Column(String(20), nullable=False, default="allow")
+    # Нода применяет профиль и без allow на свой порт API — при любой раскатке, фоновой тоже
+    force_apply = Column(Boolean, default=False, server_default="false", nullable=False)
     position = Column(Integer, default=0)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
@@ -1201,7 +1331,7 @@ class WildcardCertificate(Base):
     domain = Column(String(253), nullable=False)
     base_domain = Column(String(253), nullable=False)
     fullchain_pem = Column(Text, nullable=False)
-    privkey_pem = Column(Text, nullable=False)
+    privkey_pem = Column(EncryptedString, nullable=False)
     expiry_date = Column(DateTime(timezone=True), nullable=True)
     issued_at = Column(DateTime(timezone=True), server_default=func.now())
     last_renewed = Column(DateTime(timezone=True), nullable=True)

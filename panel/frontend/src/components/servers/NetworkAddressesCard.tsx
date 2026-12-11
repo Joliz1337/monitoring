@@ -23,6 +23,7 @@ import { Checkbox } from '../ui/Checkbox'
 import { Toggle } from '../ui/Toggle'
 import { CopyableIp } from '../ui/CopyableIp'
 import { FAQIcon } from '../FAQ'
+import { NoSavedAnswerNote, SavedAnswerNote, isAnswerCopyMissing } from './SavedAnswerNote'
 
 const POLL_INTERVAL_MS = 3000
 const PREVIEW_DEBOUNCE_MS = 400
@@ -43,9 +44,12 @@ const LOCK_HINT_KEYS: Record<LockReason, string> = {
   node: 'server_details.network_locked_needs_node',
 }
 
-/** Почему адрес нельзя удалить; null — можно. Свои адреса нода убирает из конфига, адреса хостера снимает поверх него. */
-function lockReason(addr: NetworkAddress, accessAddress: string | null | undefined, hosterRemoval: boolean): LockReason | null {
-  if (addr.address === accessAddress) return 'access'
+/** Почему адрес нельзя удалить; null — можно. Свои адреса нода убирает из конфига, адреса хостера снимает поверх него.
+ *  Панель может ходить и на адрес за NAT: тогда трогать нельзя локальный адрес, который под ним выходит. */
+function lockReason(
+  addr: NetworkAddress, accessAddress: string | null | undefined, hosterRemoval: boolean, publicAddress?: string,
+): LockReason | null {
+  if (accessAddress && (addr.address === accessAddress || publicAddress === accessAddress)) return 'access'
   if (addr.primary) return 'primary'
   if (addr.managed) return null
   if (addr.dynamic) return 'dhcp'
@@ -55,6 +59,10 @@ function lockReason(addr: NetworkAddress, accessAddress: string | null | undefin
 interface Props {
   serverId: number
   server?: Server | null
+  /** Нода не отвечает: смена значения — повод перечитать данные, ответ панели станет копией или снова живым */
+  nodeSilent?: boolean
+  /** Локальный адрес → адрес в интернете, под которым он выходит через NAT (из метрик ноды) */
+  publicAddresses?: Record<string, string>
 }
 
 type ApiError = { response?: { status?: number; data?: { detail?: string } } }
@@ -79,7 +87,7 @@ function secondsLeft(deadline: string | null | undefined, now: number): number |
 }
 
 /** Дополнительные IP-адреса интерфейсов ноды: транзакция с таймером отката, подтверждается панелью. */
-export default function NetworkAddressesCard({ serverId, server }: Props) {
+export default function NetworkAddressesCard({ serverId, server, nodeSilent, publicAddresses }: Props) {
   const { t } = useTranslation()
   const writable = nodeAllows(server, 'system', 'write')
   const readable = nodeAllows(server, 'system', 'read')
@@ -88,6 +96,7 @@ export default function NetworkAddressesCard({ serverId, server }: Props) {
   const [unsupported, setUnsupported] = useState<{ version?: string; message?: string } | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState(false)
+  const [copyMissing, setCopyMissing] = useState(false)
   const [job, setJob] = useState<NetworkJobSnapshot | null>(null)
   const [showProgress, setShowProgress] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
@@ -113,8 +122,10 @@ export default function NetworkAddressesCard({ serverId, server }: Props) {
         if (res.data.job) setJob(res.data.job)
       }
       setLoadError(false)
+      setCopyMissing(false)
     } catch (err) {
       if (errorStatus(err) === 404) setUnsupported({})
+      else if (isAnswerCopyMissing(err)) setCopyMissing(true)
       else setLoadError(true)
     } finally {
       setLoading(false)
@@ -123,7 +134,7 @@ export default function NetworkAddressesCard({ serverId, server }: Props) {
 
   useEffect(() => {
     load()
-  }, [load])
+  }, [load, nodeSilent])
 
   const transaction = state?.transaction ?? null
   const transactionActive = transaction?.status === 'pending' || transaction?.status === 'applying'
@@ -257,7 +268,10 @@ export default function NetworkAddressesCard({ serverId, server }: Props) {
     )
   }
 
-  const canAct = writable && !busy && !inProgress
+  // Копия ответа молчащей ноды — только посмотреть: применять изменения некому
+  const savedAt = state?.saved_at
+  const editable = writable && !savedAt
+  const canAct = editable && !busy && !inProgress
 
   return (
     <div className="card">
@@ -298,6 +312,9 @@ export default function NetworkAddressesCard({ serverId, server }: Props) {
 
       {loading && <Loader2 className="w-4 h-4 animate-spin text-dark-500" />}
 
+      {savedAt && <SavedAnswerNote savedAt={savedAt} fromMetrics={state?.from_metrics} />}
+      {copyMissing && !loading && <NoSavedAnswerNote />}
+
       {loadError && !loading && (
         <div className="text-sm text-warning flex items-center gap-2 mb-3">
           <AlertTriangle className="w-4 h-4" />
@@ -316,9 +333,10 @@ export default function NetworkAddressesCard({ serverId, server }: Props) {
           iface={iface}
           suppressed={(state.suppressed ?? []).filter(entry => entry.interface === iface.name
             && !iface.addresses.some(addr => addr.address === entry.address))}
-          lockOf={addr => lockReason(addr, state.access_address, hosterRemoval)}
+          lockOf={addr => lockReason(addr, state.access_address, hosterRemoval, publicAddresses?.[addr.address])}
+          publicAddresses={publicAddresses}
           minHosterVersion={minHosterVersion}
-          selectable={writable}
+          selectable={editable}
           canRemove={canAct}
           selected={selected[iface.name]}
           onSelect={(cidrs, checked) => setSelection(iface.name, cidrs, checked)}
@@ -331,11 +349,12 @@ export default function NetworkAddressesCard({ serverId, server }: Props) {
         />
       ))}
 
-      {state && (
+      {/* В метриках нет ни шлюзов, ни состояния службы: по ним раздел соврал бы про старую ноду */}
+      {state && !state.from_metrics && (
         <NicRoutingSection
           state={state}
           minVersion={state.min_node_version_nic_routing ?? MIN_NODE_VERSION_NIC_ROUTING}
-          writable={writable}
+          writable={editable}
           busy={nicRoutingBusy}
           onToggle={toggleNicRouting}
         />
@@ -387,11 +406,12 @@ export default function NetworkAddressesCard({ serverId, server }: Props) {
 }
 
 function InterfaceBlock({
-  iface, suppressed, lockOf, minHosterVersion, selectable, canRemove, selected, onSelect, onRemove, onRestore,
+  iface, suppressed, lockOf, publicAddresses, minHosterVersion, selectable, canRemove, selected, onSelect, onRemove, onRestore,
 }: {
   iface: NetworkInterface
   suppressed: NetworkAddressRef[]
   lockOf: (addr: NetworkAddress) => LockReason | null
+  publicAddresses?: Record<string, string>
   minHosterVersion: string
   selectable: boolean
   canRemove: boolean
@@ -452,6 +472,7 @@ function InterfaceBlock({
           <AddressRow
             key={cidr(addr)}
             addr={addr}
+            publicAddress={publicAddresses?.[addr.address]}
             lock={lockOf(addr)}
             minHosterVersion={minHosterVersion}
             withCheckbox={withCheckboxes}
@@ -568,8 +589,9 @@ function NicRoutingRow({ nic, enabled }: { nic: NicRoutingInterface; enabled: bo
 // Пустое место под галочку держит неудаляемые адреса в одной колонке с остальными
 const CheckboxSpacer = () => <span className="w-[18px] shrink-0" />
 
-function AddressRow({ addr, lock, minHosterVersion, withCheckbox, checked, canRemove, onToggle, onRemove }: {
+function AddressRow({ addr, publicAddress, lock, minHosterVersion, withCheckbox, checked, canRemove, onToggle, onRemove }: {
   addr: NetworkAddress
+  publicAddress?: string
   lock: LockReason | null
   minHosterVersion: string
   withCheckbox: boolean
@@ -587,6 +609,13 @@ function AddressRow({ addr, lock, minHosterVersion, withCheckbox, checked, canRe
       <span className="font-mono text-dark-100">
         <CopyableIp value={addr.address} display={`${addr.address}/${addr.prefix}`} />
       </span>
+      {publicAddress && (
+        <Tooltip label={t('server_details.network_public_address_hint')} maxWidth={320}>
+          <span className="font-mono text-dark-300">
+            (<CopyableIp value={publicAddress} />)
+          </span>
+        </Tooltip>
+      )}
       <Badge tone="muted">{addr.family === 'ipv6' ? 'v6' : 'v4'}</Badge>
       {addr.primary && <Badge tone="accent">{t('server_details.network_primary_badge')}</Badge>}
       {addr.dynamic && <Badge tone="muted">DHCP</Badge>}
@@ -698,7 +727,7 @@ function TransactionProgress({ job, transaction, now, busy, canCancel, onCancel,
         <div className="flex items-center gap-2 text-dark-200">{stepIcon(0)}{t('server_details.network_step_apply')}</div>
         <div className="flex items-center gap-2 text-dark-200">
           {stepIcon(1)}{t('server_details.network_step_probe')}
-          {phase === 'confirming' && left !== null && (
+          {phase === 'confirming' && status === 'pending' && left !== null && (
             <span className="text-dark-500 text-xs">{t('server_details.network_deadline_in', { seconds: left })}</span>
           )}
         </div>
@@ -731,6 +760,17 @@ function TransactionProgress({ job, transaction, now, busy, canCancel, onCancel,
             )
           })}
         </div>
+      )}
+
+      {done && job?.nic_routing_enabled === true && (
+        <p className="mt-2 text-xs text-dark-400">
+          {t('server_details.network_nic_routing_auto_on', { interface: job.interface })}
+        </p>
+      )}
+      {done && job?.nic_routing_enabled === false && (
+        <p className="mt-2 text-xs text-warning">
+          {t('server_details.network_nic_routing_auto_failed', { error: job.nic_routing_error || '' })}
+        </p>
       )}
 
       {job?.error_log && (

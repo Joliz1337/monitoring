@@ -6,6 +6,7 @@
 """
 
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -38,7 +39,7 @@ class StartCommandTest(unittest.TestCase):
 
     def test_waits_for_agent_after_compose_up(self):
         command = module._start_command("dev")
-        self.assertIn("MON_IMAGE_TAG=dev", command)
+        self.assertEqual(shlex.split(command)[4:6], ["/opt/monitoring-node", "dev"])
         self.assertLess(command.index("docker compose up -d"), command.index(module.AGENT_HEALTH_PROBE))
 
 

@@ -6,6 +6,7 @@ IP collection via Remnawave Panel API, HWID device tracking.
 import json
 import logging
 import re
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -25,7 +26,8 @@ from app.services.known_clients import build_ua_pattern, default_ua_text
 from app.services.remnawave_api import get_remnawave_api
 from app.services.remnawave_geo_ingest import DEFAULT_IP_HISTORY_DAYS
 from app.services.remnawave_geo_queries import (
-    IpTableQuery, ips_table, map_data, parse_bbox, split_place_key, summary_extra, user_geo,
+    SUBNET_SIZE, IpTableQuery, ips_table, map_data, parse_bbox, split_place_key, subnets_table, summary_extra,
+    user_geo,
 )
 from app.services.xray_stats_collector import get_xray_stats_collector
 
@@ -39,6 +41,7 @@ class UpdateSettingsRequest(BaseModel):
     api_url: Optional[str] = Field(None, max_length=500)
     api_token: Optional[str] = Field(None, max_length=500)
     cookie_secret: Optional[str] = Field(None, max_length=500)
+    verify_tls: Optional[bool] = None
     enabled: Optional[bool] = None
     collection_interval: Optional[int] = Field(None, ge=60, le=900)
     ip_history_days: Optional[int] = Field(None, ge=1, le=90)
@@ -94,7 +97,7 @@ async def get_settings(db: AsyncSession = Depends(get_db), _: dict = Depends(ver
 
     if not s:
         return {
-            "api_url": None, "api_token": None, "cookie_secret": None,
+            "api_url": None, "api_token": None, "cookie_secret": None, "verify_tls": True,
             "enabled": False, "collection_interval": 300,
             "ip_history_days": DEFAULT_IP_HISTORY_DAYS,
             "ignored_user_ids": [],
@@ -104,6 +107,7 @@ async def get_settings(db: AsyncSession = Depends(get_db), _: dict = Depends(ver
         "api_url": s.api_url,
         "api_token": "***" if s.api_token else None,
         "cookie_secret": "***" if s.cookie_secret else None,
+        "verify_tls": s.verify_tls is not False,
         "enabled": s.enabled,
         "collection_interval": s.collection_interval,
         "ip_history_days": s.ip_history_days or DEFAULT_IP_HISTORY_DAYS,
@@ -140,7 +144,7 @@ async def update_settings(request: UpdateSettingsRequest, db: AsyncSession = Dep
         s = RemnawaveSettings()
         db.add(s)
 
-    for field_name in ("api_url", "api_token", "cookie_secret", "enabled", "collection_interval",
+    for field_name in ("api_url", "api_token", "cookie_secret", "verify_tls", "enabled", "collection_interval",
                        "ip_history_days", "anomaly_enabled", "anomaly_ip_enabled", "anomaly_hwid_enabled",
                        "anomaly_ua_enabled", "anomaly_devdata_enabled",
                        "anomaly_ip_margin", "anomaly_ip_confirm_count", "anomaly_asn_margin",
@@ -164,10 +168,15 @@ async def test_connection(db: AsyncSession = Depends(get_db), _: dict = Depends(
     if not s or not s.api_url or not s.api_token:
         return {"success": False, "error": "API URL and token not configured"}
 
-    api = get_remnawave_api(s.api_url, s.api_token, s.cookie_secret)
+    api = get_remnawave_api(s.api_url, s.api_token, s.cookie_secret, s.verify_tls)
     try:
         r = await api.check_connection()
-        return {"success": r.get("auth_valid", False), "api_reachable": r.get("api_reachable", False), "error": r.get("error")}
+        return {
+            "success": r.get("auth_valid", False),
+            "api_reachable": r.get("api_reachable", False),
+            "error": r.get("error"),
+            "error_code": r.get("error_code"),
+        }
     finally:
         await api.close()
 
@@ -254,7 +263,7 @@ async def get_nodes(db: AsyncSession = Depends(get_db), _: dict = Depends(verify
     if not s or not s.api_url or not s.api_token:
         return {"nodes": []}
 
-    api = get_remnawave_api(s.api_url, s.api_token, s.cookie_secret)
+    api = get_remnawave_api(s.api_url, s.api_token, s.cookie_secret, s.verify_tls)
     try:
         nodes = await api.get_all_nodes()
         return {
@@ -462,7 +471,7 @@ async def get_user_traffic(email: int, db: AsyncSession = Depends(get_db), _: di
     if not s or not s.api_url or not s.api_token:
         return {"bytes": None}
     cached = (await db.execute(select(RemnawaveUserCache).where(RemnawaveUserCache.email == email))).scalar_one_or_none()
-    api = get_remnawave_api(s.api_url, s.api_token, s.cookie_secret)
+    api = get_remnawave_api(s.api_url, s.api_token, s.cookie_secret, s.verify_tls)
     try:
         return {"bytes": await api.get_user_traffic_bytes(email, cached.uuid if cached else None, hours=24)}
     finally:
@@ -520,8 +529,7 @@ async def get_geo_map(
     return await map_data(db, node or None, _utcnow())
 
 
-@router.get("/geo/ips")
-async def get_geo_ips(
+def geo_table_query(
     bbox: Optional[str] = Query(None, max_length=120),
     place: Optional[str] = Query(None, max_length=130),
     node: Optional[str] = Query(None, max_length=64),
@@ -530,11 +538,9 @@ async def get_geo_ips(
     sort: str = Query("last_seen", pattern="^(last_seen|ip|city|provider)$"),
     dir: str = Query("desc", pattern="^(asc|desc)$"),
     offset: int = Query(0, ge=0),
-    limit: int = Query(50, ge=1, le=200),
-    db: AsyncSession = Depends(get_db),
-    _: dict = Depends(verify_auth),
-):
-    query = IpTableQuery(
+    limit: int = Query(50, ge=1, le=SUBNET_SIZE),
+) -> IpTableQuery:
+    return IpTableQuery(
         bbox=parse_bbox(bbox),
         place=split_place_key(place),
         node=node or None,
@@ -545,7 +551,27 @@ async def get_geo_ips(
         offset=offset,
         limit=limit,
     )
+
+
+@router.get("/geo/ips")
+async def get_geo_ips(
+    subnet: Optional[str] = Query(None, max_length=64),
+    query: IpTableQuery = Depends(geo_table_query),
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(verify_auth),
+):
+    if subnet:
+        query = replace(query, subnets=(subnet,))
     return await ips_table(db, query, _utcnow())
+
+
+@router.get("/geo/subnets")
+async def get_geo_subnets(
+    query: IpTableQuery = Depends(geo_table_query),
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(verify_auth),
+):
+    return await subnets_table(db, query, _utcnow())
 
 
 @router.get("/geo/status")

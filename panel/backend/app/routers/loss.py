@@ -5,7 +5,7 @@ import ipaddress
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +23,22 @@ from app.services.backend_address import (
     validate_edit,
 )
 from app.services.backend_edit_jobs import get_edit_jobs
+from app.services.backend_quarantine import Mode
+from app.services.backend_quarantine_runner import MIN_NODE_VERSION_RESERVE_EXIT, get_quarantine_runner
+from app.services.backend_quarantine_settings import (
+    CALM_SECONDS_BOUNDS,
+    CHRONIC_STRIKES_BOUNDS,
+    DOWNS_THRESHOLD_BOUNDS,
+    LOSS_THRESHOLD_BOUNDS,
+    MAX_SHARE_PCT_BOUNDS,
+    NOTIFY_DEAD_SHARE_BOUNDS,
+    SUSTAINED_SECONDS_BOUNDS,
+    NotifyScope,
+    QuarantineSettings,
+    load_quarantine_settings,
+    save_quarantine_settings,
+    settings_from_dict,
+)
 from app.services.loss_exclusions import LossExclusions, load_loss_exclusions, save_loss_exclusions, target_entry
 from app.services.loss_overview import (
     TargetParseError,
@@ -30,6 +46,8 @@ from app.services.loss_overview import (
     check_from_servers,
     parse_endpoint,
     parse_target,
+    all_ways_from_server,
+    ways_from_server,
 )
 from app.services.loss_registry import ExcludedTarget, get_loss_registry
 from app.services.loss_trace import TraceError, TraceErrorCode, analyze_trace, fetch_trace, start_trace
@@ -99,9 +117,44 @@ class ExcludedTargetIn(BaseModel):
         return ExcludedTarget(ip, port, self.total_only)
 
 
+# Поля блока «Автоотключение», которых старая вкладка не знает: без них в запросе действуют сохранённые
+KEPT_UNLESS_SENT = ("notify_scope", "notify_dead_share_pct", "reserve_exit")
+
+
+class QuarantineSettingsIn(BaseModel):
+    """Блок «Автоотключение»: границы — те же, что при чтении из базы."""
+    mode: Mode
+    loss_threshold: float = Field(ge=LOSS_THRESHOLD_BOUNDS[0], le=LOSS_THRESHOLD_BOUNDS[1])
+    sustained_seconds: int = Field(ge=SUSTAINED_SECONDS_BOUNDS[0], le=SUSTAINED_SECONDS_BOUNDS[1])
+    downs_threshold: int = Field(ge=DOWNS_THRESHOLD_BOUNDS[0], le=DOWNS_THRESHOLD_BOUNDS[1])
+    calm_seconds: int = Field(ge=CALM_SECONDS_BOUNDS[0], le=CALM_SECONDS_BOUNDS[1])
+    chronic_strikes: int = Field(ge=CHRONIC_STRIKES_BOUNDS[0], le=CHRONIC_STRIKES_BOUNDS[1])
+    max_share_pct: int = Field(ge=MAX_SHARE_PCT_BOUNDS[0], le=MAX_SHARE_PCT_BOUNDS[1])
+    drop_sessions: bool = True
+    notify: bool = True
+    # Вкладка, открытая до обновления, этих полей не шлёт — тогда остаётся сохранённое
+    notify_scope: Optional[NotifyScope] = None
+    reserve_exit: Optional[bool] = None
+    notify_dead_share_pct: Optional[int] = Field(
+        None, ge=NOTIFY_DEAD_SHARE_BOUNDS[0], le=NOTIFY_DEAD_SHARE_BOUNDS[1],
+    )
+    # Вкладка, открытая до обновления, поля не шлёт — проверка тогда остаётся выключенной
+    client_probe: bool = False
+    exempt_server_ids: list[int] = Field(default_factory=list, max_length=5000)
+    # "ip" — все порты адреса, "ip:port" / "[v6]:port" — один бэкенд
+    exempt_targets: list[str] = Field(default_factory=list, max_length=MAX_EXCLUDED_TARGETS)
+
+
 class LossSettingsUpdate(BaseModel):
     excluded_server_ids: list[int] = Field(default_factory=list, max_length=5000)
     excluded_targets: list[ExcludedTargetIn] = Field(default_factory=list, max_length=MAX_EXCLUDED_TARGETS)
+    # Интерфейс прежней версии блока не шлёт — настройки автоотключения тогда не меняются
+    quarantine: Optional[QuarantineSettingsIn] = None
+
+
+class QuarantineReleaseRequest(BaseModel):
+    server_id: int
+    target: str = Field(..., min_length=1, max_length=64)
 
 
 class BackendEditBatch(BaseModel):
@@ -111,38 +164,86 @@ class BackendEditBatch(BaseModel):
 @router.get("/overview")
 async def get_overview():
     registry = get_loss_registry()
-    return {
-        "targets": build_overview(
-            registry.fresh(), registry.owners(), get_server_alerter().loss_episodes(), registry.target_rules(),
-        ),
-    }
+    targets = build_overview(
+        registry.fresh(), registry.owners(), get_server_alerter().loss_episodes(), registry.target_rules(),
+    )
+    runner = get_quarantine_runner()
+    disabled_on = runner.disabled_relays()
+    reserve_on = runner.reserve_relays()
+    for row in targets:
+        row["quarantined"] = disabled_on.get(row["target"], [])
+        row["reserve"] = {str(relay_id): exit_ip for relay_id, exit_ip in reserve_on.get(row["target"], {}).items()}
+    return {"targets": targets}
 
 
-def _settings_response(exclusions: LossExclusions) -> dict:
+def _settings_response(exclusions: LossExclusions, quarantine: QuarantineSettings) -> dict:
     return {
         "excluded_server_ids": sorted(exclusions.server_ids),
         "excluded_targets": [target_entry(target) for target in exclusions.targets],
+        "quarantine": quarantine.to_dict(),
+        "reserve_exit_min_node": MIN_NODE_VERSION_RESERVE_EXIT,
     }
 
 
 @router.get("/settings")
 async def get_loss_settings(db: AsyncSession = Depends(get_db)):
-    return _settings_response(await load_loss_exclusions(db))
+    return _settings_response(await load_loss_exclusions(db), await load_quarantine_settings(db))
+
+
+def _parsed_or_400(target: str) -> None:
+    try:
+        parse_endpoint(target)
+    except TargetParseError as exc:
+        raise HTTPException(status_code=400, detail=f"{target}: {exc}")
 
 
 @router.put("/settings")
 async def update_loss_settings(data: LossSettingsUpdate, db: AsyncSession = Depends(get_db)):
+    # Весь ввод проверяется до первой записи: половина настроек сохранённой остаться не должна
     targets = []
     for item in data.excluded_targets:
         try:
             targets.append(item.to_excluded())
         except TargetParseError as exc:
             raise HTTPException(status_code=400, detail=f"{item.target}: {exc}")
+    for target in data.quarantine.exempt_targets if data.quarantine else []:
+        _parsed_or_400(target)
+
     exclusions = await save_loss_exclusions(db, data.excluded_server_ids, targets)
     logger.info(
         "loss_exclusions_updated servers=%s targets=%s", len(exclusions.server_ids), len(exclusions.targets),
     )
-    return _settings_response(exclusions)
+    if data.quarantine is None:
+        return _settings_response(exclusions, await load_quarantine_settings(db))
+
+    stored = (await load_quarantine_settings(db)).to_dict()
+    quarantine = settings_from_dict({
+        **{field: stored[field] for field in KEPT_UNLESS_SENT},
+        **data.quarantine.model_dump(mode="json", exclude_none=True),
+    })
+    await save_quarantine_settings(db, quarantine)
+    get_quarantine_runner().set_settings(quarantine)
+    logger.info(
+        "loss_quarantine_updated mode=%s exempt_servers=%s exempt_targets=%s",
+        quarantine.mode.value, len(quarantine.exempt_server_ids), len(quarantine.exempt_targets),
+    )
+    return _settings_response(exclusions, quarantine)
+
+
+@router.get("/quarantine")
+async def get_quarantine():
+    """Что автоотключение вывело из балансировки, что не смогло и почему."""
+    return get_quarantine_runner().view(get_loss_registry().owners())
+
+
+@router.post("/quarantine/release")
+async def release_quarantine(data: QuarantineReleaseRequest):
+    """Вернуть адрес на релее сейчас; час после этого пара не отключается заново."""
+    target = data.target.strip()
+    if not await get_quarantine_runner().release(data.server_id, target):
+        raise HTTPException(status_code=404, detail="no such disabled address on this relay")
+    logger.info("loss_quarantine_released server_id=%s target=%s", data.server_id, target)
+    return {"released": True}
 
 
 @router.post("/check")
@@ -157,7 +258,24 @@ async def check_target(data: LossCheckRequest, db: AsyncSession = Depends(get_db
     servers = list(result.scalars().all())
     # Сессию отпускаем до похода по нодам: медленная нода не держит коннект пула
     await db.commit()
-    return {"ip": ip, "port": port, "results": await check_from_servers(servers, ip, port)}
+    return {"ip": ip, "port": port, "results": await check_from_servers(servers, ip, port, get_quarantine_runner().client_probe_wanted())}
+
+
+@router.get("/ways")
+async def get_ways(server_id: int, target: str = Query(..., min_length=1, max_length=64),
+                   db: AsyncSession = Depends(get_db)):
+    """Потери до адреса с каждого IP релея — подсказка по наведению на пару «релей — адрес»."""
+    try:
+        ip, port = parse_target(target)
+    except TargetParseError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return await ways_from_server(await _active_server(server_id, db), ip, port)
+
+
+@router.get("/ways/all")
+async def get_all_ways(server_id: int, db: AsyncSession = Depends(get_db)):
+    """Потери с каждого IP релея по всем его адресам назначения — для страницы HAProxy сервера."""
+    return await all_ways_from_server(await _active_server(server_id, db))
 
 
 @router.post("/backends/preview")

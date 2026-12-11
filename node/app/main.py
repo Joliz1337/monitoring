@@ -68,6 +68,27 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"Runtime weights expiry start failed, panel weights may outlive the panel: {e}", exc_info=True)
 
+    from app.services.haproxy_quarantine import get_quarantine
+    quarantine = get_quarantine()
+    try:
+        await quarantine.start()
+    except Exception as e:
+        logger.error(f"Quarantine loop start failed, disabled servers may outlive the panel: {e}", exc_info=True)
+
+    from app.services.haproxy_removed_rows import get_removed_rows
+    removed_rows = get_removed_rows()
+    try:
+        await removed_rows.start()
+    except Exception as e:
+        logger.error(f"Removed HAProxy rows sweep start failed, removed servers stay until a reload: {e}", exc_info=True)
+
+    from app.services.dest_ban import get_dest_ban
+    dest_ban = get_dest_ban()
+    try:
+        await dest_ban.start()
+    except Exception as e:
+        logger.error(f"Destination ban loop start failed, caught clients outlive their ban: {e}", exc_info=True)
+
     counter_sampler = get_traffic_counter_sampler()
     try:
         await counter_sampler.init(address_source=get_collector().accounted_ipv4_addresses)
@@ -171,6 +192,18 @@ async def lifespan(app: FastAPI):
         await runtime_weights.stop()
     except Exception as e:
         logger.error(f"Runtime weights expiry stop failed: {e}", exc_info=True)
+    try:
+        await quarantine.stop()
+    except Exception as e:
+        logger.error(f"Quarantine loop stop failed: {e}", exc_info=True)
+    try:
+        await removed_rows.stop()
+    except Exception as e:
+        logger.error(f"Removed HAProxy rows sweep stop failed: {e}", exc_info=True)
+    try:
+        await dest_ban.stop()
+    except Exception as e:
+        logger.error(f"Destination ban loop stop failed: {e}", exc_info=True)
     try:
         await affinity_sync.stop()
     except Exception as e:

@@ -13,6 +13,7 @@ import psutil
 from app.services.http_client import get_node_client, get_external_client, node_auth_headers
 from docker.errors import DockerException, ImageNotFound
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,13 +21,22 @@ from app.auth import verify_auth
 from app.config import get_settings
 from app.database import get_db, async_session
 from app.models import Server, PanelSettings
+from app.routers.proxy import start_node_update
 from app.security import is_direct_local_request
-from app.services import node_update_watcher, release_versions, update_channel, upstream_commit
+from app.services import (
+    node_rollout,
+    node_update_watcher,
+    release_versions,
+    ssh_access,
+    update_channel,
+    upstream_commit,
+)
 from app.services.haproxy_upgrade import describe_haproxy
 from app.services.net_utils import panel_ip_info
 from app.services.panel_host_metrics import HostHistoryPeriod, load_host_history
 from app.services.server_status import get_offline_threshold, resolve_status
 from app.services.shutdown_hooks import run_shutdown_hooks
+from app.services.ssh_target import login_level
 from app.services.update_source import GIT_REF_PATTERN, render_clone_step
 from app.services.wildcard_ssl import USE_FOR_PANEL_SETTING
 
@@ -86,6 +96,10 @@ VERSION_FILE = Path("/app/VERSION")
 UPDATER_CONTAINER_NAME = "panel-updater"
 UPDATER_IMAGE = "docker:cli"
 UPDATER_CLONE_DIR = "/tmp/monitoring-fresh"
+# apply-update.sh качает и собирает образы до остановки панели, поэтому этот
+# процесс ждёт апдейтер всю загрузку: пять попыток pull по 4 минуты и две
+# попытки локальной сборки по 10 минут
+UPDATER_WAIT_TIMEOUT = 3600
 
 
 # URL строится на каждый запрос: базовая ветка зависит от выбранного канала
@@ -264,21 +278,28 @@ async def get_version_base(
     current_version = get_current_version()
     latest = await release_versions.latest_versions()
 
+    # Страница перечитывает этот ответ раз в несколько секунд, поэтому свой вход
+    # сервера проверяется признаком в запросе: загрузка записей целиком
+    # расшифровывала бы SSH-секреты всего парка на каждый опрос
     result = await db.execute(
-        select(Server).where(Server.is_active == True).order_by(Server.position)
+        select(
+            Server.id, Server.name, Server.url, Server.folder,
+            Server.ssh_password.isnot(None).label("has_password"),
+            Server.ssh_private_key.isnot(None).label("has_private_key"),
+        ).where(Server.is_active == True).order_by(Server.position)
     )
-    servers = result.scalars().all()
+    rules = await ssh_access.load_rules(db)
 
     nodes = [
         {
-            "id": s.id,
-            "name": s.name,
-            "url": s.url,
-            "folder": s.folder,
-            # для массовой доставки образа по SSH: кому хватит сохранённых кредов
-            "has_ssh_creds": bool(s.ssh_password or s.ssh_private_key),
+            "id": row.id,
+            "name": row.name,
+            "url": row.url,
+            "folder": row.folder,
+            # для массовых окон: у кого SSH-доступ есть — свой, папки или общий
+            "has_ssh_creds": login_level(rules, row.folder, row.has_password or row.has_private_key) is not None,
         }
-        for s in servers
+        for row in result.all()
     ]
 
     return {
@@ -291,6 +312,8 @@ async def get_version_base(
         "optimizations": {"latest_version": latest.optimizations},
         "nodes": nodes,
         "update_in_progress": _update_status["in_progress"],
+        # Ноды из «Обновить всё», которым панель ещё не разослала обновление
+        "pending_node_rollout": await node_rollout.pending_count(),
     }
 
 
@@ -450,8 +473,7 @@ async def run_panel_update_in_container(target_ref: str | None = None):
         
         logger.info(f"Panel updater started: {container.id[:12]}")
         
-        # Wait for completion (10 min timeout)
-        result = await asyncio.to_thread(container.wait, timeout=600)
+        result = await asyncio.to_thread(container.wait, timeout=UPDATER_WAIT_TIMEOUT)
 
         exit_code = result.get("StatusCode", -1)
         logs = (await asyncio.to_thread(container.logs)).decode("utf-8", errors="replace")
@@ -473,7 +495,7 @@ async def run_panel_update_in_container(target_ref: str | None = None):
             
     except asyncio.TimeoutError:
         _update_status["last_result"] = "failed"
-        _update_status["last_error"] = "Update timed out (10 minutes)"
+        _update_status["last_error"] = f"Update timed out ({UPDATER_WAIT_TIMEOUT // 60} minutes)"
         logger.error("Panel update timed out")
     except ImageNotFound as e:
         _update_status["last_result"] = "failed"
@@ -489,6 +511,50 @@ async def run_panel_update_in_container(target_ref: str | None = None):
         logger.error(f"Unexpected error: {e}")
     finally:
         _update_status["in_progress"] = False
+        if _update_status["last_result"] == "failed":
+            # Раз этот процесс дожил до провала, панель не перезапустится — ноды из
+            # «Обновить всё» ждать её не должны
+            node_rollout.start(launch_node_update, delay=0)
+
+
+async def launch_node_update(server_id: int, target_ref: str) -> None:
+    """Обновление одной ноды для рассылки после обновления панели — тем же
+    путём, что кнопка «Обновить». Удалённый или выключенный сервер пропускается."""
+    async with async_session() as db:
+        server = (await db.execute(
+            select(Server).where(Server.id == server_id, Server.is_active == True)
+        )).scalar_one_or_none()
+        if server is None:
+            return
+        # Коннект пула не держим на время запроса к ноде
+        await db.commit()
+        await start_node_update(db, server, {"target_version": target_ref})
+
+
+class UpdateEverythingRequest(BaseModel):
+    server_ids: list[int] = Field(default_factory=list, max_length=node_rollout.MAX_ROLLOUT_SERVERS)
+
+
+@router.post("/update-everything")
+async def update_everything(req: UpdateEverythingRequest, _: dict = Depends(verify_auth)):
+    """Обновить панель, а после неё — перечисленные ноды.
+
+    Список нод пишется в базу, рассылку делает бэкенд, поднявшийся после
+    обновления: нодам, которые не обновятся сами, образ довезёт уже новая панель.
+    """
+    if _update_status["in_progress"] or await node_rollout.pending_count():
+        raise HTTPException(status_code=409)
+
+    target_ref = update_channel.current_branch()
+    nodes = await node_rollout.schedule(req.server_ids, target_ref)
+    asyncio.create_task(run_panel_update_in_container())
+
+    return {
+        "success": True,
+        "message": "Panel update started. Nodes will be updated after the panel restarts.",
+        "target": target_ref,
+        "nodes": nodes,
+    }
 
 
 @router.post("/update")

@@ -22,9 +22,13 @@ from app.models import PanelSettings, RemnawaveNginxProfile, RemnawaveNginxSyncL
 from app.services.haproxy_profile_sync import compute_config_hash, is_server_online
 from app.services.http_client import get_node_client, node_auth_headers
 from app.services.node_capabilities import Capability, server_allows
+from app.services.profile_rollouts import NO_PROGRESS, RolloutProgress
 from app.services.remnawave_nginx_config import DOMAIN_PLACEHOLDER, render_for_server
+from app.services.rollout_guard import RolloutGuard
 
 logger = logging.getLogger(__name__)
+
+rollout_guard = RolloutGuard()
 
 MAX_CONCURRENT_SYNCS = 10
 APPLY_TIMEOUT_SECONDS = 60.0
@@ -52,6 +56,7 @@ def apply_server_link(
 
     Домен — свойство ноды: без нового значения прежний сохраняется,
     а обязателен он лишь когда шаблону есть что им заменить.
+    Сервер, у которого nginx был выключен в панели, после привязки включён.
     """
     if domain:
         server.remnawave_nginx_domain = domain
@@ -60,6 +65,8 @@ def apply_server_link(
 
     server.active_remnawave_nginx_profile_id = profile.id
     server.remnawave_nginx_sync_status = "pending"
+    # Привязка — явная просьба поднять nginx с этим профилем
+    server.remnawave_nginx_disabled = False
 
 
 @dataclass
@@ -212,7 +219,10 @@ async def sync_profile_to_servers(
     db: AsyncSession,
     server_ids: list[int] | None = None,
     ensure_started: bool = False,
+    progress: RolloutProgress = NO_PROGRESS,
 ) -> list[SyncResult]:
+    """`progress` узнаёт число серверов и итог по каждому сразу, как тот известен, —
+    по нему страница профиля показывает ход раскатки."""
     install_path = await get_remnawave_nginx_path(db)
 
     query = select(Server).where(
@@ -224,8 +234,6 @@ async def sync_profile_to_servers(
 
     result = await db.execute(query)
     servers = list(result.scalars().all())
-    if not servers:
-        return []
 
     # Закрытый раздел: статус denied, не pending — pending заставил бы
     # retry_pending_remnawave_nginx_syncs дёргать ноду каждые полминуты
@@ -237,6 +245,11 @@ async def sync_profile_to_servers(
         )
         await db.commit()
         servers = [s for s in servers if s not in denied]
+
+    # Серверы с закрытым разделом в итог не попадают — значит, и в счёт хода не идут
+    progress.expect(len(servers))
+    if not servers:
+        return []
 
     online = [s for s in servers if is_server_online(s)]
     offline = [s for s in servers if not is_server_online(s)]
@@ -265,16 +278,24 @@ async def sync_profile_to_servers(
         *[_queue_offline_server(s, profile.id) for s in offline_pending]
     )
     results.extend(offline_results)
+    for settled in results:
+        progress.record(settled)
 
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_SYNCS)
 
     async def _guarded(server: Server) -> SyncResult:
         async with semaphore:
-            return await _sync_single_server(
-                server, profile.config_content, profile.id, install_path, ensure_started
+            result = await _sync_single_server(
+                server, profile.config_content, profile.id, install_path,
+                # Выключенный оператором nginx раскатка не поднимает: конфиг
+                # ложится на диск, контейнер остаётся остановленным
+                ensure_started and not server.remnawave_nginx_disabled,
             )
+        progress.record(result)
+        return result
 
-    online_results = await asyncio.gather(*[_guarded(s) for s in online])
+    with rollout_guard.hold(s.id for s in online):
+        online_results = await asyncio.gather(*[_guarded(s) for s in online])
     results.extend(online_results)
     return results
 
@@ -289,6 +310,9 @@ async def retry_pending_remnawave_nginx_syncs(db: AsyncSession) -> int:
         )
     )
     revived = [s for s in result.scalars().all() if is_server_online(s)]
+    # Серверы идущей раскатки тоже «pending» — их черёд ещё не дошёл, это не ожившие
+    waiting = set(rollout_guard.idle(s.id for s in revived))
+    revived = [s for s in revived if s.id in waiting]
     if not revived:
         return 0
 

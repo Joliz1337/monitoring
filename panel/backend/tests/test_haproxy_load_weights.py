@@ -111,10 +111,48 @@ class FormulaTests(unittest.TestCase):
         self.assertEqual((w.panel_server_id, w.capacity_mbit, w.weight), (2, 10000, 100))
 
 
-def profile_config(algorithm="leastconn", load_weights=True) -> str:
+class EqualShareTests(unittest.TestCase):
+    """Доли поровну: канал — только потолок. Числа — правило оператора: сервер на
+    1,2 Гбит/с рядом с двумя по 10 — по каналу он получал бы 12% клиентов, а не треть."""
+
+    CAPS = {1: 1200, 2: 10000, 3: 10000}
+
+    def share(self, loads) -> list[int]:
+        return weights(rule_line_weights(NL, OWNERS, self.CAPS, loads, equal_share=True))
+
+    def test_idle_servers_share_equally_whatever_the_link(self):
+        self.assertEqual(self.share({1: net(0), 2: net(0), 3: net(0)}), [100, 100, 100])
+
+    def test_link_is_only_a_ceiling(self):
+        busy = {2: net(3000), 3: net(3000)}
+        self.assertEqual(self.share({1: net(840), **busy}), [100, 100, 100])
+        self.assertEqual(self.share({1: net(990), **busy}), [50, 100, 100])
+        self.assertEqual(self.share({1: net(2700), **busy}), [0, 100, 100])
+
+    def test_all_saturated_fall_back_to_equal(self):
+        self.assertEqual(self.share({1: net(1190), 2: net(9600), 3: net(9600)}), [100, 100, 100])
+
+    def test_server_without_link_takes_part_and_only_cpu_limits_it(self):
+        loads = {1: net(0), 2: net(9000, cpu=80), 3: net(0)}
+        result = rule_line_weights(NL, OWNERS, {1: 1200, 3: 10000}, loads, equal_share=True)
+        self.assertEqual(weights(result), [100, 60, 100])
+        self.assertIsNone(result[1].capacity_mbit)
+
+    def test_weight_splits_between_addresses_of_one_node(self):
+        lines = [line("a1", "10.0.0.1"), line("a2", "10.0.0.7"), line("b", "10.0.0.2")]
+        owners = {"10.0.0.1": 1, "10.0.0.7": 1, "10.0.0.2": 2}
+        self.assertEqual(weights(rule_line_weights(lines, owners, self.CAPS, {}, equal_share=True)), [50, 50, 100])
+
+    def test_unowned_line_is_still_skipped(self):
+        lines = NL + [line("ext", "203.0.113.9")]
+        result = rule_line_weights(lines, OWNERS, self.CAPS, {}, equal_share=True)
+        self.assertEqual([w.server_name for w in result], ["srv1", "srv2", "srv3"])
+
+
+def profile_config(algorithm="leastconn", load_weights=True, load_weights_equal=False) -> str:
+    options = BalancerOptions(algorithm=algorithm, load_weights=load_weights, load_weights_equal=load_weights_equal)
     rule = HAProxyRule(name="lb", rule_type="tcp", listen_port=443, target_ip="", target_port=0,
-                       is_balancer=True, servers=[line(s.name, s.address) for s in NL],
-                       balancer_options=BalancerOptions(algorithm=algorithm, load_weights=load_weights))
+                       is_balancer=True, servers=[line(s.name, s.address) for s in NL], balancer_options=options)
     return get_config_generator().generate_full_config([rule], ProfileOptions())
 
 
@@ -137,6 +175,11 @@ class RelayWeightsTests(unittest.TestCase):
     def test_rule_views_keyed_by_rule_name(self):
         views = rule_views(profile_config(), OWNERS, CAPS, {})
         self.assertEqual([w.weight for w in views["lb"]], [30, 100, 100])
+
+    def test_equal_share_is_read_from_the_rule(self):
+        config = profile_config(load_weights_equal=True)
+        self.assertEqual([w.weight for w in rule_views(config, OWNERS, CAPS, {})["lb"]], [100, 100, 100])
+        self.assertEqual(set(relay_weights(config, OWNERS, CAPS, {}).values()), {100})
 
 
 class ShouldPushTests(unittest.TestCase):

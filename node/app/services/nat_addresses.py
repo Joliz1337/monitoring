@@ -36,15 +36,23 @@ UNREACHABLE_RETRY_SEC = 600
 # а белый список не должен годами держать чужой адрес. Больше UNREACHABLE_RETRY_SEC,
 # чтобы одна неудачная попытка не выкидывала адрес из списков
 STALE_AFTER_SEC = 900
-MAX_BODY_BYTES = 1024
+# Российские сервисы отдают HTML-страницу, адрес в ней — на 4-5 КБ от начала
+MAX_BODY_BYTES = 8192
 USER_AGENT = "monitoring-node"
+# Каждый адрес — до пяти запросов по REQUEST_TIMEOUT_SEC в потоке общего пула
+# asyncio.to_thread, а потоков там на ноде с 1 vCPU всего пять: адреса без выхода
+# наружу, опрошенные разом, заняли бы пул на 25 секунд
+MAX_PARALLEL_ADDRESSES = 3
 
-# Разные владельцы: сбой или подмена ответа у одного не подтверждает адрес сама
+# Разные владельцы: сбой или подмена ответа у одного не подтверждает адрес сама.
+# Зарубежные и российские через один: адрес, которому открыта только Россия (EIP
+# в Cloud.ru) или только заграница, всё равно набирает два ответа
 ECHO_SERVICES: tuple[tuple[str, str], ...] = (
     ("checkip.amazonaws.com", "/"),
-    ("api.ipify.org", "/"),
+    ("ip.mail.ru", "/"),
     ("ipv4.icanhazip.com", "/"),
-    ("ipv4-internet.yandex.net", "/api/v0/ip"),
+    ("ip.nic.ru", "/"),
+    ("ifconfig.me", "/ip"),
 )
 
 _IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
@@ -62,15 +70,16 @@ def is_private_ipv4(address: str) -> bool:
 
 
 def parse_public_ip(body: Optional[str]) -> Optional[str]:
-    """Первый IPv4 в ответе, если он публичный. Яндекс отдаёт адрес в кавычках."""
-    match = _IPV4.search(body or "")
-    if not match:
-        return None
-    try:
-        address = ipaddress.IPv4Address(match.group())
-    except ValueError:
-        return None
-    return str(address) if address.is_global else None
+    """Первый публичный IPv4 в ответе: голый адрес, в кавычках или в HTML-странице,
+    где рядом бывают примеры вроде 192.168.0.1."""
+    for match in _IPV4.finditer(body or ""):
+        try:
+            address = ipaddress.IPv4Address(match.group())
+        except ValueError:
+            continue
+        if address.is_global:
+            return str(address)
+    return None
 
 
 def fetch_echo(source: str, host: str, path: str) -> Optional[str]:
@@ -132,7 +141,13 @@ class NatAddressProbe:
 
         now = self._clock()
         due = sorted(address for address in local if self._retry_at.get(address, 0) <= now)
-        results = await asyncio.gather(*(self._resolve(address) for address in due))
+        limiter = asyncio.Semaphore(MAX_PARALLEL_ADDRESSES)
+
+        async def resolve(address: str) -> Optional[str]:
+            async with limiter:
+                return await self._resolve(address)
+
+        results = await asyncio.gather(*(resolve(address) for address in due))
 
         now = self._clock()
         for address, public in zip(due, results):

@@ -1,4 +1,3 @@
-import importlib
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -12,11 +11,17 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
+# httpx пишет на INFO каждый запрос с полным URL: сотни строк в секунду на большом
+# парке и токен Telegram-бота из адреса запроса. asyncssh на INFO пишет команду
+# установки ноды целиком, вместе с NODE_SECRET.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("asyncssh").setLevel(logging.WARNING)
 
 from app.database import init_db, async_session
-from app.config import get_settings
-from app.routers import servers, server_deploy, node_install_keys, auth_router, proxy, settings as settings_router, system, bulk_actions, blocklist, remnawave, alerts, billing, backup, ssh_security, infra, notes, wildcard_ssl, haproxy_profiles, torrent_blocker, firewall_profiles, antiddos, remnawave_nginx_profiles, traffic, dnat_profiles, reserved_ports, node_image, remnawave_install, haproxy_upgrade, xray_test, exit_proxy, source_pool, loss, port_usage
-from app.routers import gre
+from app.config import InsecureSettingsError, JWT_SECRET_MIN_LENGTH, get_settings
+from app.routers import servers, server_deploy, node_install_keys, auth_router, proxy, settings as settings_router, system, bulk_actions, blocklist, remnawave, alerts, billing, backup, ssh_security, ssh_access, infra, notes, wildcard_ssl, haproxy_profiles, torrent_blocker, firewall_profiles, antiddos, remnawave_nginx_profiles, traffic, dnat_profiles, reserved_ports, node_image, remnawave_install, haproxy_upgrade, xray_test, exit_proxy, source_pool, loss, port_usage
+from app.routers import gre, ip_search
 from app.services.metrics_collector import start_collector, stop_collector
 from app.services.blocklist_manager import get_blocklist_manager
 from app.services.xray_stats_collector import start_xray_stats_collector, stop_xray_stats_collector
@@ -31,6 +36,7 @@ from app.services.torrent_blocker import start_torrent_blocker, stop_torrent_blo
 from app.services.antiddos_manager import start_antiddos_manager, stop_antiddos_manager
 from app.services.node_sync_queue import start_node_sync_queue, stop_node_sync_queue
 from app.services.node_update_watcher import start_node_update_watcher, stop_node_update_watcher
+from app.services import node_rollout
 from app.services.exit_proxy.service import start_exit_proxy, stop_exit_proxy
 from app.services.source_pool.service import start_source_pool, stop_source_pool
 from app.services.gre.service import start_gre, stop_gre
@@ -68,25 +74,24 @@ async def cleanup_expired_bans():
         logger.error(f"Error cleaning up expired bans: {e}")
 
 
-async def _init_optional_module(module_name: str, entrypoint: str) -> None:
-    """Опциональные модули: отсутствие — штатная ситуация, а вот сбой инициализации
-    установленного молча выключал бы функциональность без единой строки в логе."""
-    from app.database import engine
-
-    try:
-        module = importlib.import_module(module_name)
-    except ImportError:
-        logger.debug(f"Optional module {module_name} is not installed")
-        return
-
-    try:
-        await getattr(module, entrypoint)(engine)
-    except Exception as e:
-        logger.error(f"Optional module {module_name} failed to initialize: {e}")
+def refuse_unset_secrets() -> None:
+    """Не запускать панель с паролем или секретом JWT, которые не задавали."""
+    unset = settings.unset_secrets()
+    for variable in unset:
+        logger.critical(
+            "%s is empty or left at the built-in default — set it in the panel .env, "
+            "the panel does not start without it", variable,
+        )
+    if unset:
+        raise InsecureSettingsError(unset)
+    if len(settings.jwt_secret) < JWT_SECRET_MIN_LENGTH:
+        logger.warning("JWT_SECRET is shorter than %d characters", JWT_SECRET_MIN_LENGTH)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Проверка здесь, а не при импорте: тесты импортируют модули со значениями из config.py
+    refuse_unset_secrets()
     # Гарантируем ключ шифрования до миграций/чтения секретов — бэкенд не должен
     # зависеть от того, отработал ли провижининг установщиком.
     from app import crypto
@@ -102,9 +107,6 @@ async def lifespan(app: FastAPI):
         await load_xray_test_versions(db)
         await load_loss_exclusions(db)
     logger.info(f"Update channel: {branch}")
-    
-    await _init_optional_module("app.services._ext", "init_ext_db")
-    await _init_optional_module("app.services._yc", "init_yc_db")
 
     await start_telegram_bot_service()
     await start_collector()
@@ -125,6 +127,8 @@ async def lifespan(app: FastAPI):
     await start_node_sync_queue()
     # Попытки обновления нод тоже в базе: итог дождётся и рестарта панели после «Обновить всё».
     await start_node_update_watcher()
+    # «Обновить всё» обновляет панель первой: ноды из её списка получают команду отсюда.
+    node_rollout.start(system.launch_node_update)
     await start_exit_proxy()
     await start_source_pool()
     await start_gre()
@@ -144,14 +148,17 @@ async def lifespan(app: FastAPI):
 
     # Неподтверждённую транзакцию доп. IP нода откатит сама по таймеру
     await cancel_all_jobs()
-    await close_http_clients()
     # Ядра прокси добиваются до остальных сервисов: это внешние процессы,
     # переживающие остановку панели, если их не убить явно.
     await stop_xray_test_service()
+    # Сборщик — сразу за ними: его остановка дописывает в базу хвост трафика и
+    # последние ответы нод, и в конце очереди её первой оборвал бы таймаут остановки.
+    await stop_collector()
     await stop_traffic_import()
     await stop_gre()
     await stop_source_pool()
     await stop_exit_proxy()
+    await node_rollout.stop()
     await stop_node_update_watcher()
     await stop_node_sync_queue()
     await stop_antiddos_manager()
@@ -164,8 +171,10 @@ async def lifespan(app: FastAPI):
     await stop_geoip_updater()
     await blocklist_manager.stop()
     await stop_panel_host_sampler()
-    await stop_collector()
     await stop_telegram_bot_service()
+    # HTTP-клиенты — последними: ими ходят к нодам все сервисы выше, а опрос,
+    # оборванный закрытым клиентом, записал бы ноде ложный last_error.
+    await close_http_clients()
 
 
 def get_version() -> str:
@@ -202,11 +211,16 @@ app.add_middleware(
     allow_headers=["Content-Type", "Authorization"],
 )
 
+# Сжатие идёт в event loop. Уровень 9 (умолчание Starlette) на ответе в десятки
+# мегабайт втрое дороже пятого при том же размере результата.
+GZIP_LEVEL = 5
+
+
 class GZipMiddlewareNoSSE:
     """GZip that bypasses streaming SSE endpoints to avoid buffering"""
     def __init__(self, app):
         self.app = app
-        self.gzip = GZipMiddleware(app, minimum_size=1024)
+        self.gzip = GZipMiddleware(app, minimum_size=1024, compresslevel=GZIP_LEVEL)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
@@ -246,6 +260,7 @@ app.include_router(alerts.router)
 app.include_router(billing.router)
 app.include_router(backup.router)
 app.include_router(ssh_security.router)
+app.include_router(ssh_access.router)
 app.include_router(infra.router)
 app.include_router(notes.router)
 app.include_router(wildcard_ssl.router)
@@ -264,14 +279,8 @@ app.include_router(source_pool.router)
 app.include_router(gre.router)
 app.include_router(loss.router)
 
-try:
-    from app.routers._internal import router as ext_router
-    if ext_router.routes:
-        app.include_router(ext_router, prefix="/_int", tags=["internal"])
-except ImportError:
-    logger.debug("Optional router app.routers._internal is not installed")
-except Exception as e:
-    logger.error(f"Optional router app.routers._internal failed to load: {e}")
+# Префикс менять нельзя: по нему воркеры поиска IP стучатся в панель изнутри контейнера
+app.include_router(ip_search.router, prefix="/_int", tags=["ip-search"])
 
 
 @app.get("/health")

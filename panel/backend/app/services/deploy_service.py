@@ -21,16 +21,20 @@ import string
 from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
-from typing import AsyncIterator, Callable
+from typing import AsyncIterator, Callable, Sequence
 
 import asyncssh
-from python_socks import ProxyType
-from python_socks import ProxyError as SocksProxyError
-from python_socks.async_.asyncio import Proxy as SocksProxy
 
-from app.services.http_client import parse_proxy_input, sanitize_proxy
 from app.services.install_tunnel import InstallTunnel, TunnelForwardingDenied, open_install_tunnel
-from app.services.ssh_target import SSHTarget, ssh_connect_kwargs
+from app.services.ssh_target import (
+    HostKeyChangedError,
+    SSHTarget,
+    open_ssh_connection,
+    open_ssh_routes,
+    presented_host_key,
+    route_label,
+    ssh_connect_kwargs,
+)
 from app.services import update_channel
 
 REMOTE_SCRIPT = "/tmp/mon-install.sh"
@@ -252,8 +256,9 @@ def _build_command(params: DeployParams, tunnel_proxy: str | None) -> str:
 
 
 def _connect_kwargs(params: DeployParams) -> dict:
-    """Параметры asyncssh.connect. known_hosts=None — целевые серверы заранее
-    неизвестны панели, ключ хоста не проверяем (оператор вводит доверенные креды)."""
+    """Параметры asyncssh.connect. known_hosts=None — сервер панели ещё не знаком:
+    первое подключение доверяет предъявленному ключу хоста и закрепляет его
+    (open_ssh_connection), смена пароля и повтор установки сверяются уже с ним."""
     kwargs: dict = {
         "host": params.host,
         "port": params.ssh_port,
@@ -271,31 +276,6 @@ def _connect_kwargs(params: DeployParams) -> dict:
     return kwargs
 
 
-async def _ssh_connect(
-    connect_kwargs: dict, socks5_proxy: str | None
-) -> asyncssh.SSHClientConnection:
-    """SSH-подключение: напрямую или через SOCKS5-прокси.
-
-    С прокси сокет открывается python-socks и передаётся в asyncssh через sock=
-    (поддерживается с asyncssh 2.12). Ошибки прокси нормализуются в OSError с
-    адресом без креденшалов — существующие обработчики вызовов их уже ловят.
-    """
-    if not socks5_proxy:
-        return await asyncssh.connect(**connect_kwargs)
-
-    host, port, login, password = parse_proxy_input(socks5_proxy)
-    proxy = SocksProxy(ProxyType.SOCKS5, host, port, username=login, password=password)
-    try:
-        sock = await proxy.connect(
-            dest_host=connect_kwargs["host"],
-            dest_port=connect_kwargs["port"],
-            timeout=CONNECT_TIMEOUT,
-        )
-    except (SocksProxyError, OSError, asyncio.TimeoutError) as exc:
-        raise OSError(f"SOCKS5-прокси {sanitize_proxy(socks5_proxy)}: {exc}") from exc
-    return await asyncssh.connect(**connect_kwargs, sock=sock)
-
-
 # Адрес прокси панели на сервере (None без туннеля) → команда установки
 CommandForProxy = Callable[[str | None], str]
 
@@ -304,16 +284,14 @@ def _run_install_once(connect_kwargs: dict, params: DeployParams) -> AsyncIterat
     needs_sudo = params.ssh_user.strip() != "root"
     return _stream_ssh_install(
         connect_kwargs,
-        params.socks5_proxy,
+        (params.socks5_proxy,),
         params.via_panel,
         lambda tunnel_proxy: _build_command(params, tunnel_proxy),
         sudo_password=params.ssh_password if needs_sudo else None,
     )
 
 
-async def install_via_panel(
-    target: SSHTarget, socks5_proxy: str | None, command_for: CommandForProxy
-) -> AsyncIterator[dict]:
+async def install_via_panel(target: SSHTarget, command_for: CommandForProxy) -> AsyncIterator[dict]:
     """Установка на уже добавленный сервер по SSH, всё качается через панель.
 
     Через агента ноды так нельзя: установщик перезапускает Docker, чтобы тот
@@ -326,7 +304,9 @@ async def install_via_panel(
         yield {"type": "error", "message": f"Некорректный SSH-ключ: {exc}"}
         return
 
-    async for event in _stream_ssh_install(connect_kwargs, socks5_proxy, True, command_for):
+    async for event in _stream_ssh_install(
+        connect_kwargs, target.routes, True, command_for, server_id=target.server_id,
+    ):
         if event["type"] == "_result":
             yield {"type": "done", "exit_code": event["exit_code"]}
         else:
@@ -335,13 +315,14 @@ async def install_via_panel(
 
 async def _stream_ssh_install(
     connect_kwargs: dict,
-    socks5_proxy: str | None,
+    routes: Sequence[str | None],
     via_panel: bool,
     command_for: CommandForProxy,
     sudo_password: str | None = None,
+    server_id: int | None = None,
 ) -> AsyncIterator[dict]:
     """Один прогон установки по SSH. Стримит лог построчно, в конце отдаёт служебное
-    событие {"type": "_result", "exit_code", "expired"}. Фатальные сбои
+    событие {"type": "_result", "exit_code", "expired", "host_key"}. Фатальные сбои
     соединения отдаются как {"type": "error"} без `_result`.
 
     `_result` отдаётся уже после закрытия SSH-сессии — вместе с ней закрывается
@@ -351,8 +332,11 @@ async def _stream_ssh_install(
     result: dict | None = None
 
     try:
-        async with await _ssh_connect(connect_kwargs, socks5_proxy) as conn:
-            via_proxy = f" через SOCKS5 {sanitize_proxy(socks5_proxy)}" if socks5_proxy else ""
+        opened = await open_ssh_routes(connect_kwargs, routes, server_id)
+        async with opened.conn as conn:
+            for route, reason in opened.skipped:
+                yield {"type": "log", "line": f"[panel] SSH {route_label(route)} не подключился: {reason}"}
+            via_proxy = f" {route_label(opened.route)}" if opened.route else ""
             yield {
                 "type": "log",
                 "line": f"[panel] SSH-подключение к {connect_kwargs['host']}:{connect_kwargs['port']} "
@@ -409,12 +393,16 @@ async def _stream_ssh_install(
                     "type": "_result",
                     "exit_code": exit_code if exit_code is not None else 1,
                     "expired": expired,
+                    "host_key": presented_host_key(conn),
                 }
     except TunnelForwardingDenied:
         yield {"type": "error", "message": TUNNEL_DENIED_MESSAGE}
         return
     except asyncssh.PermissionDenied:
         yield {"type": "error", "message": "SSH: неверный логин, пароль или ключ"}
+        return
+    except HostKeyChangedError as exc:
+        yield {"type": "error", "message": str(exc)}
         return
     except (OSError, asyncssh.Error, asyncio.TimeoutError) as exc:
         yield {"type": "error", "message": f"Ошибка SSH-подключения: {exc}"}
@@ -451,7 +439,7 @@ async def _change_expired_password(
     паролем, поэтому здесь достаточно отработать диалог и отсечь явный отказ.
     """
     try:
-        async with await _ssh_connect(connect_kwargs, socks5_proxy) as conn:
+        async with await open_ssh_connection(connect_kwargs, socks5_proxy) as conn:
             process = await conn.create_process(term_type="ansi", term_size=(120, 40))
             answered_current = answered_new = answered_retype = False
             buffer = ""
@@ -504,6 +492,8 @@ async def _change_expired_password(
             }
     except asyncssh.PermissionDenied:
         yield {"type": "pwchange", "ok": False, "message": "неверный текущий пароль"}
+    except HostKeyChangedError as exc:
+        yield {"type": "pwchange", "ok": False, "message": str(exc)}
     except (OSError, asyncssh.Error, asyncio.TimeoutError) as exc:
         yield {"type": "pwchange", "ok": False, "message": f"ошибка смены пароля: {exc}"}
 
@@ -581,12 +571,13 @@ async def deploy_node(params: DeployParams) -> AsyncIterator[dict]:
                 yield {"type": "log", "line": "[panel] Пароль root изменён на заданный"}
 
             params.ssh_password = new_password
-            connect_kwargs = _connect_kwargs(params)
+            # Меняется только пароль: закреплённый первым подключением ключ хоста остаётся в силе
+            connect_kwargs["password"] = new_password
             password_changed = True
             continue  # повторяем установку с новым паролем
 
         if password_expired and not can_recover_password:
             yield {"type": "log", "line": "[panel] Пароль просрочен — авто-смена доступна только при входе по паролю"}
 
-        yield {"type": "done", "exit_code": result.get("exit_code", 1)}
+        yield {"type": "done", "exit_code": result.get("exit_code", 1), "host_key": result.get("host_key")}
         return

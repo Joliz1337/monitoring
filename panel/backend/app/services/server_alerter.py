@@ -1,32 +1,48 @@
 import asyncio
+import html
 import json
 import logging
 import time
-from dataclasses import asdict
+from collections import deque
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from urllib.parse import urlparse
-from typing import Optional
+from typing import Optional, Sequence
 
-from sqlalchemy import select, delete, func
+from sqlalchemy import select, delete, func, or_, update
 
 from app.database import async_session
 from app.models import Server, AlertSettings, AlertHistory, PacketLossEpisode, PacketLossRelayIncident
 from app.services.http_client import get_node_client, node_auth_headers, sanitize_proxy
+from app.services.latest_metrics import get_latest_metrics
 from app.services.loss_alerts import (
+    WIDE_SHARE_PCT,
     AlertEvent,
     Episode,
     LossPolicy,
     LossTracker,
+    OutageWatch,
     RelayIncident,
+    VERDICT_WAIT_FROM_SEC,
+    VERDICT_WAIT_UNTIL_SEC,
     collect_observations,
     format_digest,
+    held_targets,
     history_records,
+    parse_scope,
     total_only_targets,
 )
 from app.services.loss_registry import get_loss_registry
 from app.services.metrics_rates import node_steal_percent
+from app.services.node_ips import public_interface_ipv4, url_host
+from app.services.node_link import get_node_links
+from app.services import panel_host_alerts
+from app.services.panel_host_alerts import PanelHostWatch, PanelReading, PanelResource
+from app.services.panel_host_metrics import load_recent_host_load, read_host_disk
 from app.services.socks_probe import ProxyFault, find_proxy_fault
-from app.services.steal_alerts import StealEvent, StealPolicy, StealWatch
+from app.services.telegram_bot import OUTBOX_MAX_AGE
+from app.services.threshold_watch import ThresholdEvent, ThresholdPolicy, ThresholdWatch
 from app.services.traffic_ingest import get_traffic_ingest
 
 ALERT_HISTORY_RETENTION_DAYS = 30
@@ -35,7 +51,28 @@ API_PROBE_TIMEOUT = 5.0
 # Рукопожатие SOCKS5 таймаутами httpx не покрыто: без потолка зависший прокси
 # подвесил бы пробу, а с ней и проверку всех серверов
 API_PROBE_HARD_TIMEOUT = 10.0
+# Проб разом — десятая часть пропавших нод, в этих пределах: при 2000 нодах
+# полсотни растягивали первую же проверку на 20 минут
+OFFLINE_PROBE_CONCURRENCY = 50
+OFFLINE_PROBE_MAX_CONCURRENCY = 200
 PROXY_CHECK_TIMEOUT = 5.0
+
+# Пропало разом столько нод (и не меньше такой доли парка) — прежде чем пробовать
+# каждую, панель проверяет, есть ли связь у неё самой
+MASS_OFFLINE_MIN_CANDIDATES = 20
+MASS_OFFLINE_SHARE = 0.3
+# Три независимых сети: недоступность всех разом — это обрыв у панели, а не у них
+CONNECTIVITY_ENDPOINTS = (("1.1.1.1", 443), ("8.8.8.8", 443), ("9.9.9.9", 443))
+CONNECTIVITY_TIMEOUT = 3.0
+PANEL_ISOLATED = "panel_isolated"
+PANEL_RECONNECTED = "panel_reconnected"
+
+# В details строки истории, чьё сообщение Telegram не ушло сразу: тексты этого
+# сообщения (в первой строке события) и id этой строки — в остальных его строках.
+# По ним недоставленное отправляется заново после рестарта: в `message` лежит
+# текст без заголовка, а у сводки он и вовсе другой
+TELEGRAM_TEXTS_KEY = "telegram_texts"
+TELEGRAM_TEXTS_ROW_KEY = "telegram_texts_row"
 
 PROXY_FAULT_REASONS = {
     "ru": {
@@ -54,8 +91,18 @@ PROXY_FAULT_REASONS = {
 
 logger = logging.getLogger(__name__)
 
-# Ниже этого steal в CPU-алерте не упоминается: пара процентов — фон любой ВМ
+# Ниже этого steal в алертах CPU и Load Average не упоминается: пара процентов — фон любой ВМ
 STEAL_NOTE_MIN_PERCENT = 5.0
+
+STEAL_ALERT_TYPES = {
+    ThresholdEvent.HIGH: "steal_high",
+    ThresholdEvent.RECOVERED: "steal_recovered",
+}
+
+# Сервер на связи только через запасной адрес: «недоступен» о его основном адресе
+# уже не скажет, хотя клиенты могут ходить именно на него
+RESERVE_LINK_ALERT = "reserve_link"
+RESERVE_LINK_OVER_ALERT = "reserve_link_over"
 
 # Пары «проблема → снята»: если последней по серверу в истории была проблема,
 # после рестарта она ещё открыта — «снята» должно прийти при восстановлении
@@ -64,6 +111,73 @@ PAIRED_ALERT_OPENER = {
     "recovery": "offline",
     "steal_high": "steal_high",
     "steal_recovered": "steal_high",
+    RESERVE_LINK_ALERT: RESERVE_LINK_ALERT,
+    RESERVE_LINK_OVER_ALERT: RESERVE_LINK_ALERT,
+    PANEL_ISOLATED: PANEL_ISOLATED,
+    PANEL_RECONNECTED: PANEL_ISOLATED,
+    **panel_host_alerts.PAIRED_ALERT_OPENER,
+}
+
+# Один и тот же алерт за обход подняли больше стольких серверов — это массовое
+# событие (упал хостер), и уходит оно одной сводкой. Группе Telegram даёт ~20
+# сообщений в минуту: сотня одинаковых шла бы минутами и задерживала остальные
+ALERT_DIGEST_THRESHOLD = 10
+# Имя сервера — до 100 символов, так что столько имён заведомо входят
+# в сообщение Telegram (4096 символов)
+ALERT_DIGEST_NAMES_SHOWN = 30
+ALERT_DIGEST_TITLES = {
+    "ru": {
+        "offline": "Недоступны",
+        "recovery": "Снова онлайн",
+        "cpu_critical": "CPU критический",
+        "cpu_spike": "Скачок CPU",
+        "ram_critical": "RAM критический",
+        "ram_spike": "Скачок RAM",
+        "network_spike": "Скачок Network",
+        "network_drop": "Падение Network",
+        "tcp_established_spike": "Скачок TCP Established",
+        "tcp_established_drop": "Падение TCP Established",
+        "tcp_listen_spike": "Скачок TCP Listen",
+        "tcp_timewait_spike": "Скачок TCP Time Wait",
+        "tcp_closewait_spike": "Скачок TCP Close Wait",
+        "tcp_synsent_spike": "Скачок TCP SYN Sent",
+        "tcp_synrecv_spike": "Скачок TCP SYN Recv",
+        "tcp_finwait_spike": "Скачок TCP FIN Wait",
+        "load_avg_high": "Load Average высокий",
+        "steal_high": "Хостер забирает процессор",
+        "steal_recovered": "Steal в норме",
+        RESERVE_LINK_ALERT: "Основной адрес не отвечает, связь через запасной",
+        RESERVE_LINK_OVER_ALERT: "Основной адрес снова отвечает",
+        "antiddos_stuck": "Антиddos в аварийном режиме больше 30 минут",
+        "antiddos_flap": "Антиddos срабатывает слишком часто",
+        "conntrack_high": "Conntrack заполнен выше порога",
+    },
+    "en": {
+        "offline": "Offline",
+        "recovery": "Back online",
+        "cpu_critical": "CPU critical",
+        "cpu_spike": "CPU spike",
+        "ram_critical": "RAM critical",
+        "ram_spike": "RAM spike",
+        "network_spike": "Network spike",
+        "network_drop": "Network drop",
+        "tcp_established_spike": "TCP Established spike",
+        "tcp_established_drop": "TCP Established drop",
+        "tcp_listen_spike": "TCP Listen spike",
+        "tcp_timewait_spike": "TCP Time Wait spike",
+        "tcp_closewait_spike": "TCP Close Wait spike",
+        "tcp_synsent_spike": "TCP SYN Sent spike",
+        "tcp_synrecv_spike": "TCP SYN Recv spike",
+        "tcp_finwait_spike": "TCP FIN Wait spike",
+        "load_avg_high": "Load Average high",
+        "steal_high": "The hoster is taking CPU",
+        "steal_recovered": "Steal is back to normal",
+        RESERVE_LINK_ALERT: "Own address is silent, reached at a reserve address",
+        RESERVE_LINK_OVER_ALERT: "Own address answers again",
+        "antiddos_stuck": "Anti-DDoS in emergency mode for over 30 minutes",
+        "antiddos_flap": "Anti-DDoS is triggering repeatedly",
+        "conntrack_high": "Conntrack table above the threshold",
+    },
 }
 
 EMA_WINDOW = 30
@@ -72,11 +186,32 @@ EMA_ALPHA = 2.0 / (EMA_WINDOW + 1)
 MIN_EMA_SAMPLES = 5
 
 
+def load_without_steal(load_avg: float, steal: Optional[float]) -> float:
+    """Load Average, каким он был бы без steal.
+
+    Пока гипервизор держит vCPU, готовые к работе процессы стоят в очереди и
+    попадают в Load Average: работа идёт в (1 − steal) раз медленнее, и очередь
+    во столько же раз длиннее. Эту долю создал хостер, а не сервер.
+    """
+    if steal is None:
+        return load_avg
+    share = min(max(steal, 0.0), 100.0) / 100
+    return load_avg * (1 - share)
+
+
 class ServerAlertState:
     """In-memory state per server for adaptive thresholds and cooldowns."""
 
     def __init__(self):
         self.was_offline: bool = False
+        # Нода лежит, а алерт об этом придержан кулдауном: уйдёт, как только тот истечёт
+        self.offline_unannounced: bool = False
+        self.offline_icmp_reachable: bool | None = None
+        # Последний алерт «недоступен» из истории, наивный UTC: по нему после рестарта
+        # видно, что об идущей аварии уже писали
+        self.offline_announced_at: Optional[datetime] = None
+        # Об основном адресе, который молчит, уже сообщено
+        self.reserve_link_alerted: bool = False
         self.samples: int = 0
 
         self.ema_cpu: float = 0.0
@@ -96,7 +231,7 @@ class ServerAlertState:
         self.ema_tcp_finwait: float = 0.0
 
         self.load_avg_fail_count: int = 0
-        self.steal = StealWatch()
+        self.steal = ThresholdWatch()
 
         self.alert_start: dict[str, float] = {}
         self.last_alert: dict[str, float] = {}
@@ -110,6 +245,36 @@ class ServerAlertState:
 
     def is_warmed(self) -> bool:
         return self.samples >= MIN_EMA_SAMPLES
+
+
+@dataclass(frozen=True)
+class DueAlert:
+    """Алерт, поднятый проверкой сервера: ждёт конца обхода, где решается,
+    уйдёт он своим сообщением или в сводке."""
+
+    settings: AlertSettings
+    server_id: int
+    server_name: str
+    alert_type: str
+    severity: str
+    message: str
+    details: dict
+
+
+@dataclass
+class TelegramDelivery:
+    """Сообщения Telegram одного события и строки истории, которые ждут их доставки.
+
+    Не ушедшее сразу сервис Telegram доставляет позже сам; `notified` строки
+    получают, только когда дошло всё.
+    """
+
+    undelivered: list[str]
+    row_ids: list[int] = field(default_factory=list)
+
+    @property
+    def done(self) -> bool:
+        return not self.undelivered
 
 
 class ServerAlerter:
@@ -126,6 +291,14 @@ class ServerAlerter:
         # хранится последний записанный набор, чтобы писать только изменения
         self._loss = LossTracker()
         self._loss_persisted: Optional[dict] = None
+        self._outages = OutageWatch()
+        self._panel = PanelHostWatch()
+        self._due: deque[DueAlert] = deque()
+        # Ответы проверки прокси на один обход: за одним прокси стоят десятки нод
+        self._proxy_faults: dict[str, ProxyFault | None] = {}
+        self._panel_isolated = False
+        # Когда ушёл алерт о потере связи панелью; None — открытого эпизода нет
+        self._isolation_alerted_at: Optional[float] = None
 
     async def start(self):
         if self._running:
@@ -167,7 +340,10 @@ class ServerAlerter:
 
         Состояние алертера живёт в памяти: при рестарте бэкенда оно обнулялось,
         и каждый рестарт заново слал алерты по всё ещё лежащим серверам —
-        при crash-loop панели это превращалось в спам одинаковых уведомлений."""
+        при crash-loop панели это превращалось в спам одинаковых уведомлений.
+
+        Кулдауны и открытые пары — по алертам за сутки. Алерт «недоступен» берётся
+        любой давности: сервер лежит и неделями."""
         try:
             cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1)
             async with async_session() as db:
@@ -177,14 +353,14 @@ class ServerAlerter:
                         AlertHistory.alert_type,
                         func.max(AlertHistory.created_at),
                     )
-                    .where(AlertHistory.created_at >= cutoff)
+                    .where(or_(AlertHistory.created_at >= cutoff, AlertHistory.alert_type == "offline"))
                     .group_by(AlertHistory.server_id, AlertHistory.alert_type)
                 )
                 rows = result.all()
 
             now_ts = time.time()
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-            last_paired_event: dict[tuple[int, str], tuple[datetime, str]] = {}
+            last_paired_event: dict[tuple[Optional[int], str], tuple[datetime, str]] = {}
 
             for server_id, alert_type, created_at in rows:
                 if created_at is None:
@@ -192,8 +368,17 @@ class ServerAlerter:
                 if created_at.tzinfo is not None:
                     created_at = created_at.replace(tzinfo=None)
 
-                state = self._states.setdefault(server_id, ServerAlertState())
-                state.last_alert[alert_type] = now_ts - (now_utc - created_at).total_seconds()
+                if alert_type == "offline" and server_id is not None:
+                    self._states.setdefault(server_id, ServerAlertState()).offline_announced_at = created_at
+                if created_at < cutoff:
+                    continue
+
+                # server_id пуст у алертов о хосте самой панели
+                last_alert = (
+                    self._panel.last_alert if server_id is None
+                    else self._states.setdefault(server_id, ServerAlertState()).last_alert
+                )
+                last_alert[alert_type] = now_ts - (now_utc - created_at).total_seconds()
 
                 opener = PAIRED_ALERT_OPENER.get(alert_type)
                 if opener:
@@ -207,8 +392,14 @@ class ServerAlerter:
             for (server_id, opener), (_, alert_type) in last_paired_event.items():
                 if alert_type != opener:
                     continue
-                if opener == "offline":
+                if opener == PANEL_ISOLATED:
+                    self._isolation_alerted_at = self._panel.last_alert[opener]
+                elif server_id is None:
+                    self._panel.restore_alerted(opener)
+                elif opener == "offline":
                     self._states[server_id].was_offline = True
+                elif opener == RESERVE_LINK_ALERT:
+                    self._states[server_id].reserve_link_alerted = True
                 else:
                     self._states[server_id].steal.alerted = True
 
@@ -217,6 +408,58 @@ class ServerAlerter:
         except Exception as e:
             logger.warning(f"Alert state restore failed: {e}")
 
+    async def _requeue_undelivered(self) -> None:
+        """Вернуть в очередь Telegram алерты, не доставленные до рестарта панели.
+
+        Очередь повтора живёт в памяти сервиса Telegram, а строки истории
+        с пометкой о недоставленном сообщении — в базе."""
+        try:
+            settings = await self._load_settings()
+            if not (settings and settings.enabled and settings.telegram_bot_token and settings.telegram_chat_id):
+                return
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+            async with async_session() as db:
+                rows = (await db.execute(
+                    select(AlertHistory.id, AlertHistory.details, AlertHistory.created_at)
+                    .where(
+                        AlertHistory.notified.is_(False),
+                        AlertHistory.created_at >= now_utc - timedelta(seconds=OUTBOX_MAX_AGE),
+                    )
+                    .order_by(AlertHistory.id)
+                )).all()
+
+            pending: dict[int, tuple[TelegramDelivery, float]] = {}
+            for row_id, raw_details, created_at in rows:
+                details = self._parse_details(raw_details)
+                texts = details.get(TELEGRAM_TEXTS_KEY)
+                if texts:
+                    age = (now_utc - created_at.replace(tzinfo=None)).total_seconds()
+                    pending[row_id] = (TelegramDelivery(list(texts), [row_id]), age)
+                elif details.get(TELEGRAM_TEXTS_ROW_KEY) in pending:
+                    pending[details[TELEGRAM_TEXTS_ROW_KEY]][0].row_ids.append(row_id)
+            if not pending:
+                return
+
+            from app.services.telegram_bot import get_telegram_bot_service
+            service = get_telegram_bot_service()
+            for delivery, age in pending.values():
+                for text in delivery.undelivered:
+                    service.queue_message(
+                        settings.telegram_bot_token, settings.telegram_chat_id, text,
+                        on_delivered=partial(self._mark_delivered, delivery, text), age=age,
+                    )
+            logger.info(f"Undelivered alerts queued for Telegram again: {len(pending)}")
+        except Exception as e:
+            logger.warning(f"Undelivered alerts requeue failed: {e}")
+
+    @staticmethod
+    def _parse_details(raw: str | None) -> dict:
+        try:
+            details = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            return {}
+        return details if isinstance(details, dict) else {}
+
     async def _loop(self):
         self._time_since_check = 0
         self._last_cleanup: float = 0
@@ -224,6 +467,7 @@ class ServerAlerter:
 
         await self._restore_state_from_history()
         await self._restore_loss_episodes()
+        await self._requeue_undelivered()
 
         while self._running:
             try:
@@ -287,6 +531,9 @@ class ServerAlerter:
     async def _check_all(self, settings: AlertSettings):
         now = time.time()
         self._last_check = datetime.now(timezone.utc).replace(tzinfo=None)
+        self._proxy_faults = {}
+
+        await self._check_panel_host(settings, now)
 
         excluded_ids = self._parse_id_list(settings.excluded_server_ids)
 
@@ -308,6 +555,10 @@ class ServerAlerter:
             )
             servers = result.scalars().all()
 
+        was_down = self._down_server_ids(settings)
+        probes = await self._probe_offline_candidates(servers, excluded_ids, settings)
+
+        failed_checks = 0
         for srv in servers:
             if srv.id in excluded_ids:
                 continue
@@ -315,14 +566,145 @@ class ServerAlerter:
                 self._states[srv.id] = ServerAlertState()
             state = self._states[srv.id]
 
-            await self._check_server(srv, state, settings, now)
+            # Кривые метрики одной ноды не должны оставлять без проверки весь парк за ней
+            try:
+                await self._check_server(srv, state, settings, now, probes.get(srv.id))
+            except Exception as e:
+                # Трассировка — одна на обход: общий для парка сбой иначе вытеснил бы из лога всё остальное
+                logger.error(
+                    f"Alert check failed for server {srv.name}: {type(e).__name__}: {e}",
+                    exc_info=failed_checks == 0,
+                )
+                failed_checks += 1
+
+        await self._deliver_due_alerts()
 
         monitored_ids = {s.id for s in servers} - excluded_ids
         stale = [k for k in self._states if k not in monitored_ids]
         for k in stale:
             del self._states[k]
 
-        await self._check_packet_loss(settings, excluded_ids, now)
+        await self._check_packet_loss(settings, excluded_ids, now, servers, was_down)
+
+    async def _probe_offline_candidates(
+        self, servers: list[Server], excluded_ids: set[int], settings: AlertSettings,
+    ) -> dict[int, tuple[bool, bool | None]]:
+        """Активные пробы всех только что пропавших нод — разом, до обхода парка.
+
+        Проба одной ноды длится 20–40 секунд. По очереди внутри обхода падение
+        сотни нод одного хостера растягивало его на час: алерты опаздывали,
+        а снимок last_seen успевал устареть, и живые ноды выглядели пропавшими.
+        """
+        if not settings.offline_enabled:
+            return {}
+
+        skipped = excluded_ids | self._trigger_excluded["offline"]
+        candidates = [
+            srv for srv in servers
+            if srv.id not in skipped
+            and not self._server_is_online(srv, settings)
+            and not (srv.id in self._states and self._states[srv.id].was_offline)
+        ]
+        await self._watch_panel_connectivity(settings, len(candidates), len(servers))
+        if not candidates or self._panel_isolated:
+            return {}
+
+        semaphore = asyncio.Semaphore(
+            min(OFFLINE_PROBE_MAX_CONCURRENCY, max(OFFLINE_PROBE_CONCURRENCY, len(candidates) // 10))
+        )
+
+        async def probe(srv: Server) -> tuple[int, tuple[bool, bool | None]]:
+            async with semaphore:
+                return srv.id, await self._active_probe_sequence(srv)
+
+        return dict(await asyncio.gather(*[probe(srv) for srv in candidates]))
+
+    # ------------------------------------------------------------------
+    # Связь самой панели
+    # ------------------------------------------------------------------
+    async def _watch_panel_connectivity(self, settings: AlertSettings, silent: int, active: int) -> None:
+        """Массовая пропажа нод — возможно, обрыв у самой панели, а не у них.
+
+        Без связи наружу панель не видит ни одной ноды, и пробы объявили бы
+        мёртвым весь парк. Пока связи нет, недоступность серверов не проверяется
+        (`_panel_isolated`), а оператор получает один алерт о самой панели.
+        """
+        mass_offline = silent >= max(MASS_OFFLINE_MIN_CANDIDATES, MASS_OFFLINE_SHARE * active)
+        if not (mass_offline or self._panel_isolated or self._isolation_alerted_at is not None):
+            return
+
+        isolated = not await self._panel_reaches_outside()
+        if isolated and not self._panel_isolated:
+            logger.warning(
+                f"Panel has no outbound connectivity ({silent} of {active} servers silent, "
+                f"no check address reachable): offline checks are paused"
+            )
+        elif self._panel_isolated and not isolated:
+            logger.info("Panel outbound connectivity is back: offline checks resumed")
+        self._panel_isolated = isolated
+
+        now = time.time()
+        if isolated and self._isolation_alerted_at is None:
+            last = self._panel.last_alert.get(PANEL_ISOLATED)
+            if last is not None and now - last < (settings.alert_cooldown or 1800):
+                return
+            self._panel.last_alert[PANEL_ISOLATED] = now
+            self._isolation_alerted_at = now
+            await self._alert_panel(
+                settings, PANEL_ISOLATED, "critical",
+                self._msg_panel_isolated(settings, silent, active),
+                {"silent": silent, "active": active},
+            )
+        elif not isolated and self._isolation_alerted_at is not None:
+            minutes = max(1, round((now - self._isolation_alerted_at) / 60))
+            self._isolation_alerted_at = None
+            await self._alert_panel(
+                settings, PANEL_RECONNECTED, "info",
+                self._msg_panel_reconnected(settings, minutes),
+                {"isolated_minutes": minutes},
+            )
+
+    async def _alert_panel(
+        self, settings: AlertSettings, alert_type: str, severity: str, message: str, details: dict,
+    ) -> None:
+        lang = panel_host_alerts.language(self._lang(settings))
+        delivery = await self._notify(settings, severity, message, panel_host_alerts.HEADER[lang])
+        await self._save_history(
+            None, panel_host_alerts.SERVER_NAME[lang], alert_type, severity, message, details, delivery,
+        )
+
+    async def _panel_reaches_outside(self) -> bool:
+        return any(await asyncio.gather(*[
+            self._tcp_connects(host, port) for host, port in CONNECTIVITY_ENDPOINTS
+        ]))
+
+    @staticmethod
+    async def _tcp_connects(host: str, port: int) -> bool:
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), CONNECTIVITY_TIMEOUT)
+        except (OSError, TimeoutError):
+            return False
+        writer.close()
+        return True
+
+    def _msg_panel_isolated(self, settings: AlertSettings, silent: int, active: int) -> str:
+        endpoints = ", ".join(f"{host}:{port}" for host, port in CONNECTIVITY_ENDPOINTS)
+        if self._lang(settings) == "ru":
+            return (
+                f"Панель потеряла связь с внешним миром: молчат {silent} из {active} серверов, "
+                f"и ни один из адресов проверки ({endpoints}) не отвечает. "
+                f"Пока связи нет, серверы недоступными не объявляются"
+            )
+        return (
+            f"The panel has lost outbound connectivity: {silent} of {active} servers are silent "
+            f"and none of the check addresses ({endpoints}) responds. "
+            f"Servers are not reported offline until connectivity returns"
+        )
+
+    def _msg_panel_reconnected(self, settings: AlertSettings, minutes: int) -> str:
+        if self._lang(settings) == "ru":
+            return f"Связь панели с внешним миром восстановлена, её не было {self._fmt_minutes(minutes, True)}"
+        return f"Panel outbound connectivity is restored after {self._fmt_minutes(minutes, False)}"
 
     async def _check_server(
         self,
@@ -330,34 +712,30 @@ class ServerAlerter:
         state: ServerAlertState,
         settings: AlertSettings,
         now: float,
+        offline_probe: Optional[tuple[bool, bool | None]] = None,
     ):
-        metrics_json = srv.last_metrics
-        metrics = None
-        if metrics_json:
-            try:
-                metrics = json.loads(metrics_json)
-            except (json.JSONDecodeError, TypeError):
-                pass
-
+        metrics = get_latest_metrics().get(srv.id)
         is_online = self._server_is_online(srv, settings)
         tex = self._trigger_excluded
 
         # --- Offline / Recovery ---
         if settings.offline_enabled and srv.id not in tex["offline"]:
-            await self._check_offline(srv, state, settings, is_online, now)
+            await self._check_offline(srv, state, settings, is_online, now, offline_probe)
+            await self._check_reserve_link(srv, state, settings, is_online, now)
 
         if not is_online or not metrics:
             return
 
+        steal_val = node_steal_percent(metrics)
+
         # --- Load Average (не зависит от EMA, проверяем сразу) ---
         if settings.load_avg_enabled and srv.id not in tex.get("load_avg", set()):
-            await self._check_load_avg(srv, state, settings, now, metrics)
+            await self._check_load_avg(srv, state, settings, now, metrics, steal_val)
 
         # --- Anti-DDoS (состояние, не ресурс — EMA не нужна) ---
         await self._check_antiddos(srv, state, settings, now, metrics)
 
         cpu_val = self._extract_cpu(metrics)
-        steal_val = node_steal_percent(metrics)
         ram_val = self._extract_ram(metrics)
         tcp = self._extract_tcp(metrics)
 
@@ -542,27 +920,65 @@ class ServerAlerter:
     def _lang(settings: AlertSettings) -> str:
         return (settings.language or "en").lower()
 
-    def _msg_offline_full(self, srv: Server, settings: AlertSettings) -> str:
-        if self._lang(settings) == "ru":
-            return f"Сервер {srv.name} недоступен (API и ICMP не отвечают)"
-        return f"Server {srv.name} is offline (API and ICMP unreachable)"
+    @staticmethod
+    def _fmt_minutes(minutes: int, ru: bool) -> str:
+        hours, rest = divmod(minutes, 60)
+        if not hours:
+            return f"{minutes} мин" if ru else f"{minutes} min"
+        return f"{hours} ч {rest} мин" if ru else f"{hours} h {rest} min"
 
-    def _msg_offline_api_only(self, srv: Server, settings: AlertSettings) -> str:
-        if self._lang(settings) == "ru":
-            return f"Сервер {srv.name} недоступен (API не отвечает, ICMP доступен)"
-        return f"Server {srv.name} is offline (API unreachable, ICMP reachable)"
+    def _offline_state(self, settings: AlertSettings, down_minutes: int) -> str:
+        """«Недоступен» — для алерта вовремя; придержанный кулдауном говорит ещё и сколько нода уже лежит."""
+        ru = self._lang(settings) == "ru"
+        if not down_minutes:
+            return "недоступен" if ru else "is offline"
+        duration = self._fmt_minutes(down_minutes, ru)
+        return f"недоступен уже {duration}" if ru else f"has been offline for {duration}"
 
-    def _msg_offline_proxy(self, srv: Server, settings: AlertSettings, fault: ProxyFault) -> str:
+    def _msg_offline_full(self, srv: Server, settings: AlertSettings, down_minutes: int = 0) -> str:
+        state = self._offline_state(settings, down_minutes)
+        if self._lang(settings) == "ru":
+            return f"Сервер {srv.name} {state} (API и ICMP не отвечают)"
+        return f"Server {srv.name} {state} (API and ICMP unreachable)"
+
+    def _msg_offline_api_only(self, srv: Server, settings: AlertSettings, down_minutes: int = 0) -> str:
+        state = self._offline_state(settings, down_minutes)
+        if self._lang(settings) == "ru":
+            return f"Сервер {srv.name} {state} (API не отвечает, ICMP доступен)"
+        return f"Server {srv.name} {state} (API unreachable, ICMP reachable)"
+
+    def _msg_offline_proxy(
+        self, srv: Server, settings: AlertSettings, fault: ProxyFault, down_minutes: int = 0,
+    ) -> str:
         lang = "ru" if self._lang(settings) == "ru" else "en"
         reason = PROXY_FAULT_REASONS[lang][fault].format(proxy=sanitize_proxy(srv.proxy_url))
+        state = self._offline_state(settings, down_minutes)
         if lang == "ru":
-            return f"Сервер {srv.name} недоступен из-за прокси: {reason}"
-        return f"Server {srv.name} is offline because of its proxy: {reason}"
+            return f"Сервер {srv.name} {state} из-за прокси: {reason}"
+        return f"Server {srv.name} {state} because of its proxy: {reason}"
 
     def _msg_recovery(self, srv: Server, settings: AlertSettings) -> str:
         if self._lang(settings) == "ru":
             return f"Сервер {srv.name} снова онлайн"
         return f"Server {srv.name} is back online"
+
+    def _msg_reserve_link(self, srv: Server, settings: AlertSettings, address: str) -> str:
+        own = url_host(srv.url)
+        if self._lang(settings) == "ru":
+            return (
+                f"Сервер {srv.name}: основной адрес {own} не отвечает, "
+                f"панель держит связь через запасной {address}"
+            )
+        return (
+            f"Server {srv.name}: its address {own} does not answer, "
+            f"the panel reaches it at the reserve address {address}"
+        )
+
+    def _msg_reserve_link_over(self, srv: Server, settings: AlertSettings) -> str:
+        own = url_host(srv.url)
+        if self._lang(settings) == "ru":
+            return f"Сервер {srv.name}: основной адрес {own} снова отвечает, панель вернулась на него"
+        return f"Server {srv.name}: its address {own} answers again, the panel is back on it"
 
     def _msg_critical(self, srv: Server, settings: AlertSettings, label: str, current: float, threshold: float, unit: str) -> str:
         if self._lang(settings) == "ru":
@@ -617,6 +1033,29 @@ class ServerAlerter:
         if self._lang(settings) == "ru":
             return f"Load Average высокий на {srv.name}: {load_avg:.2f} (порог {threshold:.1f}, ядер: {cores})"
         return f"Load Average high on {srv.name}: {load_avg:.2f} (threshold {threshold:.1f}, cores: {cores})"
+
+    def _load_steal_note(self, settings: AlertSettings, steal: Optional[float], own_load: float) -> str:
+        """Приписка к алерту Load Average: часть очереди создал не сервер, а steal."""
+        if steal is None or steal < STEAL_NOTE_MIN_PERCENT:
+            return ""
+        if self._lang(settings) == "ru":
+            return f" — steal {steal:.0f}% забирает хостер, без него около {own_load:.2f}"
+        return f" — {steal:.0f}% steal is taken by the hoster, about {own_load:.2f} without it"
+
+    def _msg_digest(self, settings: AlertSettings, alert_type: str, names: list[str]) -> str:
+        """Сводка вместо сообщения на каждый сервер; подробности по серверам остаются в истории."""
+        lang = "ru" if self._lang(settings) == "ru" else "en"
+        title = ALERT_DIGEST_TITLES[lang].get(alert_type, alert_type)
+        # База отдаёт серверы в произвольном порядке, а по алфавиту ноды одного хостера стоят рядом.
+        # Имя с «<» без экранирования Telegram отверг бы вместе со всей сводкой
+        ordered = sorted(names, key=str.casefold)
+        shown = ", ".join(html.escape(name) for name in ordered[:ALERT_DIGEST_NAMES_SHOWN])
+        hidden = len(names) - ALERT_DIGEST_NAMES_SHOWN
+        if lang == "ru":
+            more = f"\n… ещё {hidden}" if hidden > 0 else ""
+            return f"{title} — серверов: {len(names)}\n{shown}{more}"
+        more = f"\n… and {hidden} more" if hidden > 0 else ""
+        return f"{title} — servers: {len(names)}\n{shown}{more}"
 
     # ------------------------------------------------------------------
     # Anti-DDoS
@@ -725,6 +1164,58 @@ class ServerAlerter:
     def loss_episodes(self) -> dict[str, Episode]:
         return self._loss.episodes
 
+    def _down_server_ids(self, settings: AlertSettings) -> frozenset[int]:
+        """Серверы, о недоступности которых панель сообщила и за которыми следит.
+
+        Пометку was_offline снимает только проверка доступности: у сервера,
+        для которого её выключили, пометка осталась бы навсегда.
+        """
+        if not settings.offline_enabled:
+            return frozenset()
+        unchecked = self._trigger_excluded.get("offline", set())
+        return frozenset(
+            server_id for server_id, state in self._states.items()
+            if state.was_offline and server_id not in unchecked
+        )
+
+    def _loss_outage(
+        self, servers: Sequence[Server], settings: AlertSettings, excluded_ids: set[int],
+        was_down: frozenset[int], now: float,
+    ) -> tuple[frozenset[int], frozenset[str]]:
+        """Серверы, чьи замеры потерь сейчас не в счёт, и IP, о потерях до которых не пишем.
+
+        Про упавший сервер уже сказал алерт о недоступности: потери до него и по
+        его замерам — та же новость второй раз, а после возвращения окна замеров
+        ещё помнят простой. Адрес, переехавший на живую ноду, — уже её.
+        """
+        unsettled = self._outages.update(was_down, self._down_server_ids(settings), now)
+        quiet = unsettled | self._awaiting_offline_verdict(servers, settings, excluded_ids)
+        if not quiet:
+            return unsettled, frozenset()
+        latest = get_latest_metrics()
+        addresses = {
+            address
+            for srv in servers if srv.id in quiet
+            for address in (url_host(srv.url), *public_interface_ipv4(latest.get(srv.id)))
+            if address
+        }
+        return unsettled, frozenset(addresses - get_loss_registry().live_addresses(except_ids=quiet))
+
+    def _awaiting_offline_verdict(
+        self, servers: Sequence[Server], settings: AlertSettings, excluded_ids: set[int],
+    ) -> set[int]:
+        """Ноды, которые замолчали, но проверка доступности о них ещё не высказалась."""
+        if not settings.offline_enabled:
+            return set()
+        registry = get_loss_registry()
+        unchecked = excluded_ids | self._trigger_excluded.get("offline", set())
+        return {
+            srv.id for srv in servers
+            if srv.id not in unchecked
+            and VERDICT_WAIT_FROM_SEC < (registry.silent_for(srv.id) or 0) <= VERDICT_WAIT_UNTIL_SEC
+            and self._server_is_online(srv, settings)
+        }
+
     @staticmethod
     def _loss_policy(settings: AlertSettings) -> LossPolicy:
         return LossPolicy(
@@ -732,57 +1223,47 @@ class ServerAlerter:
             sustained_sec=settings.packet_loss_sustained_seconds or 300,
             calm_sec=settings.packet_loss_calm_seconds or 900,
             reminder_sec=(settings.packet_loss_reminder_hours or 0) * 3600,
+            scope=parse_scope(settings.packet_loss_scope),
+            wide_share_pct=settings.packet_loss_wide_share or WIDE_SHARE_PCT,
         )
 
-    async def _check_packet_loss(self, settings: AlertSettings, excluded_ids: set[int], now: float):
+    async def _check_packet_loss(
+        self, settings: AlertSettings, excluded_ids: set[int], now: float,
+        servers: Sequence[Server] = (), was_down: frozenset[int] = frozenset(),
+    ):
         if not settings.packet_loss_enabled:
             if self._loss.episodes:
                 self._loss.reset()
                 await self._save_loss_episodes()
             return
         registry = get_loss_registry()
-        excluded = excluded_ids | self._trigger_excluded.get("packet_loss", set())
+        unsettled, held_ips = self._loss_outage(servers, settings, excluded_ids, was_down, now)
+        excluded = excluded_ids | self._trigger_excluded.get("packet_loss", set()) | unsettled
         policy = self._loss_policy(settings)
         rules = registry.target_rules()
-        observations = collect_observations(registry.fresh(), excluded, rules)
-        events = self._loss.evaluate(observations, policy, now, total_only_targets(observations, rules))
+        from app.services.backend_quarantine_runner import get_quarantine_runner
+        quarantine = get_quarantine_runner()
+        observations = collect_observations(registry.fresh(), excluded, rules, quarantine.tracker.reserve_pairs())
+        events = self._loss.evaluate(
+            observations, policy, now, total_only_targets(observations, rules),
+            held_targets(observations, held_ips), quarantine.spoken_targets(),
+        )
         await self._save_loss_episodes()
         if events:
             await self._send_loss_digest(settings, events, registry.owners(), policy)
 
     async def _send_loss_digest(self, settings: AlertSettings, events: list[AlertEvent],
                                 owners: dict[str, str], policy: LossPolicy):
+        """В историю идёт всё; в Telegram — что положено уровню сообщений (`format_digest`)."""
         lang = self._lang(settings)
-        notified = False
-        if settings.telegram_bot_token and settings.telegram_chat_id:
-            from app.services.telegram_bot import get_telegram_bot_service
-            service = get_telegram_bot_service()
-            sent = [
-                await service.send_message(settings.telegram_bot_token, settings.telegram_chat_id, text)
-                for text in format_digest(events, owners, policy, lang)
-            ]
-            notified = all(sent)
-
-        entries = [
-            AlertHistory(
-                server_id=record.server_id,
-                server_name=record.server_name,
-                alert_type="packet_loss_recovery" if record.recovered else "packet_loss",
-                severity="info" if record.recovered else "warning",
-                message=record.message,
-                details=json.dumps(record.details, ensure_ascii=False),
-                notified=notified,
+        delivery = await self._send_telegram(settings, format_digest(events, owners, policy, lang))
+        for record in history_records(events, owners, lang):
+            await self._save_history(
+                record.server_id, record.server_name,
+                "packet_loss_recovery" if record.recovered else "packet_loss",
+                "info" if record.recovered else "warning",
+                record.message, record.details, None if record.quiet else delivery,
             )
-            for record in history_records(events, owners, lang)
-        ]
-        if not entries:
-            return
-        try:
-            async with async_session() as db:
-                db.add_all(entries)
-                await db.commit()
-        except Exception as e:
-            logger.error(f"Failed to save packet loss history: {e}")
 
     async def _restore_loss_episodes(self):
         try:
@@ -792,17 +1273,19 @@ class ServerAlerter:
         except Exception as e:
             logger.warning(f"Packet loss episodes restore failed: {e}")
             return
+        # Строка, записанная до появления уровня сообщений, — о начале тогда писали всегда
         self._loss.episodes = {
             row.target: Episode(
                 level=row.level, opened_at=row.opened_at, last_data_at=row.last_data_at,
                 notified_at=row.notified_at, calm_since=row.calm_since, blamed_relay_id=row.blamed_relay_id,
+                announced=row.announced is not False,
             )
             for row in rows
         }
         self._loss.incidents = {
             row.relay_id: RelayIncident(
                 relay_name=row.relay_name, opened_at=row.opened_at,
-                notified_at=row.notified_at, reported=row.reported,
+                notified_at=row.notified_at, reported=row.reported, announced=row.announced is not False,
             )
             for row in incident_rows
         }
@@ -836,6 +1319,57 @@ class ServerAlerter:
             logger.error(f"Failed to save packet loss episodes: {e}")
 
     # ------------------------------------------------------------------
+    # Хост самой панели
+    # ------------------------------------------------------------------
+    async def _check_panel_host(self, settings: AlertSettings, now: float):
+        if not settings.panel_host_enabled:
+            self._panel.reset()
+            return
+        # Сбой чтения хоста не должен срывать проверку серверов после него
+        try:
+            readings = await self._panel_host_readings()
+        except Exception as e:
+            logger.warning(f"Panel host readings failed: {e}")
+            return
+
+        thresholds = {
+            PanelResource.CPU: settings.panel_cpu_threshold or 90.0,
+            PanelResource.RAM: settings.panel_ram_threshold or 90.0,
+            PanelResource.DISK: settings.panel_disk_threshold or 90.0,
+        }
+        sustained = settings.panel_host_sustained_seconds or 300
+        cooldown = settings.alert_cooldown or 1800
+        lang = panel_host_alerts.language(self._lang(settings))
+
+        for reading in readings:
+            threshold = thresholds[reading.resource]
+            policy = ThresholdPolicy(threshold=threshold, sustained_sec=sustained)
+            event = self._panel.evaluate(reading, policy, now, cooldown)
+            if event is None:
+                continue
+            minutes = self._panel.high_minutes(reading.resource, now)
+            message = panel_host_alerts.format_message(reading, event, threshold, minutes, lang)
+            severity = panel_host_alerts.SEVERITY[event]
+            await self._alert_panel(
+                settings, panel_host_alerts.alert_type(reading.resource, event), severity, message,
+                panel_host_alerts.history_details(reading, threshold),
+            )
+
+    async def _panel_host_readings(self) -> list[PanelReading]:
+        async with async_session() as db:
+            load = await load_recent_host_load(db, self._check_interval)
+        disk = await asyncio.to_thread(read_host_disk)
+
+        readings = [PanelReading(PanelResource.DISK, disk.percent, free_bytes=disk.free, total_bytes=disk.total)]
+        # Нет снапшотов — CPU и память пропускаются, их эпизоды ждут данных
+        if load is not None:
+            readings += [
+                PanelReading(PanelResource.CPU, load.cpu_percent),
+                PanelReading(PanelResource.RAM, load.memory_percent, free_bytes=load.memory_available),
+            ]
+        return readings
+
+    # ------------------------------------------------------------------
     # Steal
     # ------------------------------------------------------------------
     async def _check_steal(
@@ -856,24 +1390,27 @@ class ServerAlerter:
             return
 
         threshold = settings.steal_threshold or 20.0
-        policy = StealPolicy(threshold=threshold, sustained_sec=settings.steal_sustained_seconds or 300)
+        policy = ThresholdPolicy(threshold=threshold, sustained_sec=settings.steal_sustained_seconds or 300)
         event = watch.evaluate(steal, now, policy)
+        if event is None:
+            return
+        alert_type = STEAL_ALERT_TYPES[event]
         details = {"steal": round(steal, 1), "cpu": round(cpu, 1), "threshold": threshold}
 
-        if event is StealEvent.HIGH:
-            if not self._cooldown_ok(state, event.value, now, settings.alert_cooldown or 1800):
+        if event is ThresholdEvent.HIGH:
+            if not self._cooldown_ok(state, alert_type, now, settings.alert_cooldown or 1800):
                 return
-            state.last_alert[event.value] = now
+            state.last_alert[alert_type] = now
             watch.alerted = True
             minutes = max(1, round(watch.high_for(now) / 60))
             await self._send_and_save(
-                srv, settings, event.value, "warning",
+                srv, settings, alert_type, "warning",
                 self._msg_steal_high(srv, settings, steal, threshold, minutes, max(cpu - steal, 0.0)),
                 details,
             )
-        elif event is StealEvent.RECOVERED:
+        else:
             await self._send_and_save(
-                srv, settings, event.value, "info",
+                srv, settings, alert_type, "info",
                 self._msg_steal_recovered(srv, settings, steal, threshold),
                 details,
             )
@@ -888,26 +1425,34 @@ class ServerAlerter:
         settings: AlertSettings,
         now: float,
         metrics: dict,
+        steal: Optional[float],
     ):
         cpu = metrics.get("cpu", {})
         cores = cpu.get("cores_logical", 1)
         load_avg_1 = cpu.get("load_avg_1", 0)
+        # С порогом сравнивается своя очередь сервера: ту, что создал steal,
+        # сервер не разгрузит, и сообщает о ней триггер steal
+        own_load = load_without_steal(load_avg_1, steal)
 
         offset = settings.load_avg_threshold_offset if settings.load_avg_threshold_offset is not None else 1.0
         threshold = cores + offset
         required_checks = settings.load_avg_sustained_checks or 3
         cooldown = settings.alert_cooldown or 1800
 
-        if load_avg_1 > threshold:
+        if own_load > threshold:
             state.load_avg_fail_count += 1
             if state.load_avg_fail_count >= required_checks:
                 if self._cooldown_ok(state, "load_avg_high", now, cooldown):
                     state.last_alert["load_avg_high"] = now
                     state.load_avg_fail_count = 0
+                    details = {"load_avg_1": round(load_avg_1, 2), "threshold": round(threshold, 2), "cores": cores}
+                    if steal is not None:
+                        details |= {"steal": round(steal, 1), "load_without_steal": round(own_load, 2)}
                     await self._send_and_save(
                         srv, settings, "load_avg_high", "warning",
-                        self._msg_load_avg(srv, settings, load_avg_1, threshold, cores),
-                        {"load_avg_1": round(load_avg_1, 2), "threshold": round(threshold, 2), "cores": cores},
+                        self._msg_load_avg(srv, settings, load_avg_1, threshold, cores)
+                        + self._load_steal_note(settings, steal, own_load),
+                        details,
                     )
         else:
             state.load_avg_fail_count = 0
@@ -922,38 +1467,11 @@ class ServerAlerter:
         settings: AlertSettings,
         is_online: bool,
         now: float,
+        probe: Optional[tuple[bool, bool | None]] = None,
     ):
         cooldown = settings.alert_cooldown or 1800
 
-        if not is_online:
-            if not state.was_offline:
-                logger.info(f"Server {srv.name} appears offline, starting active probe")
-                is_dead, icmp_reachable = await self._active_probe_sequence(srv)
-
-                if not is_dead:
-                    logger.info(f"Server {srv.name} responded during probe, not offline")
-                    return
-
-                state.was_offline = True
-
-                if self._cooldown_ok(state, "offline", now, cooldown):
-                    state.last_alert["offline"] = now
-                    details = {"icmp_reachable": icmp_reachable}
-
-                    proxy_fault = None
-                    if srv.proxy_url:
-                        proxy_fault = await find_proxy_fault(srv.proxy_url, PROXY_CHECK_TIMEOUT)
-
-                    if proxy_fault:
-                        message = self._msg_offline_proxy(srv, settings, proxy_fault)
-                        details["proxy_fault"] = proxy_fault.value
-                    elif icmp_reachable:
-                        message = self._msg_offline_api_only(srv, settings)
-                    else:
-                        message = self._msg_offline_full(srv, settings)
-
-                    await self._send_and_save(srv, settings, "offline", "critical", message, details)
-        else:
+        if is_online:
             if state.was_offline and settings.offline_recovery_notify:
                 if self._cooldown_ok(state, "recovery", now, cooldown):
                     state.last_alert["recovery"] = now
@@ -963,7 +1481,96 @@ class ServerAlerter:
                         {},
                     )
             state.was_offline = False
+            state.offline_unannounced = False
             state.alert_start.pop("offline", None)
+            return
+
+        if self._panel_isolated:
+            return
+
+        just_went_down = not state.was_offline
+        if just_went_down:
+            if probe is None:
+                logger.info(f"Server {srv.name} appears offline, starting active probe")
+                probe = await self._active_probe_sequence(srv)
+            is_dead, icmp_reachable = probe
+
+            if not is_dead:
+                logger.info(f"Server {srv.name} responded during probe, not offline")
+                return
+
+            state.was_offline = True
+            state.offline_unannounced = not self._outage_already_announced(srv, state)
+            state.offline_icmp_reachable = icmp_reachable
+            if not state.offline_unannounced:
+                logger.info(f"Server {srv.name} went offline before the panel restart, already reported")
+
+        # Кулдаун глушит повторное падение, но не всю аварию: лежащая дольше него
+        # нода обязана дать алерт, иначе о ней не узнают вовсе
+        if not state.offline_unannounced or not self._cooldown_ok(state, "offline", now, cooldown):
+            return
+        state.offline_unannounced = False
+        state.last_alert["offline"] = now
+
+        down_minutes = 0 if just_went_down else self._silent_minutes(srv)
+        details = {"icmp_reachable": state.offline_icmp_reachable}
+        proxy_fault = await self._proxy_fault(srv.proxy_url) if srv.proxy_url else None
+
+        if proxy_fault:
+            message = self._msg_offline_proxy(srv, settings, proxy_fault, down_minutes)
+            details["proxy_fault"] = proxy_fault.value
+        elif state.offline_icmp_reachable:
+            message = self._msg_offline_api_only(srv, settings, down_minutes)
+        else:
+            message = self._msg_offline_full(srv, settings, down_minutes)
+
+        await self._send_and_save(srv, settings, "offline", "critical", message, details)
+
+    async def _check_reserve_link(
+        self, srv: Server, state: ServerAlertState, settings: AlertSettings, is_online: bool, now: float,
+    ) -> None:
+        """Связь с сервером идёт через запасной адрес: сообщить, что основной молчит,
+        и что он ожил — когда панель на него вернётся."""
+        links = get_node_links()
+        link = links.state_of(srv.id)
+        if link is not None:
+            if state.reserve_link_alerted or not is_online:
+                return
+            if not self._cooldown_ok(state, RESERVE_LINK_ALERT, now, settings.alert_cooldown or 1800):
+                return
+            state.reserve_link_alerted = True
+            state.last_alert[RESERVE_LINK_ALERT] = now
+            await self._send_and_save(
+                srv, settings, RESERVE_LINK_ALERT, "warning",
+                self._msg_reserve_link(srv, settings, link.address),
+                {"address": link.address},
+            )
+            return
+
+        if not state.reserve_link_alerted:
+            return
+        if not is_online or not links.enabled:
+            # Сервер замолчал целиком — дальше о нём говорит алерт «недоступен»;
+            # запасные адреса выключили — сообщать о них больше нечего
+            state.reserve_link_alerted = False
+            return
+        # Связи нет и тогда, когда сервер упал целиком, и сразу после перезапуска
+        # панели, пока она ищет запасной адрес заново. Основной адрес ожил, только
+        # если опрос дошёл до ноды именно по нему
+        if not links.on_primary(srv.id):
+            return
+        state.reserve_link_alerted = False
+        if settings.offline_recovery_notify:
+            await self._send_and_save(
+                srv, settings, RESERVE_LINK_OVER_ALERT, "info",
+                self._msg_reserve_link_over(srv, settings),
+                {},
+            )
+
+    async def _proxy_fault(self, proxy_url: str) -> ProxyFault | None:
+        if proxy_url not in self._proxy_faults:
+            self._proxy_faults[proxy_url] = await find_proxy_fault(proxy_url, PROXY_CHECK_TIMEOUT)
+        return self._proxy_faults[proxy_url]
 
     # ------------------------------------------------------------------
     # Resource check (CPU / RAM) with critical threshold + spike
@@ -1159,18 +1766,38 @@ class ServerAlerter:
     # Metric extraction from cached JSON
     # ------------------------------------------------------------------
     @staticmethod
+    def _silent_seconds(srv: Server) -> float:
+        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        return (now_utc - srv.last_seen.replace(tzinfo=None)).total_seconds()
+
+    @staticmethod
+    def _silent_minutes(srv: Server) -> int:
+        """0 — панель эту ноду ещё ни разу не видела, срок назвать не из чего."""
+        if not srv.last_seen:
+            return 0
+        return max(1, round(ServerAlerter._silent_seconds(srv) / 60))
+
+    @staticmethod
+    def _outage_already_announced(srv: Server, state: ServerAlertState) -> bool:
+        """Об этой аварии писали до рестарта панели: после алерта нода на связь не выходила.
+
+        Молчащая дольше, чем хранится история, — тоже: её алерт оттуда уже вычищен.
+        """
+        announced_at = state.offline_announced_at
+        if not srv.last_seen:
+            return announced_at is not None
+        if announced_at is not None and announced_at > srv.last_seen.replace(tzinfo=None):
+            return True
+        return ServerAlerter._silent_seconds(srv) > timedelta(days=ALERT_HISTORY_RETENTION_DAYS).total_seconds()
+
+    @staticmethod
     def _server_is_online(srv: Server, settings: AlertSettings) -> bool:
         if not srv.last_seen:
             return False
         try:
-            last_seen = srv.last_seen
-            if last_seen.tzinfo is not None:
-                last_seen = last_seen.replace(tzinfo=None)
-            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             interval = settings.check_interval or 60
             threshold = max(1, settings.offline_fail_threshold or 3)
-            max_gap = timedelta(seconds=interval * threshold + 30)
-            return (now_utc - last_seen) < max_gap
+            return ServerAlerter._silent_seconds(srv) < interval * threshold + 30
         except Exception:
             return False
 
@@ -1287,30 +1914,118 @@ class ServerAlerter:
         message: str,
         details: dict,
     ):
-        notified = False
-        if settings.telegram_bot_token and settings.telegram_chat_id:
-            severity_map = {"critical": "\U0001f534", "warning": "\U0001f7e1", "info": "\U0001f7e2"}
-            emoji = severity_map.get(severity, "\u2139\ufe0f")
-            header = self._msg_header(settings)
-            text = f"{emoji} <b>{header}</b>\n\n{message}"
-            from app.services.telegram_bot import get_telegram_bot_service
-            notified = await get_telegram_bot_service().send_message(
-                settings.telegram_bot_token, settings.telegram_chat_id, text,
+        """Алерт уходит не сразу, а в конце обхода: только там видно, сколько
+        серверов подняли такой же (см. _deliver_due_alerts)."""
+        self._due.append(DueAlert(settings, srv.id, srv.name, alert_type, severity, message, details))
+
+    async def _deliver_due_alerts(self) -> None:
+        """Отправить и записать в историю всё, что набрал обход.
+
+        Алерт, который разом подняли больше ALERT_DIGEST_THRESHOLD серверов, уходит
+        одной сводкой на месте первого из них. В историю каждый пишется своей
+        строкой и со своим текстом — как при отправке по одному.
+        """
+        names_by_type: dict[str, list[str]] = {}
+        for alert in self._due:
+            names_by_type.setdefault(alert.alert_type, []).append(alert.server_name)
+        digests: dict[str, Optional[TelegramDelivery]] = {}
+
+        # Алерт покидает очередь до своей отправки: сбой на нём не теряет
+        # остальные — они уйдут следующим обходом
+        while self._due:
+            alert = self._due.popleft()
+            header = self._msg_header(alert.settings)
+            names = names_by_type[alert.alert_type]
+            if len(names) <= ALERT_DIGEST_THRESHOLD:
+                delivery = await self._notify(alert.settings, alert.severity, alert.message, header)
+            else:
+                if alert.alert_type not in digests:
+                    digest = self._msg_digest(alert.settings, alert.alert_type, names)
+                    digests[alert.alert_type] = await self._notify(
+                        alert.settings, alert.severity, digest, header,
+                    )
+                delivery = digests[alert.alert_type]
+            await self._save_history(
+                alert.server_id, alert.server_name, alert.alert_type,
+                alert.severity, alert.message, alert.details, delivery,
             )
 
+    @staticmethod
+    async def _notify(
+        settings: AlertSettings, severity: str, message: str, header: str,
+    ) -> Optional[TelegramDelivery]:
+        severity_map = {"critical": "\U0001f534", "warning": "\U0001f7e1", "info": "\U0001f7e2"}
+        emoji = severity_map.get(severity, "\u2139\ufe0f")
+        return await ServerAlerter._send_telegram(settings, [f"{emoji} <b>{header}</b>\n\n{message}"])
+
+    @staticmethod
+    async def _send_telegram(settings: AlertSettings, texts: list[str]) -> Optional[TelegramDelivery]:
+        """Отправить сообщения одного события; None — Telegram не настроен.
+
+        Что не ушло из-за сети или сбоя Telegram, сервис доставит позже сам —
+        строки истории события узнают об этом через `_mark_delivered`."""
+        if not (settings.telegram_bot_token and settings.telegram_chat_id):
+            return None
+        from app.services.telegram_bot import get_telegram_bot_service
+        service = get_telegram_bot_service()
+        delivery = TelegramDelivery(list(texts))
+        for text in texts:
+            delivered = await service.send_message(
+                settings.telegram_bot_token, settings.telegram_chat_id, text,
+                retry_later=True, on_delivered=partial(ServerAlerter._mark_delivered, delivery, text),
+            )
+            if delivered:
+                delivery.undelivered.remove(text)
+        return delivery
+
+    @staticmethod
+    async def _mark_delivered(delivery: TelegramDelivery, text: str) -> None:
+        delivery.undelivered.remove(text)
+        if delivery.done:
+            await ServerAlerter._set_notified(delivery.row_ids)
+
+    @staticmethod
+    async def _set_notified(row_ids: list[int]) -> None:
+        if not row_ids:
+            return
+        async with async_session() as db:
+            await db.execute(update(AlertHistory).where(AlertHistory.id.in_(row_ids)).values(notified=True))
+            await db.commit()
+
+    @staticmethod
+    async def _save_history(
+        server_id: Optional[int],
+        server_name: str,
+        alert_type: str,
+        severity: str,
+        message: str,
+        details: dict,
+        delivery: Optional[TelegramDelivery],
+    ):
+        waits_for_telegram = delivery is not None and not delivery.done
+        if waits_for_telegram and delivery.row_ids:
+            details = {**details, TELEGRAM_TEXTS_ROW_KEY: delivery.row_ids[0]}
+        elif waits_for_telegram:
+            details = {**details, TELEGRAM_TEXTS_KEY: list(delivery.undelivered)}
+        row = AlertHistory(
+            server_id=server_id,
+            server_name=server_name,
+            alert_type=alert_type,
+            severity=severity,
+            message=message,
+            details=json.dumps(details, ensure_ascii=False),
+            notified=delivery is not None and delivery.done,
+        )
         try:
             async with async_session() as db:
-                entry = AlertHistory(
-                    server_id=srv.id,
-                    server_name=srv.name,
-                    alert_type=alert_type,
-                    severity=severity,
-                    message=message,
-                    details=json.dumps(details, ensure_ascii=False),
-                    notified=notified,
-                )
-                db.add(entry)
+                db.add(row)
                 await db.commit()
+            if not waits_for_telegram:
+                return
+            delivery.row_ids.append(row.id)
+            # Сообщение могло дойти, пока строка писалась в базу
+            if delivery.done:
+                await ServerAlerter._set_notified([row.id])
         except Exception as e:
             logger.error(f"Failed to save alert history: {e}")
 

@@ -50,7 +50,15 @@ class RuntimeWeightsTestCase(unittest.TestCase):
             self.commands.append(command)
             return self.responses.get(command, "\n")
 
-        self.rw = RuntimeWeights(run_command, lambda: self.proxies, lambda: self.worker, clock=self.clock)
+        self.config = ""
+        self.config_reads = 0
+
+        def read_config() -> str:
+            self.config_reads += 1
+            return self.config
+
+        self.rw = RuntimeWeights(run_command, lambda: self.proxies, lambda: self.worker, clock=self.clock,
+                                 read_config=read_config)
 
 
 class ApplyTests(RuntimeWeightsTestCase):
@@ -111,6 +119,63 @@ class ApplyTests(RuntimeWeightsTestCase):
             {"name": "bk", "status": "UP", "weight": 100, "backup": True},
         ]}]
         self.assertEqual(self.rw.apply([WeightItem(BACKEND, "srv1", 0)], 180).guarded_backends, [BACKEND])
+
+
+RESERVE_ROW = "srv1_rsv_10.0.0.113"
+
+
+class ReserveRowTests(RuntimeWeightsTestCase):
+    def test_weight_is_repeated_on_the_reserve_row(self):
+        self.proxies[:] = proxy(("srv1", "UP", 100), (RESERVE_ROW, "UP", 100), ("srv2", "UP", 100))
+        self.rw.apply([WeightItem(BACKEND, "srv1", 30)], 180)
+        self.assertEqual(self.commands, [f"set server {BACKEND}/srv1 weight 30",
+                                         f"set server {BACKEND}/{RESERVE_ROW} weight 30"])
+
+    def test_expiry_restores_the_reserve_row_too(self):
+        self.proxies[:] = proxy(("srv1", "UP", 30), (RESERVE_ROW, "UP", 30))
+        self.rw.apply([WeightItem(BACKEND, "srv1", 30)], 10)
+        self.clock.now += 11
+        self.assertEqual(self.rw.expire_due(), [(BACKEND, "srv1")])
+        self.assertIn(f"set server {BACKEND}/{RESERVE_ROW} weight 100%", self.commands)
+
+    def test_rule_without_reserve_rows_gets_the_same_commands_as_before(self):
+        self.proxies[:] = proxy(("srv1", "UP", 100), ("srv2", "UP", 100))
+        self.rw.apply([WeightItem(BACKEND, "srv1", 30)], 180)
+        self.assertEqual(self.commands, [f"set server {BACKEND}/srv1 weight 30"])
+        self.assertEqual(self.config_reads, 0)
+
+    def test_server_of_the_config_named_like_a_reserve_row_gets_no_mirrored_weight(self):
+        self.config = f"backend {BACKEND}\n    server srv1 10.0.0.1:443\n    server {RESERVE_ROW} 10.0.0.9:443\n"
+        self.proxies[:] = proxy(("srv1", "UP", 30), (RESERVE_ROW, "UP", 100))
+        self.rw.apply([WeightItem(BACKEND, "srv1", 30)], 10)
+        self.clock.now += 11
+        self.rw.expire_due()
+        self.assertEqual(self.commands, [f"set server {BACKEND}/srv1 weight 30", f"set server {BACKEND}/srv1 weight 100%"])
+
+    def test_reserve_row_of_another_server_is_left_alone(self):
+        self.proxies[:] = proxy(("srv1", "UP", 100), ("srv2_rsv_10.0.0.113", "UP", 100))
+        self.rw.apply([WeightItem(BACKEND, "srv1", 30)], 180)
+        self.assertEqual(self.commands, [f"set server {BACKEND}/srv1 weight 30"])
+
+    def test_failed_mirror_keeps_the_main_result_and_gets_no_lease(self):
+        self.proxies[:] = proxy(("srv1", "UP", 100), (RESERVE_ROW, "UP", 100))
+        self.responses[f"set server {BACKEND}/{RESERVE_ROW} weight 30"] = "No such server.\n"
+        result = self.rw.apply([WeightItem(BACKEND, "srv1", 30)], 10)
+        self.assertEqual([(r.server, r.ok) for r in result.results], [("srv1", True)])
+        self.clock.now += 11
+        self.assertEqual(self.rw.expire_due(), [(BACKEND, "srv1")])
+
+    def test_failed_mirror_restore_does_not_keep_the_main_lease(self):
+        self.proxies[:] = proxy(("srv1", "UP", 30), (RESERVE_ROW, "UP", 30))
+        self.rw.apply([WeightItem(BACKEND, "srv1", 30)], 10)
+        self.responses[f"set server {BACKEND}/{RESERVE_ROW} weight 100%"] = "No such server.\n"
+        self.clock.now += 11
+        self.assertEqual(self.rw.expire_due(), [(BACKEND, "srv1")])
+
+    def test_guard_counts_the_reserve_row_with_the_mirrored_weight(self):
+        self.proxies[:] = proxy(("srv1", "UP", 100), (RESERVE_ROW, "UP", 100))
+        result = self.rw.apply([WeightItem(BACKEND, "srv1", 0)], 180)
+        self.assertEqual(result.guarded_backends, [BACKEND])
 
 
 class LeaseTests(RuntimeWeightsTestCase):
@@ -264,6 +329,21 @@ class ManagerRuntimeCommandTests(unittest.TestCase):
         with mock.patch.object(HAProxyManager, "_query_stats_socket", return_value=SHOW_STAT):
             [proxy] = manager.read_live_proxies()
         self.assertEqual([(s["name"], s["status"], s["weight"]) for s in proxy["servers"]], [("srv1", "UP", 6)])
+
+    def test_read_live_proxies_refuses_an_answer_without_stat_header(self):
+        # Пустой или оборванный ответ не должен читаться как «серверов нет»:
+        # по такому срезу нода сочла бы отключённые серверы удалёнными из конфига
+        manager = self.manager("global\n    stats socket /run/haproxy.sock level admin\n")
+        for reply in ("", "\n", "Unknown command.\n"):
+            with self.subTest(reply=reply):
+                with mock.patch.object(HAProxyManager, "_query_stats_socket", return_value=reply):
+                    with self.assertRaises(StatsSocketUnavailableError):
+                        manager.read_live_proxies()
+
+    def test_read_live_proxies_accepts_a_config_without_proxies(self):
+        manager = self.manager("global\n    stats socket /run/haproxy.sock level admin\n")
+        with mock.patch.object(HAProxyManager, "_query_stats_socket", return_value="# pxname,svname,status,\n"):
+            self.assertEqual(manager.read_live_proxies(), [])
 
     def test_worker_pid_from_show_info(self):
         manager = self.manager("global\n    stats socket /run/haproxy.sock level admin\n")

@@ -4,6 +4,9 @@ import { toast } from 'sonner'
 import { AlertTriangle, Loader2, Save } from 'lucide-react'
 import { haproxyProfilesApi, proxyApi, type HAProxyServerStatus } from '../../api/client'
 import { Checkbox } from '../ui/Checkbox'
+import { CopyableIp } from '../ui/CopyableIp'
+import { Tooltip } from '../ui/Tooltip'
+import { formatMoment, isAnswerCopyMissing } from '../servers/SavedAnswerNote'
 
 interface NodeAddress {
   address: string
@@ -40,13 +43,15 @@ export default function ServerAddressesEditor({ profileId, server, onSaved }: {
   server: HAProxyServerStatus
   onSaved: () => void
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const [nodeAddresses, setNodeAddresses] = useState<NodeAddressesState>({ status: 'idle' })
   const [listen, setListen] = useState(() => new Set(server.listen_ips))
   const [source, setSource] = useState(() => new Set(server.source_ips))
   const [saving, setSaving] = useState(false)
+  // Сервер офлайн: панель отдаёт адреса, которые запомнила, с моментом, когда их получила
+  const [savedAt, setSavedAt] = useState<string | null>(null)
 
-  const canLoad = server.addresses_supported && server.online
+  const canLoad = server.addresses_supported
   const unsupportedText = t('haproxy_configs.addresses_unsupported', { version: server.addresses_min_node_version })
 
   useEffect(() => {
@@ -69,11 +74,15 @@ export default function ServerAddressesEditor({ profileId, server, onSaved }: {
           }
         }
         setNodeAddresses({ status: 'ready', addresses: [...found.values()] })
+        setSavedAt(res.data.saved_at ?? null)
       })
       .catch((err: any) => {
-        if (!cancelled) {
-          setNodeAddresses({ status: 'error', message: err?.response?.data?.detail || t('haproxy_configs.addresses_load_error') })
-        }
+        if (cancelled) return
+        setSavedAt(null)
+        const message = isAnswerCopyMissing(err)
+          ? t('haproxy_configs.addresses_offline')
+          : err?.response?.data?.detail || t('haproxy_configs.addresses_load_error')
+        setNodeAddresses({ status: 'error', message })
       })
     return () => { cancelled = true }
   }, [canLoad, server.server_id, unsupportedText, t])
@@ -90,12 +99,13 @@ export default function ServerAddressesEditor({ profileId, server, onSaved }: {
 
   const notice = !server.addresses_supported
     ? unsupportedText
-    : !server.online
-      ? t('haproxy_configs.addresses_offline')
-      : nodeAddresses.status === 'error'
-        ? nodeAddresses.message
-        : nodeAddresses.status === 'ready' && nodeRows.length === 0
-          ? t('haproxy_configs.addresses_no_ipv4')
+    : nodeAddresses.status === 'error'
+      ? nodeAddresses.message
+      : nodeAddresses.status === 'ready' && nodeRows.length === 0
+        ? t('haproxy_configs.addresses_no_ipv4')
+        : savedAt
+          // Правку адресов офлайн-серверу панель ставит в очередь — об этом и пометка
+          ? `${t('node_silent.title')}. ${t('node_silent.saved_queued', { time: formatMoment(savedAt, i18n.language) })}`
           : null
 
   const dirty = !sameAddresses(listen, server.listen_ips) || !sameAddresses(source, server.source_ips)
@@ -151,6 +161,13 @@ export default function ServerAddressesEditor({ profileId, server, onSaved }: {
               <div key={row.address} className="grid grid-cols-[1fr_4.5rem_4.5rem] gap-x-2 items-center px-3 py-2">
                 <span className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                   <span className={`font-mono text-sm ${row.missing ? 'text-dark-500 line-through' : 'text-dark-100'}`}>{row.address}</span>
+                  {server.public_addresses[row.address] && (
+                    <Tooltip label={t('server_details.network_public_address_hint')} maxWidth={320}>
+                      <span className="font-mono text-sm text-dark-300">
+                        (<CopyableIp value={server.public_addresses[row.address]} />)
+                      </span>
+                    </Tooltip>
+                  )}
                   {row.iface && <span className="text-xs text-dark-500">{row.iface}</span>}
                   {row.primary && (
                     <span className="text-2xs px-1.5 py-0.5 rounded bg-dark-700/60 text-dark-300">{t('haproxy_configs.addresses_primary')}</span>

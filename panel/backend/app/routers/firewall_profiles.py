@@ -14,13 +14,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import verify_auth
 from app.database import async_session_maker, get_db
 from app.models import FirewallProfile, FirewallSyncLog, Server
+from app.routers.rollouts import profile_rollout_state, start_profile_rollout
 from app.services.firewall_profile_sync import compute_rules_hash, sync_profile_to_servers
 from app.services.firewall_proxy_guard import NODE_API_DEFAULT_PORT
 from app.services.net_utils import PanelIpSource, panel_ip_info
+from app.services.profile_rollouts import NO_PROGRESS, RolloutProgress
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/firewall-profiles", tags=["firewall-profiles"])
+
+ROLLOUT_KIND = "firewall"
 
 
 # ==================== Schemas ====================
@@ -58,6 +62,7 @@ class ProfileUpdate(BaseModel):
     rules: Optional[list[FirewallRuleData]] = None
     default_incoming: Optional[DefaultPolicy] = None
     default_outgoing: Optional[DefaultPolicy] = None
+    force_apply: Optional[bool] = None
 
 
 class ReorderRequest(BaseModel):
@@ -274,6 +279,7 @@ def _profile_to_dict(
         "rules": rules,
         "default_incoming": profile.default_incoming,
         "default_outgoing": profile.default_outgoing,
+        "force_apply": bool(profile.force_apply),
         "position": profile.position,
         "linked_servers_count": linked,
         "synced_servers_count": synced,
@@ -303,24 +309,27 @@ async def _mark_servers_pending(profile: FirewallProfile, db: AsyncSession) -> N
     )
 
 
-async def _bg_sync_profile(
+async def _roll_out_profile(
     profile_id: int,
-    force: bool = False,
     server_ids: list[int] | None = None,
-):
+    progress: RolloutProgress = NO_PROGRESS,
+) -> None:
+    """Раскатка в собственной сессии БД: сессия запроса, запустившего её, к этому
+    времени уже закрыта."""
+    async with async_session_maker() as db:
+        profile = await db.get(FirewallProfile, profile_id)
+        if profile:
+            await sync_profile_to_servers(profile, db, server_ids=server_ids, progress=progress)
+
+
+async def _bg_sync_profile(profile_id: int, server_ids: list[int] | None = None):
     """Фоновая синхронизация профиля. Без server_ids — на все привязанные серверы,
     с ними — только на указанные (привязка одного сервера не трогает остальные:
     apply на ноде идёт через `ufw --force reset`, то есть не бесплатен)."""
-    async with async_session_maker() as db:
-        try:
-            result = await db.execute(
-                select(FirewallProfile).where(FirewallProfile.id == profile_id)
-            )
-            profile = result.scalar_one_or_none()
-            if profile:
-                await sync_profile_to_servers(profile, db, server_ids=server_ids, force=force)
-        except Exception as e:
-            logger.error("Background firewall sync failed for profile %s: %s", profile_id, e)
+    try:
+        await _roll_out_profile(profile_id, server_ids)
+    except Exception as e:
+        logger.error("Background firewall sync failed for profile %s: %s", profile_id, e)
 
 
 # ==================== Available servers (до /{profile_id}) ====================
@@ -499,6 +508,9 @@ async def update_profile(
     if data.rules is not None:
         profile.rules_json = json.dumps([r.model_dump() for r in data.rules])
         rules_changed = True
+    # Правил не меняет, раскатку не запускает: `ufw reset` на нодах ради галочки не нужен
+    if data.force_apply is not None:
+        profile.force_apply = data.force_apply
 
     if rules_changed:
         await _mark_servers_pending(profile, db)
@@ -519,7 +531,7 @@ async def clone_profile(
     db: AsyncSession = Depends(get_db),
     _=Depends(verify_auth),
 ):
-    """Скопировать профиль: правила и политики идентичны, имя новое."""
+    """Скопировать профиль: правила, политики и «Принудительно» идентичны, имя новое."""
     source = await _get_profile(profile_id, db)
 
     base_name = (data.name or "").strip() or f"{source.name} (копия)"
@@ -545,6 +557,7 @@ async def clone_profile(
         rules_json=source.rules_json,
         default_incoming=source.default_incoming,
         default_outgoing=source.default_outgoing,
+        force_apply=bool(source.force_apply),
         position=position,
     )
     db.add(clone)
@@ -844,43 +857,37 @@ async def unlink_server(profile_id: int, server_id: int, db: AsyncSession = Depe
 
 # ==================== Sync ====================
 
-@router.post("/{profile_id}/sync")
+@router.post("/{profile_id}/sync", status_code=202)
 async def sync_all(
     profile_id: int,
-    force: bool = False,
     data: Optional[SyncRequest] = None,
     db: AsyncSession = Depends(get_db),
     _=Depends(verify_auth),
 ):
-    """Без тела — синхронизация всех привязанных серверов, с server_ids — только выбранных."""
-    profile = await _get_profile(profile_id, db)
+    """Запускает раскатку фоновым заданием и сразу отдаёт его состояние; ход — GET того же пути.
+    Без тела — все привязанные серверы, с server_ids — только выбранные."""
+    await _get_profile(profile_id, db)
     server_ids = data.server_ids if data and data.server_ids else None
-    results = await sync_profile_to_servers(profile, db, server_ids=server_ids, force=force)
-    return {
-        "results": [
-            {
-                "server_id": r.server_id,
-                "server_name": r.server_name,
-                "success": r.success,
-                "message": r.message,
-                "rolled_back": r.rolled_back,
-                "queued": r.queued,
-            }
-            for r in results
-        ]
-    }
+    return start_profile_rollout(
+        ROLLOUT_KIND, profile_id,
+        lambda progress: _roll_out_profile(profile_id, server_ids, progress),
+    )
+
+
+@router.get("/{profile_id}/sync")
+async def sync_state(profile_id: int, _=Depends(verify_auth)):
+    return profile_rollout_state(ROLLOUT_KIND, profile_id)
 
 
 @router.post("/{profile_id}/sync/{server_id}")
 async def sync_one(
     profile_id: int,
     server_id: int,
-    force: bool = False,
     db: AsyncSession = Depends(get_db),
     _=Depends(verify_auth),
 ):
     profile = await _get_profile(profile_id, db)
-    results = await sync_profile_to_servers(profile, db, server_ids=[server_id], force=force)
+    results = await sync_profile_to_servers(profile, db, server_ids=[server_id])
     if not results:
         raise HTTPException(404, "Server not linked to this profile or inactive")
     r = results[0]

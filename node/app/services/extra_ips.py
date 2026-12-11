@@ -30,13 +30,16 @@ netplan стоит сети после ребута. Правила живут �
 Карту, которую облако подключило к ВМ позже (порт в другой сети), никакой
 конфиг не описывает, и она опущена. Её поднимают первые же адреса панели в той
 же транзакции, после загрузки — `mon-extra-ips.service` по `links.list`, а
-транзакция, снявшая с неё последний адрес, опускает её обратно.
+транзакция, снявшая с неё последний адрес, опускает её обратно. После полного
+выключения облако собирает ВМ заново, и такая карта возвращается под другим
+именем (`enp6s0` → `enp2s0`); скрипт помнит MAC карт из списков (`nics.list`),
+находит по нему пропавшую карту и переписывает списки на новое имя.
 
 Состояние — строчные файлы в `/opt/monitoring/network/` (каталог примонтирован
 в контейнер только на чтение, пишет их скрипт): `managed.list` (наши адреса),
 `suppressed.list` (снятые адреса хостера), `routes.list` (шлюзы наших адресов),
-`links.list` (карты, поднятые панелью), `transaction.env` (текущая транзакция),
-`history.log`, `backups/<tx>/`.
+`links.list` (карты, поднятые панелью), `nics.list` (MAC карт из списков),
+`transaction.env` (текущая транзакция), `history.log`, `backups/<tx>/`.
 """
 
 import asyncio
@@ -1117,8 +1120,12 @@ class ExtraIpManager:
         адреса из suppressed.list. networkd при переконфигурации линка сносит
         чужие маршруты и возвращает адреса из конфига хостера, `ip rule flush` —
         правила; без этого адрес со своим шлюзом тихо отвечал бы через основной,
-        а снятый адрес хостера вернулся бы."""
-        if not self.read_routes() and not self.read_suppressed():
+        а снятый адрес хостера вернулся бы.
+
+        Идёт при любом непустом списке, а не только со шлюзами: этот же вызов
+        довозит на хост обновлённый скрипт и запоминает MAC карт — без него
+        карта, сменившая имя при холодном старте, осталась бы опущенной."""
+        if not (self.read_routes() or self.read_suppressed() or self.read_links() or self.read_managed()):
             return
         await self.ensure_installed()
         result = await self._run("sync-runtime")
@@ -1130,6 +1137,8 @@ class ExtraIpManager:
         values = parse_key_values(result.stdout)
         if values.get("ROUTES_CHANGED", "0") != "0":
             logger.warning("extra ips: restored %s gateway rules/routes that went missing", values["ROUTES_CHANGED"])
+        if values.get("NICS_RENAMED", "0") != "0":
+            logger.warning("extra ips: %s NICs came back under another name, their addresses were moved", values["NICS_RENAMED"])
         if values.get("ADDRS_DROPPED", "0") != "0":
             logger.warning("extra ips: dropped %s removed hoster addresses that came back", values["ADDRS_DROPPED"])
 

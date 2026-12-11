@@ -12,7 +12,9 @@ Collection flow:
 import asyncio
 import json
 import logging
+import math
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -27,8 +29,8 @@ from app.services.asn_lookup import lookup_ips_cached, group_ips_by_asn, effecti
 from app.services import ip_anomaly_state
 from app.services.known_clients import build_ua_pattern
 from app.services.remnawave_geo_ingest import (
-    DEFAULT_IP_HISTORY_DAYS, SnapshotEntry, cleanup_geo, fleet_ip_names, ingest_cycle, merge_node_results,
-    mark_cycle, parse_remnawave_time,
+    DEFAULT_IP_HISTORY_DAYS, NodeAnswer, SnapshotEntry, cleanup_geo, fleet_ip_names, ingest_cycle,
+    merge_node_results, mark_cycle, parse_remnawave_time,
 )
 
 logger = logging.getLogger(__name__)
@@ -36,9 +38,30 @@ logger = logging.getLogger(__name__)
 UPSERT_BATCH_SIZE = 500
 USER_CACHE_BATCH_SIZE = 100
 HWID_BATCH_SIZE = 200
-IP_POLL_CONCURRENCY = 3
+
+# Нода стоит опросу около 1.3 с: задание в панели Remnawave, секунда ожидания и запрос
+# результата (poll_users_ips). Нод разом берётся столько, чтобы опрос парка занял
+# половину интервала сбора, но не меньше прежних трёх. Потолок бережёт панель
+# пользователя на огромном парке или коротком интервале: одновременно она выполняет
+# не больше 10 таких заданий, остальные ждут в её очереди.
+IP_POLL_MIN_CONCURRENCY = 3
+IP_POLL_MAX_CONCURRENCY = 24
+IP_POLL_SECONDS_PER_NODE = 1.3
+IP_POLL_INTERVAL_SHARE = 0.5
 
 VERSION_PATTERN = re.compile(r'\d')
+
+BYTES_PER_SEC_IN_MBIT = 125_000
+
+
+def ip_poll_concurrency(node_count: int, collection_interval: float) -> int:
+    polling_budget = collection_interval * IP_POLL_INTERVAL_SHARE
+    needed = math.ceil(node_count * IP_POLL_SECONDS_PER_NODE / polling_budget)
+    return max(IP_POLL_MIN_CONCURRENCY, min(needed, IP_POLL_MAX_CONCURRENCY))
+
+
+def average_mbit_per_sec(byte_count: int, seconds: float) -> float:
+    return byte_count / seconds / BYTES_PER_SEC_IN_MBIT
 
 
 class XrayStatsCollector:
@@ -69,6 +92,9 @@ class XrayStatsCollector:
 
         # Traffic аномалии: снапшот used_traffic_bytes между циклами
         self._traffic_snapshot: dict[int, int] = {}
+        # Синхронизация кэша, из которой взят снапшот. Окно между снапшотами меряется по ней:
+        # оно длиннее получаса на время самой синхронизации, а после сорвавшейся — вдвое
+        self._traffic_snapshot_synced_at: Optional[datetime] = None
         self._traffic_anomaly_streak: dict[int, int] = {}
         self._traffic_snapshot_initialized: bool = False
 
@@ -157,12 +183,23 @@ class XrayStatsCollector:
                 _settings_check_counter += 5
 
     async def _collect_ips_from_api(self):
+        # Обходы не накладываются: на большом парке опрос идёт минутами, и плановый
+        # цикл поверх ручного «собрать сейчас» удвоил бы нагрузку на панель Remnawave
+        if self._collecting:
+            return
+        self._collecting = True
+        try:
+            await self._collect_cycle()
+        finally:
+            self._collecting = False
+
+    async def _collect_cycle(self):
         settings = await self._get_settings()
         if not settings or not settings.api_url or not settings.api_token:
             return
 
-        api = get_remnawave_api(settings.api_url, settings.api_token, settings.cookie_secret)
-        self._collecting = True
+        api = get_remnawave_api(settings.api_url, settings.api_token, settings.cookie_secret, settings.verify_tls)
+        cycle_started = time.monotonic()
         try:
             nodes = await api.get_all_nodes()
             active_nodes = [
@@ -175,19 +212,28 @@ class XrayStatsCollector:
                 logger.debug("No active Remnawave nodes found")
                 return
 
-            sem = asyncio.Semaphore(IP_POLL_CONCURRENCY)
+            concurrency = ip_poll_concurrency(len(active_nodes), self._collection_interval)
+            sem = asyncio.Semaphore(concurrency)
 
-            async def _poll_node(node: dict) -> tuple[str, list[dict]]:
+            async def _poll_node(node: dict) -> NodeAnswer:
                 async with sem:
+                    entries: Optional[list[dict]] = None
                     try:
-                        return node["uuid"], await api.poll_users_ips(node["uuid"])
+                        entries = await api.poll_users_ips(node["uuid"])
                     except RemnawaveAPIError as e:
                         logger.debug(f"IP fetch failed for node {node.get('name', node['uuid'])}: {e.message}")
                     except Exception as e:
                         logger.debug(f"IP fetch error for node {node.get('name', node['uuid'])}: {e}")
-                    return node["uuid"], []
+                    return NodeAnswer(
+                        node["uuid"], entries or [],
+                        received_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                        failed=entries is None,
+                    )
 
-            results = await asyncio.gather(*[_poll_node(n) for n in active_nodes])
+            polling_started = time.monotonic()
+            answers = await asyncio.gather(*[_poll_node(n) for n in active_nodes])
+            polling_seconds = time.monotonic() - polling_started
+            failed_nodes = sum(answer.failed for answer in answers)
 
             ignored = await self._get_ignored_user_ids()
             async with async_session() as db:
@@ -197,8 +243,9 @@ class XrayStatsCollector:
                 active_user_ids = {row[0] for row in active_result.all()}
 
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-            freshness_cutoff = now_utc - timedelta(seconds=self._collection_interval)
-            snapshot, history = merge_node_results(results, active_user_ids - ignored, freshness_cutoff)
+            snapshot, history = merge_node_results(
+                answers, active_user_ids - ignored, timedelta(seconds=self._collection_interval),
+            )
 
             if snapshot:
                 await self._save_stats(snapshot)
@@ -213,11 +260,13 @@ class XrayStatsCollector:
 
             self._last_collect_time = datetime.now(timezone.utc).replace(tzinfo=None)
             logger.info(
-                f"IP collection: {len(active_nodes)} nodes, "
+                f"IP collection: {len(active_nodes)} nodes polled in {polling_seconds:.1f}s "
+                f"({concurrency} at once, {failed_nodes} failed), "
                 f"{len({k[0] for k in snapshot})} users with IPs, "
                 f"{len(snapshot)} (user,ip) pairs, "
                 f"{len(history)} history rows, "
-                f"{len(active_user_ids)} ACTIVE in cache"
+                f"{len(active_user_ids)} ACTIVE in cache, "
+                f"cycle {time.monotonic() - cycle_started:.1f}s"
             )
 
             # Проверка аномалий после каждого сбора
@@ -231,7 +280,6 @@ class XrayStatsCollector:
         except Exception as e:
             logger.error(f"Collection error: {e}")
         finally:
-            self._collecting = False
             await api.close()
 
     async def collect_now(self) -> dict:
@@ -325,7 +373,7 @@ class XrayStatsCollector:
         last_error = None
 
         for attempt in range(1, max_retries + 1):
-            api = get_remnawave_api(settings.api_url, settings.api_token, settings.cookie_secret)
+            api = get_remnawave_api(settings.api_url, settings.api_token, settings.cookie_secret, settings.verify_tls)
             try:
                 users = await api.get_all_users_paginated(size=200, concurrency=5)
 
@@ -469,7 +517,7 @@ class XrayStatsCollector:
             logger.debug("HWID sync skipped: API not configured")
             return
 
-        api = get_remnawave_api(settings.api_url, settings.api_token, settings.cookie_secret)
+        api = get_remnawave_api(settings.api_url, settings.api_token, settings.cookie_secret, settings.verify_tls)
         try:
             devices = await api.get_all_hwid_devices_paginated(size=200, concurrency=5)
             logger.info(f"HWID API returned {len(devices)} devices")
@@ -889,6 +937,7 @@ class XrayStatsCollector:
         ignored = await self._get_ignored_user_ids()
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         COOLDOWN_SECONDS = 86400
+        synced_at = self._last_user_cache_update
 
         async with async_session() as db:
             rows = (await db.execute(
@@ -908,10 +957,12 @@ class XrayStatsCollector:
 
         if not self._traffic_snapshot_initialized:
             self._traffic_snapshot = current_snapshot
+            self._traffic_snapshot_synced_at = synced_at
             self._traffic_snapshot_initialized = True
             logger.info(f"Traffic snapshot initialized: {len(current_snapshot)} users")
             return
 
+        window_seconds = self._traffic_window_seconds(synced_at)
         active_emails: set[int] = set()
         for email, current_bytes in current_snapshot.items():
             if email in ignored:
@@ -937,6 +988,7 @@ class XrayStatsCollector:
                     self._traffic_anomaly_streak.pop(email, None)
 
                     delta_gb = round(delta / (1024 ** 3), 2)
+                    speed_mbit = average_mbit_per_sec(delta, window_seconds)
                     uname = username_map.get(email)
                     keyboard = [[
                         {"text": "\U0001f6ab Игнор", "callback_data": f"rw_ignore:all:{email}"},
@@ -946,7 +998,8 @@ class XrayStatsCollector:
                         bot_token, chat_id,
                         f"\U0001f4ca <b>Аномалия: Трафик превышает лимит</b>\n\n"
                         f"\U0001f464 <code>{uname or f'#{email}'}</code> (ID: <code>{email}</code>)\n"
-                        f"\U0001f4e6 Дельта: <b>{delta_gb} GB</b> за 30 мин\n"
+                        f"\U0001f4e6 Дельта: <b>{delta_gb} GB</b> за {window_seconds / 60:.0f} мин"
+                        f" (в среднем ≈{speed_mbit:.0f} Мбит/с)\n"
                         f"\u2699\ufe0f Порог: {threshold_gb} GB",
                         reply_markup={"inline_keyboard": keyboard},
                     )
@@ -956,6 +1009,13 @@ class XrayStatsCollector:
                 del self._traffic_anomaly_streak[email]
 
         self._traffic_snapshot = current_snapshot
+        self._traffic_snapshot_synced_at = synced_at
+
+    def _traffic_window_seconds(self, synced_at: Optional[datetime]) -> float:
+        previous = self._traffic_snapshot_synced_at
+        if synced_at and previous and synced_at > previous:
+            return (synced_at - previous).total_seconds()
+        return float(self._user_cache_interval)
 
     def get_traffic_anomalies(self) -> list[dict]:
         return [
@@ -969,7 +1029,7 @@ class XrayStatsCollector:
 
     async def _user_daily_traffic(self, settings: RemnawaveSettings, user_id: int, user_uuid: str | None) -> int | None:
         """Расход трафика пользователя за сутки; None — данные недоступны (уведомление тогда шлём)."""
-        api = get_remnawave_api(settings.api_url, settings.api_token, settings.cookie_secret)
+        api = get_remnawave_api(settings.api_url, settings.api_token, settings.cookie_secret, settings.verify_tls)
         try:
             return await api.get_user_traffic_bytes(user_id, user_uuid)
         except Exception as e:
@@ -982,7 +1042,7 @@ class XrayStatsCollector:
         """Авто-очистка HWID устройств при превышении лимита."""
         limit = cached.hwid_device_limit
         who = cached.username or cached.email
-        api = get_remnawave_api(settings.api_url, settings.api_token, settings.cookie_secret)
+        api = get_remnawave_api(settings.api_url, settings.api_token, settings.cookie_secret, settings.verify_tls)
         try:
             await api.delete_all_user_hwid_devices(cached.email, cached.uuid)
             logger.info(f"HWID auto-clear: {who} had {current}/{limit} devices, cleared")

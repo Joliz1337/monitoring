@@ -8,7 +8,6 @@ import { LABEL_FONT } from './mapLoader'
 import { useCollapsedAttribution, useMaplibreMap, useScrollZoomAfterClick, type MapHandle } from './useMaplibreMap'
 
 const NODE_COLOR = '#a78bfa'
-const PAST_COLOR = '#64748b'
 const ARC_SEGMENTS = 24
 const ARC_BEND = 0.2
 const FIT_PADDING = 30
@@ -39,16 +38,20 @@ function arc(from: LngLat, to: LngLat): LngLat[] {
 }
 
 function buildCollections(history: RemnawaveUserHistoryIp[], nodes: RemnawaveUserNode[]) {
-  const located = history.filter(h => h.lat !== null && h.lon !== null)
+  // Карта — про «сейчас»: прошлые адреса и их ноды остаются в таблице рядом
+  const located = history.filter(h => h.online && h.lat !== null && h.lon !== null)
+  const connectedNodes = new Set(located.flatMap(h => h.nodes))
   const nodeCoords = new Map<string, LngLat>(
-    nodes.filter(n => n.lat !== null && n.lon !== null).map(n => [n.uuid, [n.lon as number, n.lat as number]]),
+    nodes
+      .filter(n => connectedNodes.has(n.uuid) && n.lat !== null && n.lon !== null)
+      .map(n => [n.uuid, [n.lon as number, n.lat as number]]),
   )
   const ips: GeoJSON.FeatureCollection = {
     type: 'FeatureCollection',
     features: located.map(h => ({
       type: 'Feature',
       geometry: { type: 'Point', coordinates: [h.lon as number, h.lat as number] },
-      properties: { online: h.online, ip: h.source_ip },
+      properties: { ip: h.source_ip },
     })),
   }
   const nodeFeatures: GeoJSON.FeatureCollection = {
@@ -69,7 +72,7 @@ function buildCollections(history: RemnawaveUserHistoryIp[], nodes: RemnawaveUse
           type: 'LineString' as const,
           coordinates: arc([h.lon as number, h.lat as number], nodeCoords.get(uuid) as LngLat),
         },
-        properties: { online: h.online },
+        properties: {},
       }))),
   }
   const allCoords: LngLat[] = [
@@ -88,14 +91,14 @@ function addLayers({ map }: MapHandle) {
     paint: {
       'line-color': NODE_COLOR,
       'line-width': 1.2,
-      'line-opacity': ['case', ['get', 'online'], 0.75, 0.3],
+      'line-opacity': 0.75,
     },
   })
   map.addLayer({
     id: 'rw-user-ips', type: 'circle', source: SRC.ips,
     paint: {
-      'circle-radius': ['case', ['get', 'online'], 6, 4.5],
-      'circle-color': ['case', ['get', 'online'], COMPARE_COLORS.normal, PAST_COLOR],
+      'circle-radius': 6,
+      'circle-color': COMPARE_COLORS.normal,
       'circle-stroke-color': '#0b0b0d',
       'circle-stroke-width': 1.5,
     },
@@ -178,7 +181,6 @@ export default function ClientMiniMap({ history, nodes }: ClientMiniMapProps) {
       </div>
       <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-dark-400">
         <Legend color={COMPARE_COLORS.normal} label={t('remnawave.geo.legend_ip_now')} />
-        <Legend color={PAST_COLOR} label={t('remnawave.geo.legend_ip_past')} />
         <Legend color={NODE_COLOR} label={t('remnawave.geo.legend_node')} />
       </div>
     </div>

@@ -1,10 +1,11 @@
 """Pydantic models for HAProxy API"""
 
+import ipaddress
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.models.loss_probe import ProbeStats
+from app.models.loss_probe import ProbeStats, TargetRequest
 
 # target_ip и cert_domain подставляются прямо в текст haproxy.cfg, а домен
 # сертификата ещё и в путь к файлу. Опасны здесь пробел и перевод строки
@@ -334,7 +335,10 @@ class HAProxyStatRow(BaseModel):
     backup: bool = False
     lastchg: Optional[int] = None  # seconds since last state change
     downtime: Optional[int] = None
+    chkdown: Optional[int] = None  # переходов UP→DOWN с запуска воркера
     probe: Optional[ProbeStats] = None  # потери до addr, только у серверов
+    quarantined: bool = False  # в обслуживание сервер перевела панель (автоотключение)
+    reserve_exit: Optional[str] = None  # запасная строка: выходной адрес из её имени
 
 
 class HAProxyProxyStats(BaseModel):
@@ -389,5 +393,79 @@ class RuntimeWeightsResponse(BaseModel):
     results: list[RuntimeWeightResult]
     # Бэкенды, где не осталось живого сервера с весом, — им возвращены веса из конфига
     guarded_backends: list[str]
+
+
+# Столько адресов нода проверяет на потери (MAX_TARGETS проверки) — больше панели знать не о чем
+QUARANTINE_MAX_TARGETS = 256
+
+
+class QuarantineTarget(TargetRequest):
+    port: int = Field(ge=1, le=65535)
+    # Сервер не отвечает на проверку «как клиент» — не работает наверняка: выводится сверх
+    # max_share_pct и даже последним в backend
+    dead: bool = False
+    # Другой адрес релея, с которого идти к этому серверу; только для мёртвых — живому он не нужен
+    exit: Optional[str] = None
+
+    @field_validator("exit")
+    @classmethod
+    def _exit_is_ipv4(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return str(ipaddress.IPv4Address(value))
+
+    @model_validator(mode="after")
+    def _exit_only_for_dead(self) -> "QuarantineTarget":
+        if self.exit is not None and not self.dead:
+            raise ValueError("exit is allowed only together with dead")
+        return self
+
+
+class QuarantineRequest(BaseModel):
+    # Полный список отключённых адресов релея, худшие первыми; чего в нём нет — возвращается в работу
+    targets: list[QuarantineTarget] = Field(max_length=QUARANTINE_MAX_TARGETS)
+    # Через этот срок без повторной отправки нода сама вернёт серверы в работу
+    ttl_seconds: int = Field(ge=RUNTIME_MIN_TTL_SECONDS, le=RUNTIME_MAX_TTL_SECONDS)
+    # Какую долю разных адресов одного backend можно вывести одновременно
+    max_share_pct: int = Field(ge=0, le=100)
+    drop_sessions: bool = True
+
+
+class QuarantineAppliedRow(BaseModel):
+    backend: str
+    server: str
+    # Соединений на сервере в момент отключения; 0 — отключён раньше
+    sessions: int
+
+
+class QuarantineSkippedBackend(BaseModel):
+    backend: str
+    reason: str  # last_server | share_limit | manual_maint | error
+
+
+class QuarantineReserveRow(BaseModel):
+    backend: str
+    server: str
+    exit: str
+
+
+class QuarantineReserveSkipped(BaseModel):
+    backend: str
+    reason: str  # AddFailure: no_address | static_balance | unsupported | error
+
+
+class QuarantineTargetResult(BaseModel):
+    ip: str
+    port: int
+    # False — адреса нет среди серверов HAProxy этого релея
+    found: bool
+    applied: list[QuarantineAppliedRow]
+    skipped: list[QuarantineSkippedBackend]
+    reserve: list[QuarantineReserveRow] = []
+    reserve_skipped: list[QuarantineReserveSkipped] = []
+
+
+class QuarantineResponse(BaseModel):
+    results: list[QuarantineTargetResult]
 
 
