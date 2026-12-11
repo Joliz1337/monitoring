@@ -2819,10 +2819,13 @@ https://pkg.cloudflareclient.com/ ${codename} main" | \
     # плавающие обрывы соединений). Потолок cgroup: при превышении systemd прибьёт
     # и перезапустит демона, туннель переподключится сам (Always On). Лимит
     # применяется только с рестарта, поэтому перезапускаем сразу — туннель ещё не поднят.
+    # MemorySwapMax=0 обязателен: со свопом ядро не убивает демона, а выгружает утечку
+    # на диск — он месяцами живёт в нехватке памяти и почти не принимает соединения.
     mkdir -p /etc/systemd/system/warp-svc.service.d
     tee /etc/systemd/system/warp-svc.service.d/memory-limit.conf >/dev/null << 'OVERRIDE'
 [Service]
 MemoryMax=1G
+MemorySwapMax=0
 Restart=always
 RestartSec=5
 OVERRIDE
