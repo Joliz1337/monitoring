@@ -505,6 +505,15 @@ async def run_migrations(conn):
                 except Exception:
                     pass
 
+        if "reserve_link_sustained_seconds" not in alert_columns:
+            try:
+                await conn.execute(text(
+                    'ALTER TABLE alert_settings ADD COLUMN "reserve_link_sustained_seconds" INTEGER DEFAULT 600'
+                ))
+                logger.info("Added column: alert_settings.reserve_link_sustained_seconds")
+            except Exception:
+                pass
+
         # Подтянуть старые дефолты шумовых порогов к новым значениям.
         # Срабатывает только если пользователь не менял значения вручную —
         # т.е. они точно равны предыдущим встроенным дефолтам.

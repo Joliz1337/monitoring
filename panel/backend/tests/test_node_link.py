@@ -1064,8 +1064,10 @@ class LiveNodeTest(unittest.IsolatedAsyncioTestCase):
 COOLDOWN = 1800
 ALERTING = SimpleNamespace(
     offline_enabled=True, check_interval=60, offline_fail_threshold=3, alert_cooldown=COOLDOWN,
-    language="ru", offline_recovery_notify=True,
+    language="ru", offline_recovery_notify=True, reserve_link_sustained_seconds=0,
 )
+HOLD = 600
+HOLDING = SimpleNamespace(**{**vars(ALERTING), "reserve_link_sustained_seconds": HOLD})
 T0 = 1_000_000.0
 
 
@@ -1211,6 +1213,41 @@ class ReserveLinkAlertTest(LinkCase):
 
         self.assertEqual(await self.check(seconds_later=180), [])
         self.assertEqual(await self.check(seconds_later=COOLDOWN + 60), [RESERVE_LINK_ALERT])
+
+    async def test_primary_silent_longer_than_the_hold_is_reported(self):
+        await self.open_link()
+
+        self.assertEqual(await self.check(settings=HOLDING), [])
+        self.assertEqual(await self.check(seconds_later=HOLD - 1, settings=HOLDING), [])
+        self.assertEqual(await self.check(seconds_later=HOLD, settings=HOLDING), [RESERVE_LINK_ALERT])
+
+    async def test_short_silence_of_the_primary_is_not_reported_at_all(self):
+        await self.open_link()
+        await self.check(settings=HOLDING)
+        await self.return_to_primary()
+        await self.node.poll(failed_polls=0)
+
+        # Ни «не отвечает», ни «снова отвечает»
+        self.assertEqual(await self.check(seconds_later=120, settings=HOLDING), [])
+
+        # Следующее молчание отсчитывается заново, а не от первого
+        self.node.silent_at(PRIMARY)
+        await self.node.poll()
+        self.assertIsNotNone(self.links.state_of(1))
+        self.assertEqual(await self.check(seconds_later=180, settings=HOLDING), [])
+        self.assertEqual(await self.check(seconds_later=HOLD + 60, settings=HOLDING), [])
+        self.assertEqual(await self.check(seconds_later=HOLD + 180, settings=HOLDING), [RESERVE_LINK_ALERT])
+
+    async def test_change_of_the_reserve_address_does_not_restart_the_hold(self):
+        await self.open_link()
+        await self.check(settings=HOLDING)
+        self.links.forget(1)
+
+        # Связи нет, но и по основному адресу нода не отвечала
+        self.assertEqual(await self.check(seconds_later=60, settings=HOLDING), [])
+        await self.open_link()
+
+        self.assertEqual(await self.check(seconds_later=HOLD, settings=HOLDING), [RESERVE_LINK_ALERT])
 
     async def test_open_alert_survives_a_restart_of_the_panel(self):
         opened = datetime.now(timezone.utc) - timedelta(minutes=5)

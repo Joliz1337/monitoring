@@ -2330,6 +2330,8 @@
     "trigger_tcp": "TCP соединения",
     "fail_threshold": "Отказов до алерта",
     "recovery_notify": "Уведомить о восстановлении",
+    "reserve_link_delay": "Задержка алерта о запасном адресе",
+    "no_delay": "без задержки",
     "critical_threshold": "Критический порог",
     "spike_percent": "Отклонение для скачка",
     "drop_percent": "Порог падения",

@@ -30,6 +30,7 @@ class AlertSettingsUpdate(BaseModel):
     offline_enabled: Optional[bool] = None
     offline_fail_threshold: Optional[int] = None
     offline_recovery_notify: Optional[bool] = None
+    reserve_link_sustained_seconds: Optional[int] = Field(None, ge=0, le=3600)
 
     cpu_enabled: Optional[bool] = None
     cpu_critical_threshold: Optional[float] = None
@@ -132,6 +133,7 @@ def _settings_to_dict(s: AlertSettings) -> dict:
         "offline_enabled": s.offline_enabled,
         "offline_fail_threshold": s.offline_fail_threshold,
         "offline_recovery_notify": s.offline_recovery_notify,
+        "reserve_link_sustained_seconds": s.reserve_link_sustained_seconds,
         "cpu_enabled": s.cpu_enabled,
         "cpu_critical_threshold": s.cpu_critical_threshold,
         "cpu_spike_percent": s.cpu_spike_percent,

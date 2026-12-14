@@ -2309,6 +2309,8 @@
     "trigger_tcp": "TCP Connections",
     "fail_threshold": "Failures before alert",
     "recovery_notify": "Notify on recovery",
+    "reserve_link_delay": "Reserve address alert delay",
+    "no_delay": "no delay",
     "critical_threshold": "Critical threshold",
     "spike_percent": "Spike deviation",
     "drop_percent": "Drop threshold",

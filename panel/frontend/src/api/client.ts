@@ -2299,6 +2299,8 @@ export interface AlertSettingsData {
   offline_enabled: boolean
   offline_fail_threshold: number
   offline_recovery_notify: boolean
+  // Сколько основной адрес должен молчать до алерта о запасном, секунды; 0 — сразу
+  reserve_link_sustained_seconds: number
   cpu_enabled: boolean
   cpu_critical_threshold: number
   cpu_spike_percent: number

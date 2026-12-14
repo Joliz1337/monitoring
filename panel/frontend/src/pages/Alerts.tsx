@@ -15,6 +15,7 @@ import { SecretInput } from '../components/ui/SecretInput'
 import { FAQIcon, type FAQScreen } from '../components/FAQ'
 import LossScopeChoice from '../components/loss/LossScopeChoice'
 import { ServerAddDropdown } from '../components/servers/ServerAddDropdown'
+import { useSettingsStore } from '../stores/settingsStore'
 
 const EXCLUDED_FOLDERS_STORAGE_KEY = 'alerts_excluded_expanded_folders'
 
@@ -37,6 +38,7 @@ const KEY_NAMED_ALERT_TYPES = [...BACKEND_QUARANTINE_ALERT_TYPES, ...PANEL_ALERT
 
 export default function Alerts() {
   const { t } = useTranslation()
+  const reserveLinkEnabled = useSettingsStore(s => s.reserveLinkEnabled)
 
   const [settings, setSettings] = useState<AlertSettingsData | null>(null)
   const [status, setStatus] = useState<AlertStatus | null>(null)
@@ -388,6 +390,15 @@ export default function Alerts() {
         >
           <SliderRow label={t('alerts.fail_threshold')} value={settings.offline_fail_threshold} min={1} max={10} step={1} format={v => `${v}`} onSave={v => save({ offline_fail_threshold: v })} />
           <ToggleRow label={t('alerts.recovery_notify')} checked={settings.offline_recovery_notify} onChange={v => save({ offline_recovery_notify: v })} />
+          {reserveLinkEnabled && (
+            <SliderRow
+              label={t('alerts.reserve_link_delay')}
+              value={settings.reserve_link_sustained_seconds}
+              min={0} max={3600} step={60}
+              format={v => v === 0 ? t('alerts.no_delay') : `${v / 60} ${t('alerts.minutes_short')}`}
+              onSave={v => save({ reserve_link_sustained_seconds: v })}
+            />
+          )}
           <TriggerIgnoreList
             ids={settings.offline_excluded_server_ids}
             allServers={allServers}
