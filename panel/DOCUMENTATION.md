@@ -1,4 +1,4 @@
-# Monitoring Panel v10.80.0
+# Monitoring Panel v10.81.0
 
 Веб-панель для мониторинга серверов. Собирает метрики с нод с настраиваемым интервалом (по умолчанию 10 сек) и хранит историю локально.
 
@@ -2113,7 +2113,7 @@ Dashboard (`ServerCard.tsx`) читает скорость из `total.rx_bytes_
 - `panel/backend/app/services/panel_host_alerts.py` — алерты о нагрузке сервера панели: эпизоды по CPU/памяти/диску и тексты (тесты `tests/test_panel_host_alerts.py`); данные — `panel_host_metrics.py`
 - `panel/backend/app/routers/alerts.py` — API роутер
 - `panel/backend/app/models.py` — `AlertSettings`, `AlertHistory` (`server_id` NULL — алерт о сервере панели; миграция снимает NOT NULL на каждом старте, потому что бэкап старой версии возвращает его при восстановлении; в `details` строки, чьё сообщение Telegram не ушло сразу, — ключи `telegram_texts` / `telegram_texts_row`)
-- `panel/frontend/src/pages/Alerts.tsx` — вкладка настроек и истории; секции Telegram Settings + General Settings + Excluded Servers организованы в двухколоночный grid (lg:grid-cols-2); Triggers также в двухколоночном grid
+- `panel/frontend/src/pages/Alerts.tsx` — вкладка настроек и истории; секции Telegram Settings + General Settings + Excluded Servers и блок Triggers разложены сетками `auto-fill`. Серверы в общий список исключений и в игнор-листы триггеров добавляются через `ServerAddDropdown` (по папкам дашборда, папку можно добавить целиком, список после добавления остаётся открытым). `save()` кладёт правку в состояние сразу и отправляет `PUT /alerts/settings` строго по очереди: списки уходят на сервер целиком, и клики подряд не должны затирать друг друга; при ошибке настройки перечитываются с сервера
 
 ### Страница «Потери»
 

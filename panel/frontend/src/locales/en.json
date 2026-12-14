@@ -2399,6 +2399,9 @@
     "excluded_servers": "Excluded Servers",
     "excluded_servers_hint": "Servers in this list will not be monitored by the alerting system",
     "add_excluded_server": "Add server to exclusions",
+    "no_folder": "No folder",
+    "add_folder": "Add whole folder",
+    "all_servers_added": "All servers are already in the list",
     "trigger_ignore_list": "Ignored servers for this trigger",
     "trigger_ignore_add": "Add server to ignore list"
   },

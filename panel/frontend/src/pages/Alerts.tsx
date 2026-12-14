@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useRef, useState, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
@@ -14,6 +14,9 @@ import { Tooltip } from '../components/ui/Tooltip'
 import { SecretInput } from '../components/ui/SecretInput'
 import { FAQIcon, type FAQScreen } from '../components/FAQ'
 import LossScopeChoice from '../components/loss/LossScopeChoice'
+import { ServerAddDropdown } from '../components/servers/ServerAddDropdown'
+
+const EXCLUDED_FOLDERS_STORAGE_KEY = 'alerts_excluded_expanded_folders'
 
 type TriggerSection = 'panel_host' | 'offline' | 'cpu' | 'steal' | 'ram' | 'network' | 'load_avg' | 'conntrack' | 'packet_loss' | 'tcp'
 
@@ -42,7 +45,8 @@ export default function Alerts() {
   const [historyPage, setHistoryPage] = useState(0)
 
   const [loading, setLoading] = useState(true)
-  const [, setSaving] = useState(false)
+  const saveQueue = useRef<Promise<void>>(Promise.resolve())
+  const lastSaveId = useRef(0)
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null)
   const [testing, setTesting] = useState(false)
   const [clearing, setClearing] = useState(false)
@@ -89,20 +93,25 @@ export default function Alerts() {
     }
   }, [])
 
-  const save = useCallback(async (patch: Partial<AlertSettingsData>) => {
-    if (!settings) return
-    setSaving(true)
-    try {
-      const res = await alertsApi.updateSettings(patch)
-      setSettings(res.data)
-      toast.success(t('alerts.settings_saved'))
-    } catch (e) {
-      console.error('Failed to save settings:', e)
-      toast.error(t('alerts.settings_save_failed'))
-    } finally {
-      setSaving(false)
-    }
-  }, [settings, t])
+  const save = useCallback((patch: Partial<AlertSettingsData>) => {
+    // Сразу в состояние: список добавления серверов не закрывается, и следующий клик
+    // должен дописывать к уже обновлённому списку, не дожидаясь ответа сервера
+    setSettings(prev => prev && { ...prev, ...patch })
+    const saveId = ++lastSaveId.current
+    // Строго по очереди: списки уходят целиком, обогнавший запрос затёр бы более свежий
+    saveQueue.current = saveQueue.current.then(async () => {
+      try {
+        const res = await alertsApi.updateSettings(patch)
+        if (saveId === lastSaveId.current) setSettings(res.data)
+        toast.success(t('alerts.settings_saved'))
+      } catch (e) {
+        console.error('Failed to save settings:', e)
+        toast.error(t('alerts.settings_save_failed'))
+        const actual = await alertsApi.getSettings().catch(() => null)
+        if (actual && saveId === lastSaveId.current) setSettings(actual.data)
+      }
+    })
+  }, [t])
 
   const handleTest = async () => {
     if (!settings) return
@@ -335,10 +344,12 @@ export default function Alerts() {
                 })}
               </div>
             )}
-            <ExcludeServerSelect
-              servers={allServers.filter(s => !settings.excluded_server_ids.includes(s.id))}
-              onAdd={id => save({ excluded_server_ids: [...settings.excluded_server_ids, id] })}
+            <ExcludedServerAdd
+              ids={settings.excluded_server_ids}
+              allServers={allServers}
+              onSave={ids => save({ excluded_server_ids: ids })}
               placeholder={t('alerts.add_excluded_server')}
+              t={t}
             />
           </div>
         </Section>
@@ -828,7 +839,7 @@ function TriggerBlock({ title, icon, enabled, onToggle, expanded, onExpand, chil
   faqScreen?: FAQScreen
 }) {
   return (
-    <div className={`bg-dark-900/50 rounded-xl border border-dark-800/50 ${expanded ? 'relative z-10' : ''}`}>
+    <div className="bg-dark-900/50 rounded-xl border border-dark-800/50">
       <div className="w-full flex items-center justify-between p-4 hover:bg-dark-800/30 transition rounded-xl">
         <button onClick={onExpand} className="flex-1 flex items-center gap-3 text-left">
           <div className={`w-8 h-8 rounded-lg flex items-center justify-center ${enabled ? 'bg-accent-500/20 text-accent-400' : 'bg-dark-800 text-dark-500'}`}>
@@ -926,74 +937,28 @@ function SliderRow({ label, value, min, max, step, format, onSave }: {
   )
 }
 
-function ExcludeServerSelect({ servers, onAdd, placeholder }: {
-  servers: ServerType[]
-  onAdd: (id: number) => void
+function ExcludedServerAdd({ ids, allServers, onSave, placeholder, t }: {
+  ids: number[]
+  allServers: ServerType[]
+  onSave: (ids: number[]) => void
   placeholder: string
+  t: (key: string) => string
 }) {
-  const [open, setOpen] = useState(false)
-  const [search, setSearch] = useState('')
-
-  const filtered = servers.filter(s =>
-    s.name.toLowerCase().includes(search.toLowerCase())
-  )
-
   return (
-    <div className="relative">
-      <button
-        onClick={() => setOpen(!open)}
-        className="w-full flex items-center justify-between bg-dark-800 border border-dark-700 rounded-lg px-3 py-2 text-sm text-dark-400
-                   hover:border-dark-600 transition"
-      >
-        <span>{placeholder}</span>
-        <ChevronDown className={`w-4 h-4 transition-transform ${open ? 'rotate-180' : ''}`} />
-      </button>
-      <AnimatePresence>
-        {open && (
-          <motion.div
-            initial={{ opacity: 0, y: -4 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -4 }}
-            transition={{ duration: 0.15 }}
-            className="absolute z-50 mt-1 w-full bg-dark-800 border border-dark-700 rounded-lg shadow-xl overflow-hidden"
-          >
-            {servers.length > 5 && (
-              <div className="p-2 border-b border-dark-700/50">
-                <input
-                  type="text"
-                  value={search}
-                  onChange={e => setSearch(e.target.value)}
-                  placeholder="..."
-                  autoFocus
-                  className="w-full bg-dark-800 border border-dark-700 rounded px-2 py-1 text-sm text-dark-200
-                             placeholder-dark-600 focus:border-accent-500/50 focus:outline-none"
-                />
-              </div>
-            )}
-            <div className="max-h-48 overflow-y-auto">
-              {filtered.length === 0 ? (
-                <div className="px-3 py-2 text-sm text-dark-500 text-center">—</div>
-              ) : (
-                filtered.map(s => (
-                  <button
-                    key={s.id}
-                    onClick={() => {
-                      onAdd(s.id)
-                      setOpen(false)
-                      setSearch('')
-                    }}
-                    className="w-full flex items-center gap-2 px-3 py-2 text-sm text-dark-300 hover:bg-dark-800 transition text-left"
-                  >
-                    <Server className="w-3.5 h-3.5 text-dark-500 flex-shrink-0" />
-                    <span className="truncate">{s.name}</span>
-                  </button>
-                ))
-              )}
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
+    <ServerAddDropdown
+      servers={allServers}
+      excludeIds={ids}
+      onAdd={added => onSave([...ids, ...added])}
+      storageKey={EXCLUDED_FOLDERS_STORAGE_KEY}
+      labels={{
+        placeholder,
+        noFolder: t('alerts.no_folder'),
+        addFolder: t('alerts.add_folder'),
+        allAdded: t('alerts.all_servers_added'),
+        noResults: t('common.no_results'),
+        clearSearch: t('common.clear_search'),
+      }}
+    />
   )
 }
 
@@ -1030,10 +995,12 @@ function TriggerIgnoreList({ ids, allServers, onSave, t }: {
           })}
         </div>
       )}
-      <ExcludeServerSelect
-        servers={allServers.filter(s => !ids.includes(s.id))}
-        onAdd={id => onSave([...ids, id])}
+      <ExcludedServerAdd
+        ids={ids}
+        allServers={allServers}
+        onSave={onSave}
         placeholder={t('alerts.trigger_ignore_add')}
+        t={t}
       />
     </div>
   )
