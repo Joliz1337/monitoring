@@ -78,7 +78,8 @@ const releaseAllButton = (owner: string, name: string | RegExp) =>
   within(card(owner)).getByRole('button', { name }) as HTMLButtonElement
 const rowsOf = (owner: string) => within(card(owner)).getAllByRole('listitem')
 const rowOf = (address: string) => screen.getByText(address).closest('li') as HTMLElement
-const expand = (address: string) => fireEvent.click(screen.getByText(address))
+// Первая раскрывающая кнопка строки — подробности, вторая — меню «Действия»
+const expand = (address: string) => fireEvent.click(within(rowOf(address)).getAllByRole('button', { expanded: false })[0])
 const mergePorts = () => fireEvent.click(screen.getByRole('checkbox'))
 
 function pickAction(address: string, action: string) {
@@ -133,6 +134,23 @@ describe('Потери: блок «Отключённые адреса»', () =>
     expect(row.textContent).toContain(
       'не отвечает на проверку как клиент · 1 ч 1 мин назад · вернётся не раньше чем через 59 мин, когда будет отвечать на проверку · соединений переведено: 1 200',
     )
+  })
+
+  it('клик по адресу копирует IP без порта и не раскрывает строку, клик мимо адреса — раскрывает', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } })
+    show(overview(on('203.0.113.137:8443', relays(3))))
+    const row = rowOf('203.0.113.137:8443')
+
+    await act(async () => { fireEvent.click(screen.getByText('203.0.113.137:8443')) })
+
+    expect(writeText).toHaveBeenCalledWith('203.0.113.137')
+    expect(row.textContent).not.toContain('Отключён на 3 релеях')
+
+    fireEvent.click(within(row).getByText('3 релея'))
+
+    expect(row.textContent).toContain('Отключён на 3 релеях')
+    vi.unstubAllGlobals()
   })
 
   it('в подробностях имена релеев обрезаются: адрес бывает отключён на сотнях', () => {
