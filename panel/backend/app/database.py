@@ -2484,7 +2484,8 @@ _SECRET_COLUMNS = [
 
 # Ключи panel_settings с секретным значением. Таблица общая для всех настроек,
 # поэтому шифруются только они: при записи — models.PanelSettings, уже лежащие — миграцией
-SECRET_SETTING_KEYS = frozenset({"wildcard_cloudflare_api_token"})
+SAVED_ROOT_PASSWORD_SETTING = "deploy_saved_root_password"
+SECRET_SETTING_KEYS = frozenset({"wildcard_cloudflare_api_token", SAVED_ROOT_PASSWORD_SETTING})
 
 
 def needs_encryption(value) -> bool:

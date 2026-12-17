@@ -1126,6 +1126,13 @@ export const serversApi = {
     }),
   deleteRemnawaveCert: (id: number) =>
     api.delete<{ success: boolean }>(`/servers/remnawave-certs/${id}`),
+  // Сохранённый пароль root для автоустановки: панель отдаёт только факт наличия
+  savedRootPassword: () =>
+    api.get<{ saved: boolean }>('/servers/deploy/root-password'),
+  saveRootPassword: (password: string) =>
+    api.put<{ success: boolean }>('/servers/deploy/root-password', { password }),
+  deleteSavedRootPassword: () =>
+    api.delete<{ success: boolean }>('/servers/deploy/root-password'),
   // Сводная история всего парка под плитками дашборда, с folder — одной папки
   getFleetHistory: (period: string, folder?: string) =>
     api.get<FleetHistoryResponse>('/servers/fleet/history', { params: { period, folder } }),

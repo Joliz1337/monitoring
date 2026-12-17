@@ -993,6 +993,7 @@ interface NicInfo {
 | POST | /api/servers/deploy | Запустить авторазвёртывание ноды (возвращает `{"job_id": "..."}`) |
 | GET | /api/servers/deploy/jobs | Список активных и недавно завершённых задач деплоя |
 | GET | /api/servers/deploy/{job_id}/status?offset=N | Статус задачи установки и строки лога начиная с N |
+| GET / PUT / DELETE | /api/servers/deploy/root-password | Сохранённый пароль root для автоустановки: наличие, запись, удаление (см. «Авторазвёртывание ноды») |
 | GET | /api/servers/remnawave-certs | Список сохранённых сертификатов Remnawave (без секретов) |
 | POST | /api/servers/remnawave-certs | Сохранить сертификат {name, secret_key} |
 | DELETE | /api/servers/remnawave-certs/{id} | Удалить сохранённый сертификат |
@@ -2533,6 +2534,18 @@ Singleton-сервис `panel/backend/app/services/deploy_job_manager.py`. Уп�
 
 Модель `RemnawaveCertProfile` (таблица `remnawave_cert_profiles`): id, name (unique), secret_key, created_at. Позволяет сохранить именованный сертификат один раз и переиспользовать при последующих развёртываниях. В ответах на `GET /api/servers/remnawave-certs` поле `secret_key` не возвращается.
 
+**Сохранённый пароль root:**
+
+Один пароль на панель, чтобы не вводить его в каждой установке. Лежит в `panel_settings` под ключом `deploy_saved_root_password` (`SAVED_ROOT_PASSWORD_SETTING`), ключ входит в `SECRET_SETTING_KEYS` — значение шифруется и общим API настроек не отдаётся и не меняется. Браузеру пароль не возвращается: `GET /api/servers/deploy/root-password` отвечает только `{"saved": true|false}`, а при установке с `use_saved_root_password` пароль подставляет бэкенд (`_load_saved_root_password`; пароля нет — 400).
+
+| Метод | Endpoint | Описание |
+|-------|----------|----------|
+| GET | /api/servers/deploy/root-password | Сохранён ли пароль → `{"saved": bool}` |
+| PUT | /api/servers/deploy/root-password | Сохранить или заменить `{password}` (8–256 символов) |
+| DELETE | /api/servers/deploy/root-password | Удалить сохранённый пароль |
+
+В форме: при галочке «Сменить пароль root» сохранённый пароль выбирается сам (чип «Сохранённый пароль» с крестиком удаления); чип «Другой пароль» открывает поле ввода, кнопка «Сохранить пароль» под ним сохраняет введённый и переключает форму на него. Чип общий для основной формы и карточек дополнительных серверов.
+
 **Поля запроса `POST /api/servers/deploy`:**
 
 `DeployRequest` содержит:
@@ -2545,6 +2558,7 @@ Singleton-сервис `panel/backend/app/services/deploy_job_manager.py`. Уп�
 - `nic_mode: str` — NIC-режим (`auto` по умолчанию, либо `multiqueue`/`hybrid`/`rps`)
 - `ssh_preset: str | None` — пресет защиты SSH: `None` / `recommended` / `maximum`
 - `new_root_password: str | None` — новый пароль root (минимум 8 символов)
+- `use_saved_root_password: bool` — взять новый пароль root из сохранённого в панели вместо `new_root_password`
 - `wildcard_ssl_enabled: bool` — включить сервер в Wildcard SSL после установки и сразу раскатать выбранные действующие сертификаты
 - `wildcard_ssl_cert_ids: list[int] | None` — какие сертификаты закрепить за сервером; `None` — все выпущенные
 - `wildcard_ssl_reload_cmd: str | None` — команда перезагрузки при обновлении сертификата (≤ 512 символов, зеркало лимита ноды); в форме выбирается из сохранённых пресетов или вводится вручную с сохранением в пресет
@@ -2626,7 +2640,7 @@ Frontend сохраняет незавершённые job_id в `localStorage` 
 - Чекбоксы компонентов: **Системные оптимизации**, WARP, Remnawave, «Качать всё через панель», HTTP-прокси (последние два взаимоисключаются — `DeployTargetFields.tsx`)
 - При включении оптимизаций: переключатель профиля и переключатель NIC-режима
 - Выбор сертификата Remnawave: кликабельные чипы с именами
-- Раздел **«Защита SSH»**: переключатель пресета + смена пароля root
+- Раздел **«Защита SSH»**: переключатель пресета + смена пароля root (введённый или сохранённый в панели)
 - Внизу — блок полуавтоматической установки (`ManualInstallBlock`): команда для ручного запуска + кнопка «Ждать ноду»
 - При submit: POST startDeploy → job_id → опрос `pollDeployJob` (`serversApi.deployJobStatus`, каждые 2 с); живой лог в форме
 
@@ -2654,7 +2668,7 @@ Frontend сохраняет незавершённые job_id в `localStorage` 
 - `panel/backend/app/services/deploy_job_manager.py` — `DeployJobManager`: singleton, in-memory буфер лога со сквозной нумерацией (`log_offset`), `snapshot`, `_log`/`_fail`, `_create_server`, `_post_install`, `_bind_profiles`; `PostDeployOptions` dataclass; `get_deploy_job_manager()`
 - `panel/backend/tests/test_deploy_job_status.py` — выдача лога по смещению, сохранность смещений при усечении буфера, `_fail` в лог и `error`
 - `panel/backend/app/services/deploy_service.py` — SSH-подключение через `asyncssh`, скачивание и запуск `install.sh --unattended`, построчный стриминг лога; автодетект и смена просроченного пароля root через PTY (`_run_install_once`, `_change_expired_password`, `_generate_strong_password`)
-- `panel/backend/app/routers/server_deploy.py` — роутер (prefix `/servers`): `POST /deploy`, `GET /deploy/jobs`, `GET /deploy/{job_id}/status`, remnawave-certs CRUD
+- `panel/backend/app/routers/server_deploy.py` — роутер (prefix `/servers`): `POST /deploy`, `GET /deploy/jobs`, `GET /deploy/{job_id}/status`, remnawave-certs CRUD, сохранённый пароль root (`/deploy/root-password`)
 - `panel/backend/app/models.py` — модель `RemnawaveCertProfile` (таблица `remnawave_cert_profiles`)
 - `panel/frontend/src/pages/Servers.tsx` — job-модель деплоя, `pollDeployJob`, `DEPLOY_POLL_INTERVAL_MS`, `restoreDeployJobs`, `AUTO_HIDE_MS`
 - `panel/frontend/src/api/client.ts` — `serversApi.startDeploy()`, `serversApi.listDeployJobs()`, `serversApi.deployJobStatus(jobId, offset)`, интерфейсы `DeployJobInfo`, `DeployJobStatus`

@@ -19,7 +19,8 @@ from app.services.remnawave_nginx_sync import (  # noqa: E402
     NginxLinkError,
     apply_server_link,
 )
-from app.routers.server_deploy import DeployRequest  # noqa: E402
+from app.database import SAVED_ROOT_PASSWORD_SETTING, SECRET_SETTING_KEYS  # noqa: E402
+from app.routers.server_deploy import DeployRequest, SavedRootPassword  # noqa: E402
 from app.routers.wildcard_ssl import (  # noqa: E402
     ReloadCmdPreset,
     upsert_reload_preset,
@@ -107,6 +108,17 @@ class DeployRequestOptionsTests(unittest.TestCase):
         # Зеркало MAX_RELOAD_COMMAND_LEN ноды: длиннее нода всё равно не примет
         with self.assertRaises(ValidationError):
             self.request(wildcard_ssl_reload_cmd="x" * 513)
+
+
+class SavedRootPasswordTests(unittest.TestCase):
+    def test_setting_is_secret(self):
+        # Вне списка секретов пароль лёг бы в базу открытым текстом и отдавался через GET /settings
+        self.assertIn(SAVED_ROOT_PASSWORD_SETTING, SECRET_SETTING_KEYS)
+
+    def test_short_password_is_rejected(self):
+        with self.assertRaises(ValidationError):
+            SavedRootPassword(password="1234567")
+        self.assertEqual(SavedRootPassword(password="12345678").password, "12345678")
 
 
 if __name__ == "__main__":

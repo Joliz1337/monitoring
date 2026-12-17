@@ -67,6 +67,10 @@ interface Props {
   savingReloadPreset: boolean
   onSaveReloadPreset: (command: string) => void
   onDeleteReloadPreset: (name: string) => void
+  rootPasswordSaved: boolean
+  savingRootPassword: boolean
+  onSaveRootPassword: (password: string) => Promise<boolean>
+  onDeleteRootPassword: () => void
   disabled: boolean
 }
 
@@ -92,6 +96,10 @@ export default function ExtraServerCard({
   savingReloadPreset,
   onSaveReloadPreset,
   onDeleteReloadPreset,
+  rootPasswordSaved,
+  savingRootPassword,
+  onSaveRootPassword,
+  onDeleteRootPassword,
   disabled,
 }: Props) {
   const { t } = useTranslation()
@@ -242,6 +250,10 @@ export default function ExtraServerCard({
             savingReloadPreset={savingReloadPreset}
             onSaveReloadPreset={onSaveReloadPreset}
             onDeleteReloadPreset={onDeleteReloadPreset}
+            rootPasswordSaved={rootPasswordSaved}
+            savingRootPassword={savingRootPassword}
+            onSaveRootPassword={onSaveRootPassword}
+            onDeleteRootPassword={onDeleteRootPassword}
           />
         </div>
 

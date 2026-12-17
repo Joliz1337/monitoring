@@ -10,14 +10,15 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from typing import Optional
 
 from app.auth import verify_auth
-from app.database import async_session_maker, get_db
-from app.models import RemnawaveCertProfile, RemnawaveNginxProfile
+from app.database import SAVED_ROOT_PASSWORD_SETTING, async_session_maker, get_db
+from app.models import PanelSettings, RemnawaveCertProfile, RemnawaveNginxProfile
 from app.routers.servers import clean_folder_name
+from app.routers.settings import get_setting, set_setting
 from app.services import update_channel, upstream_commit
 from app.services.deploy_job_manager import PostDeployOptions, get_deploy_job_manager
 from app.services.deploy_service import DeployParams, InstallerLanguage, build_install_command
@@ -122,6 +123,55 @@ async def delete_remnawave_cert(
     return {"success": True}
 
 
+# ==================== Сохранённый пароль root ====================
+
+ROOT_PASSWORD_MIN_LENGTH = 8
+
+
+class SavedRootPassword(BaseModel):
+    password: str = Field(..., min_length=ROOT_PASSWORD_MIN_LENGTH, max_length=256)
+
+
+@router.get("/deploy/root-password")
+async def saved_root_password_status(
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(verify_auth),
+):
+    """Есть ли сохранённый пароль. Сам пароль наружу не отдаётся —
+    при установке его подставляет бэкенд (`use_saved_root_password`)."""
+    return {"saved": bool(await get_setting(SAVED_ROOT_PASSWORD_SETTING, db))}
+
+
+@router.put("/deploy/root-password")
+async def save_root_password(
+    data: SavedRootPassword,
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(verify_auth),
+):
+    await set_setting(SAVED_ROOT_PASSWORD_SETTING, data.password, db)
+    return {"success": True}
+
+
+@router.delete("/deploy/root-password")
+async def delete_saved_root_password(
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(verify_auth),
+):
+    await db.execute(
+        delete(PanelSettings).where(PanelSettings.key == SAVED_ROOT_PASSWORD_SETTING)
+    )
+    await db.commit()
+    return {"success": True}
+
+
+async def _load_saved_root_password() -> str:
+    async with async_session_maker() as db:
+        password = await get_setting(SAVED_ROOT_PASSWORD_SETTING, db)
+    if not password:
+        raise HTTPException(400, "Сохранённый пароль root не найден")
+    return password
+
+
 # ==================== Авторазвёртывание ноды ====================
 
 
@@ -155,6 +205,8 @@ class DeployRequest(BaseModel):
     socks5_proxy: Optional[str] = None
     ssh_preset: Optional[str] = None  # None | "recommended" | "maximum"
     new_root_password: Optional[str] = None
+    # Взять новый пароль root из сохранённого в панели вместо new_root_password
+    use_saved_root_password: bool = False
     haproxy_profile_id: Optional[int] = None
     firewall_profile_id: Optional[int] = None
     dnat_profile_id: Optional[int] = None
@@ -335,7 +387,9 @@ async def deploy_server(
 
     if req.ssh_preset and req.ssh_preset not in ("recommended", "maximum"):
         raise HTTPException(400, "Некорректный SSH-пресет")
-    if req.new_root_password is not None and len(req.new_root_password) < 8:
+    if req.use_saved_root_password:
+        req.new_root_password = await _load_saved_root_password()
+    if req.new_root_password is not None and len(req.new_root_password) < ROOT_PASSWORD_MIN_LENGTH:
         raise HTTPException(400, "Пароль root: минимум 8 символов")
 
     await _validate_remnawave_nginx_option(req)

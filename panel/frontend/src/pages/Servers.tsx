@@ -62,7 +62,12 @@ import { extractHost } from '../utils/format'
 import { describeAllowedDomains, nodeIsRestricted } from '../utils/nodeCapabilities'
 import { FAQIcon } from '../components/FAQ'
 import MigrationBanner from '../components/MigrationBanner'
-import DeployTargetFields, { DEPLOY_DEFAULTS, NGINX_DOMAIN_PLACEHOLDER, type DeployFormData } from '../components/servers/DeployTargetFields'
+import DeployTargetFields, {
+  DEPLOY_DEFAULTS,
+  NGINX_DOMAIN_PLACEHOLDER,
+  ROOT_PASSWORD_MIN_LENGTH,
+  type DeployFormData,
+} from '../components/servers/DeployTargetFields'
 import ExtraServerCard, { type ExtraTarget, type DeployStatus } from '../components/servers/ExtraServerCard'
 import InstallKeysPanel from '../components/servers/InstallKeysPanel'
 import ManualInstallBlock from '../components/servers/ManualInstallBlock'
@@ -591,6 +596,8 @@ export default function Servers() {
   const [primaryStatus, setPrimaryStatus] = useState<DeployStatus>('idle')
   const [extras, setExtras] = useState<ExtraTarget[]>([])
   const [savingCert, setSavingCert] = useState(false)
+  const [rootPasswordSaved, setRootPasswordSaved] = useState(false)
+  const [savingRootPassword, setSavingRootPassword] = useState(false)
   const [manualOpen, setManualOpen] = useState(false)
   const [manualCommand, setManualCommand] = useState<string | null>(null)
   const [manualCommandLoading, setManualCommandLoading] = useState(false)
@@ -729,6 +736,9 @@ export default function Servers() {
   useEffect(() => {
     if (!showForm || editingId) return
     loadRemnaCertProfiles()
+    serversApi.savedRootPassword()
+      .then(res => setRootPasswordSaved(res.data.saved))
+      .catch(() => {})
     haproxyProfilesApi.getProfiles()
       .then(res => setHaproxyProfiles(res.data))
       .catch(() => {})
@@ -811,6 +821,9 @@ export default function Servers() {
     setIsSubmitting(false)
   }
 
+  const usesSavedRootPassword = (d: DeployFormData) =>
+    d.changePassword && d.useSavedPassword && rootPasswordSaved
+
   // manual — полуавтоматический режим: SSH-доступ панели не нужен, остальное проверяется как обычно
   const validateDeployForm = (
     name: string,
@@ -830,7 +843,9 @@ export default function Servers() {
       if (!hasInline && !hasSaved) return t('servers.deploy_no_remna_cert')
     }
     if (d.installProxy && !d.proxyUrl.trim()) return t('servers.deploy_no_proxy')
-    if (d.changePassword && d.newPassword.length < 8) return t('servers.deploy_password_short')
+    if (d.changePassword && !usesSavedRootPassword(d) && d.newPassword.length < ROOT_PASSWORD_MIN_LENGTH) {
+      return t('servers.deploy_password_short')
+    }
     if (d.wildcardSslEnabled && d.wildcardReloadCmd.trim().length > 512) return t('servers.deploy_wildcard_cmd_too_long')
     if (d.wildcardSslEnabled && d.wildcardCertIds?.length === 0) return t('servers.deploy_wildcard_no_certs')
     if (d.installRemnawave && d.remnawaveNginxProfileId != null) {
@@ -866,7 +881,8 @@ export default function Servers() {
     install_proxy: d.installProxy,
     proxy_url: d.installProxy ? d.proxyUrl : null,
     ssh_preset: d.sshPreset === 'none' ? null : d.sshPreset,
-    new_root_password: d.changePassword ? d.newPassword : null,
+    new_root_password: d.changePassword && !usesSavedRootPassword(d) ? d.newPassword : null,
+    use_saved_root_password: usesSavedRootPassword(d),
     haproxy_profile_id: d.haproxyProfileId ?? null,
     firewall_profile_id: d.firewallProfileId ?? null,
     dnat_profile_id: d.dnatProfileId ?? null,
@@ -1177,6 +1193,32 @@ export default function Servers() {
       setDeploy(d => (d.remnaCertProfileId === id ? { ...d, remnaCertProfileId: null } : d))
     } catch {
       toast.error(t('servers.deploy_remna_save_failed'))
+    }
+  }
+
+  const handleSaveRootPassword = async (password: string): Promise<boolean> => {
+    if (rootPasswordSaved && !window.confirm(t('servers.deploy_password_replace_confirm'))) return false
+    setSavingRootPassword(true)
+    try {
+      await serversApi.saveRootPassword(password)
+      setRootPasswordSaved(true)
+      toast.success(t('servers.deploy_password_saved'))
+      return true
+    } catch {
+      toast.error(t('common.action_failed'))
+      return false
+    } finally {
+      setSavingRootPassword(false)
+    }
+  }
+
+  const handleDeleteRootPassword = async () => {
+    if (!window.confirm(t('servers.deploy_password_delete_confirm'))) return
+    try {
+      await serversApi.deleteSavedRootPassword()
+      setRootPasswordSaved(false)
+    } catch {
+      toast.error(t('common.action_failed'))
     }
   }
 
@@ -1749,6 +1791,10 @@ export default function Servers() {
                         savingReloadPreset={savingReloadPreset}
                         onSaveReloadPreset={handleSaveReloadPreset}
                         onDeleteReloadPreset={handleDeleteReloadPreset}
+                        rootPasswordSaved={rootPasswordSaved}
+                        savingRootPassword={savingRootPassword}
+                        onSaveRootPassword={handleSaveRootPassword}
+                        onDeleteRootPassword={handleDeleteRootPassword}
                         footerSlot={
                           <>
                             <ManualInstallBlock
@@ -1804,6 +1850,10 @@ export default function Servers() {
                         savingReloadPreset={savingReloadPreset}
                         onSaveReloadPreset={handleSaveReloadPreset}
                         onDeleteReloadPreset={handleDeleteReloadPreset}
+                        rootPasswordSaved={rootPasswordSaved}
+                        savingRootPassword={savingRootPassword}
+                        onSaveRootPassword={handleSaveRootPassword}
+                        onDeleteRootPassword={handleDeleteRootPassword}
                         disabled={isDeploying}
                       />
                     ))}
