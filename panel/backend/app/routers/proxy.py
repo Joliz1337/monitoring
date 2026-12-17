@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select, desc, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from typing import Optional, Any, AsyncGenerator, Awaitable, Callable
+from typing import Optional, AsyncGenerator, Awaitable, Callable
 from datetime import datetime, timezone
 import asyncio
 import copy
@@ -19,6 +19,7 @@ from app.auth import verify_auth
 from app.services import node_answer_copy, node_update_watcher, server_status, update_channel, upstream_commit
 from app.services.node_answer_copy import AnswerCopy, AnswerKind
 from app.services.latest_metrics import get_latest_metrics
+from app.services.nic_mode import pick_nic_mode
 from app.services.node_link import get_node_links
 from app.services.metrics_history import HistoryPeriod, load_history
 from app.services.metrics_rates import enrich_metrics_with_speeds
@@ -1240,6 +1241,17 @@ async def execute_command_stream_on_node(
 
 # ==================== System Optimizations ====================
 
+async def _load_nic_info(server: Server) -> dict:
+    """nic-info ноды (кэш 20 с) и режим, который для неё выберет «Авто»."""
+    from app.routers.system import get_cached_nic_info
+
+    async def _fetch() -> dict:
+        info = await proxy_request(server, "/api/system/nic-info", timeout=15.0)
+        return {**info, "auto_mode": pick_nic_mode(info)}
+
+    return await get_cached_nic_info(server.id, _fetch)
+
+
 @router.get("/{server_id}/system/nic-info")
 async def get_node_nic_info(
     server_id: int,
@@ -1247,14 +1259,7 @@ async def get_node_nic_info(
     _: dict = Depends(verify_auth)
 ):
     """Get NIC tuning mode and hardware multiqueue capabilities (per-server cache 20s)."""
-    from app.routers.system import get_cached_nic_info
-
-    server = await get_server_by_id(server_id, db)
-
-    async def _fetch() -> Any:
-        return await proxy_request(server, "/api/system/nic-info", timeout=15.0)
-
-    return await get_cached_nic_info(server_id, _fetch)
+    return await _load_nic_info(await get_server_by_id(server_id, db))
 
 
 @router.post("/{server_id}/system/optimizations/apply")
@@ -1268,7 +1273,8 @@ async def apply_node_optimizations(
     Apply system optimizations to a node.
 
     Fetches latest configs from GitHub and applies them.
-    Accepts optional body with nic_mode: "rps" (default), "multiqueue", or "hybrid".
+    Accepts optional body with nic_mode: "rps" (default), "multiqueue", "hybrid",
+    or "auto" — the panel picks one of the three by the node's cards.
     """
     from app.routers.settings import cpu_affinity_enabled
     from app.routers.system import (
@@ -1321,6 +1327,9 @@ async def apply_node_optimizations(
             status_code=502,
             detail=f"Failed to fetch tuning inputs from GitHub: {', '.join(missing)}",
         )
+
+    if nic_mode == "auto":
+        nic_mode = (await _load_nic_info(server))["auto_mode"]
 
     if nic_mode == "hybrid" and not github_data.get("hybrid_tune_content"):
         raise HTTPException(

@@ -4,13 +4,14 @@ Defines how incoming packet processing is spread across cores. Untuned, interrup
 
 | Mode | When it fits |
 |---|---|
-| Hardware queues | The card supports multiple queues and has at least as many as there are cores. The most efficient option |
-| Hybrid | Fewer queues than cores (common on desktop Intel chips). Hardware queues on some cores, software distribution on the rest |
+| Auto | Fits almost always. The panel looks at the card's queues and the core count and takes one of the modes below |
+| Hardware queues | The card has three or more queues, or at least as many as there are cores. The most efficient option |
+| Hybrid | Only two queues and more cores than that. Hardware queues on some cores, software distribution on the rest |
 | Software | The card has no queues at all. Works everywhere, but processing costs more |
-| Auto-detect | The node checks how many queues the card supports and picks the mode |
 
 ## Good to know
 
+- Cards joined in LACP are tuned one by one. A single-queue card next to a multi-queue one gets software distribution in any mode.
 - To see the queue count on a node: `ethtool -l <interface>`, the Combined line under preset maximums.
 - The modes are mutually exclusive: switching removes the previous configuration automatically.
 - Settings are re-applied on every boot, so they survive reboots and plan changes.

@@ -25,14 +25,19 @@ import { systemApi, reservedPortsApi, VersionBaseInfo, SingleNodeVersion, NicInf
 import { Skeleton } from '../components/ui/Skeleton'
 import { FAQIcon } from '../components/FAQ'
 import { Tooltip } from '../components/ui/Tooltip'
+import { ServerFolderList } from '../components/servers/ServerFolderList'
 import { useSettingsStore } from '../stores/settingsStore'
 
 type LoadState = 'pending' | 'loading' | 'loaded' | 'error'
+
+const COLLAPSED_FOLDERS_KEY = 'sys_opt_collapsed_folders'
+const COLLAPSED_PORT_FOLDERS_KEY = 'sys_opt_ports_collapsed_folders'
 
 interface NodeState {
   id: number
   name: string
   url: string
+  folder: string | null
   loadState: LoadState
   status: 'online' | 'offline'
   version: string | null
@@ -125,7 +130,7 @@ export default function SystemOptimizations() {
     }
   }
 
-  const DROPDOWN_MAX_HEIGHT = 280
+  const DROPDOWN_MAX_HEIGHT = 350
 
   useLayoutEffect(() => {
     const activeId = modeDropdown ?? confirmRemove
@@ -155,7 +160,7 @@ export default function SystemOptimizations() {
         const next = new Map(prev)
         const existing = next.get(nodeId)
         next.set(nodeId, {
-          id: data.id, name: data.name, url: data.url,
+          id: data.id, name: data.name, url: data.url, folder: existing?.folder ?? null,
           loadState: 'loaded', status: data.status,
           version: opt.version, installed: opt.installed,
           nicMode: opt.nic_mode || 'none',
@@ -224,7 +229,7 @@ export default function SystemOptimizations() {
       const initialNodes = new Map<number, NodeState>()
       for (const n of resp.data.nodes) {
         initialNodes.set(n.id, {
-          id: n.id, name: n.name, url: n.url,
+          id: n.id, name: n.name, url: n.url, folder: n.folder,
           loadState: 'pending', status: 'offline',
           version: null, installed: false, nicMode: 'none', optProfile: null,
           drift: false, driftDetail: null,
@@ -323,8 +328,11 @@ export default function SystemOptimizations() {
     }
   }
 
+  // Нода ответила, поэтому про её оптимизации что-то известно
+  const isKnown = (node: NodeState): boolean => node.loadState === 'loaded' && node.status === 'online'
+
   const needsUpdate = (node: NodeState): boolean => {
-    if (!node.installed) return Boolean(baseInfo?.optimizations?.latest_version)
+    if (!isKnown(node) || !node.installed) return false
     // Drift alone is enough: the config on disk may match the current VERSION
     // and still be wrong for this host, because every size-dependent value was
     // derived from the RAM/CPU it had at render time.
@@ -336,10 +344,10 @@ export default function SystemOptimizations() {
   // Цели кнопки «Обновить все»: онлайн-ноды с оптимизациями, у которых есть
   // обновление; на dev-канале — все такие ноды независимо от версии
   const isBulkUpdateTarget = (node: NodeState): boolean =>
-    node.loadState === 'loaded' && node.status === 'online' && node.installed && (isDevChannel || needsUpdate(node))
+    isKnown(node) && node.installed && (isDevChannel || needsUpdate(node))
 
   // Bulk re-apply preserving each node's own profile (vpn/panel) and NIC mode.
-  // A node with NIC mode "none" gets the safe software default (rps).
+  // A node with NIC mode "none" gets the one that fits its cards (auto).
   // Все ноды разом, без пула: файлы с GitHub бэкенд качает один раз на волну,
   // а число одновременных запросов ограничивают потоки HTTP/2 браузера к панели
   const handleUpdateAll = async () => {
@@ -350,7 +358,7 @@ export default function SystemOptimizations() {
     setUpdatingAll(true)
     await Promise.all(targets.map(node => {
       const profile = node.optProfile || 'vpn'
-      const nic = node.nicMode === 'multiqueue' || node.nicMode === 'hybrid' ? node.nicMode : 'rps'
+      const nic = node.nicMode === 'none' ? 'auto' : node.nicMode
       return handleApply(node.id, node.name, nic, profile)
     }))
     setUpdatingAll(false)
@@ -375,18 +383,48 @@ export default function SystemOptimizations() {
     }
   }
 
-  // Группировка нод
   const nodesList = Array.from(nodes.values())
-  const unassigned = nodesList.filter(n => n.loadState === 'loaded' && n.status === 'online' && !n.installed)
-  const vpnNodes = nodesList.filter(n => n.installed && (n.optProfile === 'vpn' || !n.optProfile))
-  const panelNodes = nodesList.filter(n => n.installed && n.optProfile === 'panel')
-  // Недоступные ноды (ошибка подключения) не показываем вовсе — про их оптимизации ничего не известно
-  const stillLoading = nodesList.filter(n => (n.loadState === 'pending' || n.loadState === 'loading') && !n.installed)
   const updatableCount = nodesList.filter(isBulkUpdateTarget).length
 
-  // Рендер карточки ноды
-  // Диагностика NIC/CPU: аппаратный multiqueue, число очередей, ядра/потоки —
-  // оператор выбирает режим сам, без авто-рекомендации
+  // Что требует внимания в папке. Недоступные ноды не считаем: про их оптимизации ничего не известно
+  const renderFolderBadges = (members: NodeState[]) => {
+    const outdated = members.filter(needsUpdate).length
+    const missing = members.filter(n => isKnown(n) && !n.installed).length
+    return (
+      <>
+        {outdated > 0 && (
+          <span className="px-2 py-0.5 text-2xs font-medium bg-accent-500/20 text-accent-400 rounded-full whitespace-nowrap">
+            {t('sys_opt.folder_outdated', { count: outdated })}
+          </span>
+        )}
+        {missing > 0 && (
+          <span className="px-2 py-0.5 text-2xs font-medium bg-dark-700/50 text-dark-400 rounded-full whitespace-nowrap">
+            {t('sys_opt.folder_missing', { count: missing })}
+          </span>
+        )}
+      </>
+    )
+  }
+
+  // Первый пункт списка режимов: режим под карты ноды подбирает панель
+  const renderAutoMode = (node: NodeState, profile: string) => (
+    <button
+      onClick={() => handleApply(node.id, node.name, 'auto', profile)}
+      className="w-full px-3 py-2 text-left text-xs hover:bg-dark-700 transition-colors flex items-center gap-2 border-b border-dark-700"
+    >
+      <Cpu className="w-3.5 h-3.5 text-success" />
+      <div className="flex-1">
+        <div className="text-dark-200">{t('sys_opt.nic_auto')}</div>
+        <div className="text-2xs text-dark-500">
+          {node.nicInfo
+            ? t('sys_opt.auto_pick', { mode: getNicModeLabel(node.nicInfo.auto_mode) })
+            : t('sys_opt.auto_desc')}
+        </div>
+      </div>
+    </button>
+  )
+
+  // Диагностика NIC/CPU: аппаратный multiqueue, число очередей, ядра/потоки
   const renderNicDiag = (nicInfo: NicInfo) => {
     const maxQueues = nicInfo.interfaces.reduce((m, i) => Math.max(m, i.max_hw_queues), 0)
     return (
@@ -412,18 +450,19 @@ export default function SystemOptimizations() {
     )
   }
 
-  const renderNodeCard = (node: NodeState, _defaultProfile?: string) => {
+  const renderNodeCard = (node: NodeState) => {
     const isApplying = applyingNodes.has(node.id)
     const isRemoving = removingNodes.has(node.id)
     const isBusy = isApplying || isRemoving
     const result = results[`node-${node.id}`]
     const isNodeLoading = node.loadState === 'pending' || node.loadState === 'loading'
-    const updateAvailable = node.loadState === 'loaded' && node.status === 'online' && needsUpdate(node)
+    const updateAvailable = needsUpdate(node)
     const showModeDropdown = modeDropdown === node.id
     const showConfirmRemove = confirmRemove === node.id
     const mqSupported = node.nicInfo?.multiqueue_supported ?? false
     const optAllowed = allows(node.id, 'system', 'write')
-    const currentProfile = node.optProfile || 'vpn'
+    const currentProfile = node.installed ? node.optProfile || 'vpn' : null
+    const ProfileIcon = currentProfile === 'panel' ? Monitor : Shield
     const hasOpenDropdown = showModeDropdown || showConfirmRemove
 
     return (
@@ -434,7 +473,7 @@ export default function SystemOptimizations() {
         animate={{ opacity: 1, y: 0 }}
         layout
       >
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <div className={`w-10 h-10 rounded-xl flex items-center justify-center border shrink-0
               ${isNodeLoading ? 'bg-dark-800/50 border-dark-700/30 animate-pulse'
@@ -452,11 +491,20 @@ export default function SystemOptimizations() {
               <div className="flex items-center gap-2 mt-0.5 flex-wrap">
                 {isNodeLoading ? <Skeleton className="h-3 w-20" /> : (
                   <>
-                    <span className="text-xs text-dark-500">
-                      {node.installed
-                        ? (node.version ? `v${node.version}` : t('sys_opt.legacy'))
-                        : t('sys_opt.not_installed')}
-                    </span>
+                    {/* Недоступная нода: стоят ли на ней оптимизации, неизвестно */}
+                    {(node.installed || node.status === 'online') && (
+                      <span className="text-xs text-dark-500">
+                        {node.installed
+                          ? (node.version ? `v${node.version}` : t('sys_opt.legacy'))
+                          : t('sys_opt.not_installed')}
+                      </span>
+                    )}
+                    {currentProfile && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-2xs font-medium rounded-full border bg-dark-700/50 text-dark-300 border-dark-600/50">
+                        <ProfileIcon className={`w-3.5 h-3.5 ${currentProfile === 'panel' ? 'text-emerald-400' : 'text-accent-400'}`} />
+                        {currentProfile === 'panel' ? t('sys_opt.profile_panel') : t('sys_opt.profile_vpn')}
+                      </span>
+                    )}
                     {/* Статус версии — рядом с самой версией, чтобы справа оставались только действия */}
                     {node.status === 'online' && updateAvailable && !isBusy && !result && (
                       <Tooltip label={node.driftDetail} maxWidth={320}>
@@ -474,7 +522,7 @@ export default function SystemOptimizations() {
                         {t('sys_opt.nic_label')}: {getNicModeLabel(node.nicMode)}
                       </span>
                     )}
-                    {node.installed && !node.nodeOutdated && node.nicInfo && renderNicDiag(node.nicInfo)}
+                    {!node.nodeOutdated && node.nicInfo && renderNicDiag(node.nicInfo)}
                     {node.nodeOutdated && (
                       <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-2xs font-medium rounded-full border bg-warning/20 text-warning border-warning/30">
                         <AlertTriangle className="w-3.5 h-3.5" />
@@ -488,7 +536,7 @@ export default function SystemOptimizations() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0 relative">
+          <div className="flex items-center gap-2 shrink-0 relative self-end sm:self-auto">
             <AnimatePresence>
               {result && (
                 <motion.div
@@ -517,7 +565,7 @@ export default function SystemOptimizations() {
                   ref={(el) => { if (el) applyTriggerRefs.current.set(node.id, el) }}
                   onClick={() => { setProfileChoice(null); setModeDropdown(showModeDropdown ? null : node.id) }}
                   disabled={isBusy || !optAllowed}
-                  className="btn btn-secondary text-xs px-2.5 py-1.5"
+                  className={`btn ${node.installed ? 'btn-secondary' : 'btn-primary'} text-xs px-2.5 py-1.5`}
                   whileHover={{ scale: 1.05 }}
                   whileTap={{ scale: 0.95 }}
                 >
@@ -537,6 +585,10 @@ export default function SystemOptimizations() {
                     >
                       {!profileChoice ? (
                         <>
+                          <div className="px-3 py-1.5 text-2xs text-dark-500 border-b border-dark-700 flex items-center gap-1">
+                            {t('sys_opt.profile')}
+                            <FAQIcon screen="SYS_OPT_PROFILE" size="sm" />
+                          </div>
                           <button
                             onClick={() => setProfileChoice('vpn')}
                             className={`w-full px-3 py-2.5 text-left text-xs hover:bg-dark-700 transition-colors flex items-center gap-2 ${currentProfile === 'vpn' ? 'bg-dark-700/50' : ''}`}
@@ -571,6 +623,7 @@ export default function SystemOptimizations() {
                             {profileChoice === 'vpn' ? t('sys_opt.profile_vpn') : t('sys_opt.profile_panel')}
                             <FAQIcon screen="SYS_OPT_NIC_MODE" size="sm" />
                           </div>
+                          {renderAutoMode(node, profileChoice)}
                           {mqSupported && (
                             <button
                               onClick={() => handleApply(node.id, node.name, 'hybrid', profileChoice)}
@@ -654,168 +707,6 @@ export default function SystemOptimizations() {
                   )}
                 </AnimatePresence>
               </div>
-            )}
-          </div>
-        </div>
-      </motion.div>
-    )
-  }
-
-  // Рендер карточки неназначенной ноды — с выбором профиля
-  const renderUnassignedCard = (node: NodeState) => {
-    const isApplying = applyingNodes.has(node.id)
-    const result = results[`node-${node.id}`]
-    const showModeDropdown = modeDropdown === node.id
-    const mqSupported = node.nicInfo?.multiqueue_supported ?? false
-    const optAllowed = allows(node.id, 'system', 'write')
-
-    return (
-      <motion.div
-        key={node.id}
-        className={`card group hover:border-dark-700 transition-all overflow-visible ${showModeDropdown ? 'relative z-50' : ''}`}
-        initial={{ opacity: 0, y: 20 }}
-        animate={{ opacity: 1, y: 0 }}
-        layout
-      >
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl flex items-center justify-center border bg-gradient-to-br from-dark-700 to-dark-800 border-dark-700/50 shrink-0">
-              <ServerIcon className="w-4 h-4 text-accent-500" />
-            </div>
-            <div>
-              <h3 className="font-semibold text-dark-100 flex items-center gap-2 text-sm">
-                {node.name}
-                <span className="w-1.5 h-1.5 rounded-full bg-success" />
-              </h3>
-              <div className="flex items-center gap-2 mt-0.5 flex-wrap">
-                <span className="text-xs text-dark-500">{t('sys_opt.not_installed')}</span>
-                {node.nicInfo && renderNicDiag(node.nicInfo)}
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0 relative">
-            <AnimatePresence>
-              {result && (
-                <motion.div
-                  className={`flex items-center gap-1 text-xs px-2 py-1 rounded-lg ${result.success ? 'text-success bg-success/10' : 'text-danger bg-danger/10'}`}
-                  initial={{ opacity: 0, scale: 0.8 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0, scale: 0.8 }}
-                >
-                  {isApplying ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    : result.success ? <CheckCircle2 className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
-                  <span className="max-w-[120px] truncate">{result.message}</span>
-                </motion.div>
-              )}
-            </AnimatePresence>
-
-            {!node.nodeOutdated && (
-              <div className="relative">
-                <motion.button
-                  ref={(el) => { if (el) applyTriggerRefs.current.set(node.id, el) }}
-                  onClick={() => {
-                    setProfileChoice(null)
-                    setModeDropdown(showModeDropdown ? null : node.id)
-                  }}
-                  disabled={isApplying || !optAllowed}
-                  className="btn btn-primary text-xs px-2.5 py-1.5"
-                  whileHover={{ scale: 1.05 }}
-                  whileTap={{ scale: 0.95 }}
-                >
-                  {isApplying ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-                  {t('sys_opt.apply')}
-                  <ChevronDown className="w-3.5 h-3.5" />
-                </motion.button>
-
-                <AnimatePresence>
-                  {showModeDropdown && !isApplying && (
-                    <motion.div
-                      className={`absolute right-0 ${dropdownUp ? 'bottom-full mb-1' : 'top-full mt-1'} z-50 bg-dark-800 border border-dark-700 rounded-xl shadow-xl overflow-hidden min-w-[240px]`}
-                      initial={{ opacity: 0, y: dropdownUp ? 5 : -5, scale: 0.95 }}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={{ opacity: 0, y: dropdownUp ? 5 : -5, scale: 0.95 }}
-                      transition={{ duration: 0.15 }}
-                    >
-                      {!profileChoice ? (
-                        <>
-                          <button
-                            onClick={() => setProfileChoice('vpn')}
-                            className="w-full px-3 py-2.5 text-left text-xs hover:bg-dark-700 transition-colors flex items-center gap-2"
-                          >
-                            <Shield className="w-4 h-4 text-accent-400" />
-                            <div>
-                              <div className="text-dark-200 font-medium">{t('sys_opt.profile_vpn')}</div>
-                              <div className="text-2xs text-dark-500">{t('sys_opt.profile_vpn_desc')}</div>
-                            </div>
-                          </button>
-                          <button
-                            onClick={() => setProfileChoice('panel')}
-                            className="w-full px-3 py-2.5 text-left text-xs hover:bg-dark-700 transition-colors flex items-center gap-2 border-t border-dark-700"
-                          >
-                            <Monitor className="w-4 h-4 text-emerald-400" />
-                            <div>
-                              <div className="text-dark-200 font-medium">{t('sys_opt.profile_panel')}</div>
-                              <div className="text-2xs text-dark-500">{t('sys_opt.profile_panel_desc')}</div>
-                            </div>
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <div className="px-3 py-1.5 text-2xs text-dark-500 border-b border-dark-700 flex items-center gap-1">
-                            <button onClick={() => setProfileChoice(null)} className="text-accent-400 hover:underline">&larr;</button>
-                            {profileChoice === 'vpn' ? t('sys_opt.profile_vpn') : t('sys_opt.profile_panel')}
-                            <FAQIcon screen="SYS_OPT_NIC_MODE" size="sm" />
-                          </div>
-                          {mqSupported && (
-                            <button
-                              onClick={() => handleApply(node.id, node.name, 'hybrid', profileChoice)}
-                              className="w-full px-3 py-2 text-left text-xs hover:bg-dark-700 transition-colors flex items-center gap-2"
-                            >
-                              <Cpu className="w-3.5 h-3.5 text-teal-400" />
-                              <div>
-                                <div className="text-dark-200 flex items-center gap-1.5">
-                                  {t('sys_opt.nic_hybrid')}
-                                </div>
-                                <div className="text-2xs text-dark-500">{t('sys_opt.hybrid_desc')}</div>
-                              </div>
-                            </button>
-                          )}
-                          {mqSupported && (
-                            <button
-                              onClick={() => handleApply(node.id, node.name, 'multiqueue', profileChoice)}
-                              className="w-full px-3 py-2 text-left text-xs hover:bg-dark-700 transition-colors flex items-center gap-2 border-t border-dark-700"
-                            >
-                              <Cpu className="w-3.5 h-3.5 text-purple-400" />
-                              <div>
-                                <div className="text-dark-200">{t('sys_opt.nic_multiqueue')}</div>
-                                <div className="text-2xs text-dark-500">{t('sys_opt.mq_desc')}</div>
-                              </div>
-                            </button>
-                          )}
-                          <button
-                            onClick={() => handleApply(node.id, node.name, 'rps', profileChoice)}
-                            className={`w-full px-3 py-2 text-left text-xs hover:bg-dark-700 transition-colors flex items-center gap-2 ${mqSupported ? 'border-t border-dark-700' : ''}`}
-                          >
-                            <Cpu className="w-3.5 h-3.5 text-accent-400" />
-                            <div>
-                              <div className="text-dark-200">{t('sys_opt.nic_rps')}</div>
-                              <div className="text-2xs text-dark-500">{t('sys_opt.rps_desc')}</div>
-                            </div>
-                          </button>
-                        </>
-                      )}
-                    </motion.div>
-                  )}
-                </AnimatePresence>
-              </div>
-            )}
-
-            {node.nodeOutdated && (
-              <span className="inline-flex items-center gap-1 px-2 py-1 text-2xs font-medium rounded-full border bg-warning/20 text-warning border-warning/30">
-                <AlertTriangle className="w-3.5 h-3.5" />
-                {t('sys_opt.node_outdated')}
-              </span>
             )}
           </div>
         </div>
@@ -973,41 +864,49 @@ export default function SystemOptimizations() {
               exit={{ opacity: 0, height: 0 }}
               className="overflow-hidden"
             >
-              <div className="mt-4 pt-3 border-t border-dark-800/60 space-y-2">
-                {rpConfig.servers.length === 0 && (
+              <div className="mt-4 pt-3 border-t border-dark-800/60">
+                {rpConfig.servers.length === 0 ? (
                   <p className="text-xs text-dark-500">{t('sys_opt.no_nodes')}</p>
-                )}
-                {rpConfig.servers.map(s => (
-                  <div key={s.id} className="flex items-center gap-2">
-                    <span className="text-sm text-dark-300 w-44 truncate flex-shrink-0" title={s.name}>
-                      {s.name}
-                    </span>
-                    {s.supported ? (
-                      <>
-                        <input
-                          value={rpServerPorts[s.id] ?? ''}
-                          onChange={e => setRpServerPorts(prev => ({ ...prev, [s.id]: e.target.value }))}
-                          placeholder={t('sys_opt.reserved_ports_placeholder')}
-                          className="input flex-1 font-mono text-sm"
-                        />
-                        <button
-                          onClick={() => saveServerReservedPorts(s.id)}
-                          disabled={rpSavingServer !== null}
-                          className="btn btn-secondary flex-shrink-0 text-xs"
-                        >
-                          {rpSavingServer === s.id
-                            ? <Loader2 className="w-4 h-4 animate-spin" />
-                            : <Check className="w-4 h-4" />}
-                          {t('common.save')}
-                        </button>
-                      </>
-                    ) : (
-                      <span className="text-xs text-warning">
-                        {t('sys_opt.reserved_ports_node_old', { version: rpConfig.min_node_version })}
-                      </span>
+                ) : (
+                  <ServerFolderList
+                    servers={rpConfig.servers.map(s => ({
+                      ...s, url: nodes.get(s.id)?.url ?? '', folder: nodes.get(s.id)?.folder ?? null,
+                    }))}
+                    collapsedKey={COLLAPSED_PORT_FOLDERS_KEY}
+                    itemsClassName="space-y-2"
+                    renderServer={s => (
+                      <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                        <span className="text-sm text-dark-300 w-full sm:w-44 truncate flex-shrink-0" title={s.name}>
+                          {s.name}
+                        </span>
+                        {s.supported ? (
+                          <>
+                            <input
+                              value={rpServerPorts[s.id] ?? ''}
+                              onChange={e => setRpServerPorts(prev => ({ ...prev, [s.id]: e.target.value }))}
+                              placeholder={t('sys_opt.reserved_ports_placeholder')}
+                              className="input flex-1 min-w-0 font-mono text-sm"
+                            />
+                            <button
+                              onClick={() => saveServerReservedPorts(s.id)}
+                              disabled={rpSavingServer !== null}
+                              className="btn btn-secondary flex-shrink-0 text-xs"
+                            >
+                              {rpSavingServer === s.id
+                                ? <Loader2 className="w-4 h-4 animate-spin" />
+                                : <Check className="w-4 h-4" />}
+                              {t('common.save')}
+                            </button>
+                          </>
+                        ) : (
+                          <span className="text-xs text-warning">
+                            {t('sys_opt.reserved_ports_node_old', { version: rpConfig.min_node_version })}
+                          </span>
+                        )}
+                      </div>
                     )}
-                  </div>
-                ))}
+                  />
+                )}
               </div>
             </motion.div>
           )}
@@ -1020,63 +919,13 @@ export default function SystemOptimizations() {
           <p className="text-dark-400">{t('sys_opt.no_nodes')}</p>
         </div>
       ) : (
-        <>
-          {/* Unassigned nodes — top */}
-          {(unassigned.length > 0 || stillLoading.length > 0) && (
-            <div className="mb-6">
-              <h2 className="text-sm font-semibold text-dark-400 mb-3 flex items-center gap-2">
-                <ServerIcon className="w-4 h-4" />
-                {t('sys_opt.unassigned')}
-                <span className="text-dark-500 font-normal">({unassigned.length + stillLoading.length})</span>
-              </h2>
-              <div className="space-y-2">
-                {unassigned.map(n => renderUnassignedCard(n))}
-                {stillLoading.map(n => renderNodeCard(n))}
-              </div>
-            </div>
-          )}
-
-          {/* Two columns: VPN | Panel */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* VPN column */}
-            <div>
-              <h2 className="text-sm font-semibold text-dark-300 mb-3 flex items-center gap-2">
-                <Shield className="w-4 h-4 text-accent-400" />
-                {t('sys_opt.vpn_nodes')}
-                <FAQIcon screen="SYS_OPT_PROFILE" size="sm" />
-                <span className="text-dark-500 font-normal">({vpnNodes.length})</span>
-              </h2>
-              {vpnNodes.length === 0 ? (
-                <div className="card text-center py-8 border-dashed">
-                  <p className="text-xs text-dark-500">{t('sys_opt.no_nodes')}</p>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {vpnNodes.map(n => renderNodeCard(n, 'vpn'))}
-                </div>
-              )}
-            </div>
-
-            {/* Panel column */}
-            <div>
-              <h2 className="text-sm font-semibold text-dark-300 mb-3 flex items-center gap-2">
-                <Monitor className="w-4 h-4 text-emerald-400" />
-                {t('sys_opt.panel_nodes')}
-                <FAQIcon screen="SYS_OPT_PROFILE" size="sm" />
-                <span className="text-dark-500 font-normal">({panelNodes.length})</span>
-              </h2>
-              {panelNodes.length === 0 ? (
-                <div className="card text-center py-8 border-dashed">
-                  <p className="text-xs text-dark-500">{t('sys_opt.no_nodes')}</p>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {panelNodes.map(n => renderNodeCard(n, 'panel'))}
-                </div>
-              )}
-            </div>
-          </div>
-        </>
+        <ServerFolderList
+          servers={nodesList}
+          collapsedKey={COLLAPSED_FOLDERS_KEY}
+          folderBadges={renderFolderBadges}
+          itemsClassName="grid grid-cols-1 xl:grid-cols-2 gap-2"
+          renderServer={renderNodeCard}
+        />
       )}
 
       {/* Info card */}

@@ -1590,6 +1590,8 @@ export interface NicInfo {
   cpu_cores: number
   cpu_threads: number
   interfaces: NicInterface[]
+  // Режим, который панель применит при выборе «Авто»
+  auto_mode: string
 }
 
 export interface RemoveOptimizationsResponse {
