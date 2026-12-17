@@ -24,14 +24,14 @@
 # Testability: every host fact can be overridden, and every output redirected,
 # so the whole matrix is checkable in CI with no privileges and no VM:
 #   MON_FACT_MEMKB, MON_FACT_CPUS, MON_FACT_PAGESIZE, MON_FACT_LINK_MBPS,
-#   MON_FACT_MTU, MON_FACT_FILENR
+#   MON_FACT_UPLINK_MBPS, MON_FACT_MTU, MON_FACT_FILENR
 #   MON_RENDER_ROOT=/tmp/x   prefix for every output path
 #   MON_RENDER_DRYRUN=1      skip sysctl/systemctl/modprobe entirely
 #
 
 set -u
 
-FORMULA_VERSION="1.7.0"
+FORMULA_VERSION="1.8.0"
 FACTS_SCHEMA=1
 
 # Гранулярность округления MemTotal вниз. Мирится с джиттером MemTotal между
@@ -159,6 +159,26 @@ collect_facts() {
         done
     fi
     [ "${LINK_MBPS:-0}" -ge 1 ] 2>/dev/null || LINK_MBPS=1000
+
+    # What the host can receive: a bond takes traffic on all its ports at once.
+    # Kept apart from LINK_MBPS, which is part of facts_hash — node agents
+    # recompute that one with their own formula.
+    if [ -n "${MON_FACT_LINK_MBPS:-}${MON_FACT_UPLINK_MBPS:-}" ]; then
+        UPLINK_MBPS="${MON_FACT_UPLINK_MBPS:-$LINK_MBPS}"
+    else
+        UPLINK_MBPS=$LINK_MBPS
+        local bond port sum
+        for bond in /sys/class/net/*/bonding; do
+            # One port at a time carries traffic in this mode
+            grep -qs active-backup "$bond/mode" && continue
+            sum=0
+            for port in $(cat "$bond/slaves" 2>/dev/null); do
+                s=$(cat "/sys/class/net/$port/speed" 2>/dev/null || echo 0)
+                [[ "$s" =~ ^[0-9]+$ ]] && sum=$(( sum + s ))
+            done
+            [ "$sum" -gt "$UPLINK_MBPS" ] && UPLINK_MBPS=$sum
+        done
+    fi
 
     # MTU of the default-route interface: SYNPROXY --mss must match the real path.
     if [ -n "${MON_FACT_MTU:-}" ]; then
@@ -400,7 +420,7 @@ compute_reserved_ports() {
 
 compute_antiddos() {
     # 700 B average frame is the pessimistic case for a flood of small packets.
-    NIC_PPS_CAP=$(( LINK_MBPS * 1000000 / 8 / 700 ))
+    NIC_PPS_CAP=$(( UPLINK_MBPS * 1000000 / 8 / 700 ))
     PPS_THRESHOLD=$(imax 20000 "$(imin $(( NIC_PPS_CAP * 60 / 100 )) $(( CPUS * 60000 )))")
     SYNCOOKIE_DELTA=$(imax 200 $(( CPUS * 200 )))
     CONNTRACK_DROP_DELTA=$(imax 20 $(( CONNTRACK_MAX / 8192 )))
@@ -593,6 +613,8 @@ assert_no_duplicate_keys() {
 # A key must have exactly one home: shared or profile, never both.
 assert_no_profile_overlap() {
     local common=$1 profile=$2 both
+    # sort and comm of Ubuntu 26.04 (uutils) disagree on the order in en_US.UTF-8
+    local -x LC_ALL=C
     both=$(comm -12 \
         <(grep -oE '^[[:space:]]*[a-z][a-z0-9_.]*[[:space:]]*=' "$common" | tr -d ' \t=' | sort -u) \
         <(grep -oE '^[[:space:]]*[a-z][a-z0-9_.]*[[:space:]]*=' "$profile" | tr -d ' \t=' | sort -u))
@@ -1050,7 +1072,7 @@ do_facts() {
     # the renderer would refuse to install.
     verify_invariants
     echo "# facts"
-    for v in MEM_KB MEM_KB_RAW MEM_MB CPUS PAGE PAGES LINK_MBPS MTU FILE_NR \
+    for v in MEM_KB MEM_KB_RAW MEM_MB CPUS PAGE PAGES LINK_MBPS UPLINK_MBPS MTU FILE_NR \
              NR_OPEN_CURRENT UNIT_NOFILE_MAX; do
         eval "echo \"$v=\$$v\""
     done

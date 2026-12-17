@@ -203,8 +203,9 @@ MSG_EN[optimizations_applied]="System optimizations applied!"
 MSG_EN[applied]="applied"
 MSG_EN[not_applied]="not applied"
 MSG_EN[opt_select_mode]="Select NIC queue mode:"
-MSG_EN[opt_mode_multiqueue]="Multi-queue NIC (hardware multiqueue only)"
-MSG_EN[opt_mode_hybrid]="Hybrid (hardware multi-queue + RPS on remaining cores) — recommended when CPU cores > HW queues"
+MSG_EN[opt_mode_auto]="Auto (recommended), will be applied"
+MSG_EN[opt_mode_multiqueue]="Multi-queue NIC (hardware queues, RPS only for single-queue cards)"
+MSG_EN[opt_mode_hybrid]="Hybrid (hardware multi-queue + RPS on remaining cores)"
 MSG_EN[opt_mode_singlequeue]="Single-queue NIC (software RPS only)"
 MSG_EN[nic_hw_detect]="Hardware multiqueue detection"
 MSG_EN[nic_hw_supported]="supported"
@@ -388,8 +389,9 @@ MSG_RU[optimizations_applied]="Системные оптимизации при�
 MSG_RU[applied]="применены"
 MSG_RU[not_applied]="не применены"
 MSG_RU[opt_select_mode]="Выберите режим сетевой карты:"
-MSG_RU[opt_mode_multiqueue]="Multi-queue NIC (только аппаратный multiqueue)"
-MSG_RU[opt_mode_hybrid]="Hybrid (аппаратный multi-queue + RPS на свободные ядра) — рекомендуется, если ядер больше чем HW-очередей"
+MSG_RU[opt_mode_auto]="Авто (рекомендуется), будет применён"
+MSG_RU[opt_mode_multiqueue]="Multi-queue NIC (аппаратные очереди, RPS только одноочередным картам)"
+MSG_RU[opt_mode_hybrid]="Hybrid (аппаратный multi-queue + RPS на свободные ядра)"
 MSG_RU[opt_mode_singlequeue]="Обычная NIC (только программный RPS)"
 MSG_RU[nic_hw_detect]="Определение аппаратного multiqueue"
 MSG_RU[nic_hw_supported]="поддерживается"
@@ -1072,7 +1074,6 @@ remove_rps() {
             echo 0 > "$rx_dir/rps_flow_cnt" 2>/dev/null || true
         done
     done
-    echo 0 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
 
     timeout "$TIMEOUT_SYSTEMCTL" systemctl daemon-reload >/dev/null 2>&1 || true
 
@@ -1124,7 +1125,6 @@ remove_hybrid() {
             echo 0 > "$rx_dir/rps_flow_cnt" 2>/dev/null || true
         done
     done
-    echo 0 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
 
     timeout "$TIMEOUT_SYSTEMCTL" systemctl daemon-reload >/dev/null 2>&1 || true
 
@@ -1288,19 +1288,19 @@ detect_multiqueue_support() {
 # Авто-выбор NIC-режима по числу аппаратных очередей и CPU.
 # Выводит: multiqueue (очередей хватает на все ядра либо их 3+),
 # hybrid (1<очередей<3 и меньше ядер), rps (нет аппаратного multiqueue).
+# Порты бонда считаются наравне с остальными картами. Решает самая сильная карта:
+# слабые рядом с ней *-tune.sh настраивают каждую по её числу очередей.
+# То же правило у панели — panel/backend/app/services/nic_mode.py.
 auto_detect_nic_mode() {
     local cpu_count max_q=0 q dev_path
     cpu_count=$(nproc 2>/dev/null || echo 1)
-    if command -v ethtool &>/dev/null; then
-        for dev_path in /sys/class/net/*; do
-            [ -d "$dev_path/device" ] || continue
-            [ -d "$dev_path/bridge" ] && continue
-            [ -f "$dev_path/bonding/slaves" ] && continue
-            [ "$(cat "$dev_path/operstate" 2>/dev/null)" = "up" ] || continue
-            q=$(get_max_hw_queues "$(basename "$dev_path")")
-            [ "${q:-0}" -gt "$max_q" ] 2>/dev/null && max_q=$q
-        done
-    fi
+    for dev_path in /sys/class/net/*; do
+        [ -d "$dev_path/device" ] || continue
+        [ -d "$dev_path/bridge" ] && continue
+        [ "$(cat "$dev_path/operstate" 2>/dev/null)" = "up" ] || continue
+        q=$(get_max_hw_queues "$(basename "$dev_path")")
+        [ "${q:-0}" -gt "$max_q" ] 2>/dev/null && max_q=$q
+    done
     if [ "$max_q" -le 1 ] 2>/dev/null; then
         echo "rps"
     elif [ "$max_q" -ge 3 ] 2>/dev/null || [ "$max_q" -ge "$cpu_count" ] 2>/dev/null; then
@@ -1337,9 +1337,12 @@ apply_system_optimizations() {
         detect_multiqueue_support
         echo ""
         echo -e "  $(msg opt_select_mode)"
-        echo -e "  ${CYAN}1)${NC} $(msg opt_mode_multiqueue)"
-        echo -e "  ${CYAN}2)${NC} $(msg opt_mode_hybrid)"
-        echo -e "  ${CYAN}3)${NC} $(msg opt_mode_singlequeue)"
+        local auto_mode
+        auto_mode=$(auto_detect_nic_mode)
+        echo -e "  ${CYAN}1)${NC} $(msg opt_mode_auto): ${GREEN}${auto_mode}${NC}"
+        echo -e "  ${CYAN}2)${NC} $(msg opt_mode_multiqueue)"
+        echo -e "  ${CYAN}3)${NC} $(msg opt_mode_hybrid)"
+        echo -e "  ${CYAN}4)${NC} $(msg opt_mode_singlequeue)"
         echo -e "  ${YELLOW}0)${NC} $(msg opt_mode_back)"
         echo ""
 
@@ -1347,9 +1350,10 @@ apply_system_optimizations() {
         mode=$(safe_read "$(msg select_action): " "0" 30)
 
         case "$mode" in
-            1) nic_mode="multiqueue" ;;
-            2) nic_mode="hybrid" ;;
-            3) nic_mode="rps" ;;
+            1) nic_mode="$auto_mode" ;;
+            2) nic_mode="multiqueue" ;;
+            3) nic_mode="hybrid" ;;
+            4) nic_mode="rps" ;;
             *) return 0 ;;
         esac
     fi

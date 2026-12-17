@@ -485,7 +485,7 @@ data: {"message": "error description"}
 
 **Диагностика NIC** (`GET /api/system/nic-info`):
 
-Определяет активный режим NIC-тюнинга и аппаратные возможности multiqueue для каждого физического интерфейса с поднятым линком. Используется панелью на вкладке «Системные оптимизации» для отображения диагностики — оператор выбирает режим самостоятельно.
+Определяет активный режим NIC-тюнинга и аппаратные возможности multiqueue для каждого физического интерфейса с поднятым линком. Порты бонда перечисляются как обычные карты, сам bond — нет. Используется панелью на вкладке «Системные оптимизации»: показывает диагностику и подбирает режим для пункта «Авто» (нода о нём не знает — в `POST /api/system/optimizations/apply` приходит уже конкретный `nic_mode`).
 
 ```json
 // Response
@@ -1342,7 +1342,7 @@ Raw-правила `--notrack` (снимают SYN с трекинга до SYNP
 
 **CLI-команды `ddos-watchdog.sh`** (вызываются нодой через `nsenter`, доступны и вручную на хосте): `loop`, `enable-manual`, `disable-manual`, `watchdog-on`, `watchdog-off`, `apply`, `clear`, `selfheal`, `whitelist-sync` (IP через stdin), `detect-ports`, `dry-run`, `audit-rules`, `self-test`, `self-check`, `version`, `status`. Состояние — `/opt/monitoring/antiddos/state.json` (mode/source/since/reason/watchdog).
 
-**Версионирование watchdog-скрипта:** константа `WATCHDOG_VERSION` в шапке `ddos-watchdog.sh` (сейчас `"2.6.0"`) — команда `status` возвращает её полем `version`, отдельная команда `version` печатает только её. Значение растёт при изменении логики скрипта; панель сверяет его с версией, установленной на ноде (см. «Установка» ниже).
+**Версионирование watchdog-скрипта:** константа `WATCHDOG_VERSION` в шапке `ddos-watchdog.sh` (сейчас `"2.6.1"`) — команда `status` возвращает её полем `version`, отдельная команда `version` печатает только её. Значение растёт при изменении логики скрипта; панель сверяет его с версией, установленной на ноде (см. «Установка» ниже).
 
 **Установка — по умолчанию.** `install.sh` вызывает `install_antiddos_watchdog()` сразу после применения системных оптимизаций — свежая нода получает watchdog без какого-либо участия панели, в состоянии покоя (`watchdog=on`, аварийный режим выключен). Существующие ноды получают его от панели — через `apply-update.sh` это не идёт, потому что rsync обновления агента исключает `configs/`: репозиторных конфигов рядом с нодой нет. Панель в фоновом опросе статуса (см. panel/DOCUMENTATION.md) видит, что нода отвечает на `/api/antiddos/status`, и сама вызывает `POST /api/antiddos/install`, если watchdog не установлен либо его `version` отличается от актуальной версии `ddos-watchdog.sh` на GitHub. Backend-эндпоинты ручной установки (`POST /antiddos/install-all` в панели, `POST /api/antiddos/install` на ноде) остаются доступны по API. Панель проверяет скрипт до рассылки и раскатывает новую версию канарейкой (см. panel/DOCUMENTATION.md).
 
@@ -1447,7 +1447,7 @@ Per-IP применение (2 subprocess-вызова `ipset add`/`del` на з
 
 Рендерер утверждает её численно и отказывается писать при нарушении: `nginx worker_rlimit_nofile ≤ container nofile ≤ NOFILE_LIMIT == limits.conf nofile == DefaultLimitNOFILE ≤ fs.nr_open == fs.file-max`, и `haproxy maxconn ≤ (RLIMIT_NOFILE HAProxy − 1024) / 3` (см. «Лимит соединений (maxconn)» в разделе HAProxy выше). `fs.nr_open` поднимается **до** записи `limits.conf` — иначе PAM ломается о значение выше текущего `nr_open`. `node/docker-compose.yml` задаёт явные `ulimits: nofile 65536` для обоих сервисов (без явного лимита наследовалось бы ~1073741816 от dockerd) и монтирует `/opt/monitoring:ro`, чтобы контейнер видел `tuning-facts.env`/`.json`.
 
-**Тесты:** `node/tests/test_verify_sysctl.py` — 14 тестов на stdlib `unittest` (подхватываются и pytest): нормализация значений, сборка ожидаемого набора из facts, порог hashsize, отсутствующий/битый facts-файл, чтение всех ключей одним вызовом. `configs/tests/render-matrix.sh` — 252 комбинации размеров хоста × профилей, 301 проверка инвариантов на стороне самого рендерера, см. корневой [DOCUMENTATION.md](../DOCUMENTATION.md).
+**Тесты:** `node/tests/test_verify_sysctl.py` — 14 тестов на stdlib `unittest` (подхватываются и pytest): нормализация значений, сборка ожидаемого набора из facts, порог hashsize, отсутствующий/битый facts-файл, чтение всех ключей одним вызовом. `configs/tests/render-matrix.sh` — 252 комбинации размеров хоста × профилей, 304 проверки инвариантов на стороне самого рендерера, см. корневой [DOCUMENTATION.md](../DOCUMENTATION.md).
 
 **Файлы:** верификация и вычистка конфликтующих sysctl/limits-конфигов вынесены из `node/app/routers/system.py` в отдельный `node/app/services/sysctl_verify.py` (`expected_from_facts`, `_normalize_sysctl_value`, `verify_sysctl_values`, `cleanup_conflicting_configs`, `_is_system_sysctl`) — это единственный кусок роутера, у которого были собственные тесты, поэтому вынос сервисного слоя проверяем ими же.
 
@@ -1460,7 +1460,7 @@ Per-IP применение (2 subprocess-вызова `ipset add`/`del` на з
 - **XPS (Transmit Packet Steering)** — распределяет исходящие пакеты по очередям TX
 
 **Systemd сервис**: `network-tune.service`
-- Автоматически определяет основной сетевой интерфейс
+- Настраивает все физические карты с поднятым линком, включая порты бонда (LACP); порты bridge не трогает. Поведение на бонде и тест `node/tests/test_nic_tune_scripts.py` общие для трёх режимов — см. корневой [DOCUMENTATION.md](../DOCUMENTATION.md)
 - Вычисляет оптимальные значения на основе количества ядер CPU
 - Запускается при каждой загрузке системы
 

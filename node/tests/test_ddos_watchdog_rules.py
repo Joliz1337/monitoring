@@ -94,7 +94,7 @@ class WatchdogNeverDropTest(WatchdogCase):
         self.assertEqual(result.returncode, 0, result.stdout.decode())
 
     def test_version_bumped(self):
-        self.assertEqual(self.run_watchdog("version").stdout.decode().strip(), "2.6.0")
+        self.assertEqual(self.run_watchdog("version").stdout.decode().strip(), "2.6.1")
 
 
 @unittest.skipIf(sys.platform == "win32", "bash-скрипт хоста: на Windows гоняется под WSL")

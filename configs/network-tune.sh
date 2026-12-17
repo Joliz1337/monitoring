@@ -4,7 +4,8 @@
 # Software-only path: hardware NIC has 1 queue, all RX work moved to softirq
 # across all CPUs via RPS.
 #
-# Safety: skips link-down and bond/bridge slaves. Does NOT touch ring buffers
+# Safety: skips link-down cards and bridge ports; cards of a bond (LACP) are tuned
+# like any other. Does NOT touch ring buffers
 # (ethtool -G causes link reset on igb/ixgbe — on OVH edge that can kill SSH).
 #
 
@@ -172,6 +173,10 @@ nic_irqs() {
     echo "$irqs"
 }
 
+# Runs on across the cards: started anew for each one, the cards of a bond would
+# share the same first cores and leave the rest idle.
+NEXT_IRQ_CPU=0
+
 configure_irq_affinity() {
     local iface=$1
     pgrep -x irqbalance &>/dev/null && return 0
@@ -182,20 +187,21 @@ configure_irq_affinity() {
 
     local cpu_count
     cpu_count=$(nproc)
-    local cpu_idx=0
 
     for irq in $irqs; do
         if [ -f "/proc/irq/$irq/smp_affinity" ]; then
-            cpu_index_mask "$cpu_idx" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
-            cpu_idx=$(( (cpu_idx + 1) % cpu_count ))
+            cpu_index_mask "$NEXT_IRQ_CPU" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+            NEXT_IRQ_CPU=$(( (NEXT_IRQ_CPU + 1) % cpu_count ))
         fi
     done
 }
 
+# Physical cards only. At boot a bond port may still be waiting for its link, and
+# nothing here needs one, so it is taken without it.
 is_safe_interface() {
     local dev_path=$1
     [ -d "$dev_path/device" ] || return 1
-    [ -f "$dev_path/bonding/slaves" ] && return 1
+    [ -d "$dev_path/master/bonding" ] && return 0
     [ -e "$dev_path/master" ] && return 1
     [ -d "$dev_path/bridge" ] && return 1
     [ "$(cat "$dev_path/operstate" 2>/dev/null)" = "up" ] || return 1
