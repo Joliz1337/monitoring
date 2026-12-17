@@ -2885,11 +2885,14 @@ OVERRIDE
         log_warn "$fail_status"
     fi
 
-    # Скрипт фикса /32 для автозапуска
+    # Скрипт фикса /32 для автозапуска. Перезапуск warp-svc перезапускает и warp-auto,
+    # а с ней этот скрипт: без проверки адреса он ходил бы по кругу, пока systemd не
+    # остановит обе службы. Этот файл и юнит ниже повторяет scripts/fix-warp.sh
     tee /usr/local/bin/warp-fix-network.sh >/dev/null << 'FIXSCRIPT'
 #!/bin/bash
 iface=$(ip route show default 2>/dev/null | awk '{print $5}' | head -1)
 [ -z "$iface" ] && exit 0
+ip -4 addr show dev "$iface" | grep -q '172\.30\.255\.1/' && exit 0
 prefix=$(ip -4 addr show dev "$iface" 2>/dev/null | awk '/inet / {split($2,a,"/"); print a[2]}' | head -1)
 if [ "$prefix" = "32" ] || [ -z "$prefix" ]; then
     ip addr add 172.30.255.1/24 dev "$iface" 2>/dev/null || true
@@ -2899,7 +2902,8 @@ fi
 FIXSCRIPT
     chmod +x /usr/local/bin/warp-fix-network.sh
 
-    # Автозапуск
+    # Автозапуск. warp-svc считается запущенным раньше, чем начинает отвечать warp-cli,
+    # отсюда повторы
     tee /etc/systemd/system/warp-auto.service >/dev/null << 'SYSTEMD'
 [Unit]
 Description=Cloudflare WARP auto-connect
@@ -2909,9 +2913,8 @@ Requires=warp-svc.service
 [Service]
 Type=oneshot
 ExecStartPre=/usr/local/bin/warp-fix-network.sh
-ExecStart=/usr/bin/warp-cli connect
+ExecStart=/bin/bash -c 'for i in {1..30}; do warp-cli --accept-tos connect && exit 0; sleep 1; done; exit 1'
 RemainAfterExit=yes
-ExecStop=/usr/bin/warp-cli disconnect
 
 [Install]
 WantedBy=multi-user.target
