@@ -15,6 +15,8 @@ import { copyToClipboard } from '../utils/clipboard'
 import { formatServerLines } from '../utils/haproxyServerLines'
 import { reuseUnchanged } from '../utils/reuseUnchanged'
 import { withPublicAddress } from '../utils/reserveLink'
+import { findOwner, ownerLabel, type AddressRole } from '../utils/nodeAddresses'
+import { useAddressRole } from '../hooks/useAddressRole'
 import {
   haproxyProfilesApi,
   proxyApi,
@@ -26,7 +28,6 @@ import {
   HAProxySyncResult,
   HAProxySyncLogEntry,
   HAProxyAvailableServer,
-  HAProxyIpOwner,
   HAProxyIpOwners,
   HAProxyLoadWeightLine,
   HAProxyLoadWeights,
@@ -154,26 +155,9 @@ const DEFAULT_BALANCER_OPTIONS: BalancerOptions = {
 const BALANCER_TARGETS_SHOWN = 2
 const LOAD_WEIGHTS_POLL_MS = 10_000
 
-type AddressRole = (owner: HAProxyIpOwner) => string
-
 interface BalancerTarget {
   label: string
   roles: string[]
-}
-
-function findOwner(owners: HAProxyIpOwners, address: string): HAProxyIpOwner | undefined {
-  return owners[address.trim().toLowerCase()]
-}
-
-function useAddressRole(): AddressRole {
-  const { t } = useTranslation()
-  return owner => owner.extra_number === null
-    ? t('haproxy_configs.addresses_primary')
-    : t('haproxy_configs.target_extra', { number: owner.extra_number })
-}
-
-function ownerLabel(owner: HAProxyIpOwner | undefined, addressRole: AddressRole): string | undefined {
-  return owner && `${owner.name} · ${addressRole(owner)}`
 }
 
 // Несколько IP одного сервера дают одну цель с перечнем ролей, неизвестный адрес остаётся адресом

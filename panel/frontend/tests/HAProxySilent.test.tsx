@@ -11,6 +11,7 @@ import {
   serversApi,
   type Certificate,
   type FirewallRule,
+  type HAProxyIpOwners,
   type HAProxyLiveStats,
   type HAProxyRule,
   type HAProxyStatRow,
@@ -72,6 +73,11 @@ const liveStats: HAProxyLiveStats = {
   proxies: [{ name: 'vless', mode: 'tcp', frontend: null, backend: null, servers: [] }],
 }
 
+const ipOwners: HAProxyIpOwners = {
+  '203.0.113.52': { id: 11, name: 'NL-1', extra_number: null },
+  '203.0.113.175': { id: 11, name: 'NL-1', extra_number: 2 },
+}
+
 function panelCopy(patch: Partial<PanelCopy> = {}): PanelCopy {
   return {
     status: haproxyStatus,
@@ -91,6 +97,7 @@ function mockApi(cachedAnswer: () => never) {
     () => respond({ count: 1, servers: [makeServer({ id: SERVER_ID, name: 'relay-5' })] }),
   )
   vi.spyOn(haproxyProfilesApi, 'getAvailableServers').mockImplementation(() => respond([]))
+  vi.spyOn(haproxyProfilesApi, 'getIpOwners').mockImplementation(() => respond(ipOwners))
   vi.spyOn(portUsageApi, 'get').mockImplementation(() => respond({}))
 
   return {
@@ -311,7 +318,7 @@ describe('Настройки сервера, когда нода не отвеч
   })
 })
 
-describe('Живая статистика: сервер, переведённый на запасной адрес', () => {
+describe('Живая статистика: строки серверов', () => {
   const QUARANTINED = 'отключён панелью'
 
   function serverRow(name: string, patch: Partial<HAProxyStatRow> = {}): HAProxyStatRow {
@@ -338,6 +345,21 @@ describe('Живая статистика: сервер, переведённы�
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('рядом с адресом — сервер панели, которому он принадлежит; чужой адрес без скобок', async () => {
+    showRules({
+      vless: [
+        serverRow('srv1', { addr: '203.0.113.52:8443' }),
+        serverRow('srv2', { addr: '203.0.113.175:8443' }),
+        serverRow('srv3', { addr: '8.8.8.8:8443' }),
+      ],
+    })
+
+    const addressLine = (addr: string) => screen.getByText(addr).closest('p')?.textContent
+    await waitFor(() => expect(addressLine('203.0.113.52:8443')).toBe('203.0.113.52:8443 (NL-1 · основной)'), WAIT)
+    expect(addressLine('203.0.113.175:8443')).toBe('203.0.113.175:8443 (NL-1 · доп. 2)')
+    expect(addressLine('8.8.8.8:8443')).toBe('8.8.8.8:8443')
   })
 
   it('основная строка — «переведён на», запасная — «через» с пояснением, «отключён панелью» нет', async () => {
