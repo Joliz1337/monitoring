@@ -14,8 +14,9 @@ Two allow lists (one per direction):
 опубликованным портам Docker и DNAT-проброс идут через FORWARD и цепочек
 INPUT/OUTPUT не видят вовсе.
 
-Incoming (in): raw/PREROUTING, match src → DROP — первый хук на пути пакета, до
-conntrack и до DNAT.
+Incoming (in): mangle/PREROUTING, match src → DROP — до DNAT и до развилки на INPUT
+и FORWARD. Режется только то, что начал сам адрес из списка: ответы на запросы
+сервера, контейнеров и транзита проходят.
 Outgoing (out): filter/OUTPUT (трафик самого хоста) и mangle/FORWARD (транзит),
 match dst → DROP.
 
@@ -136,19 +137,31 @@ PORT_BAN_RULE = [
 ]
 _PORT_SPEC_RE = re.compile(r"^(\d{1,5})(?:-(\d{1,5}))?$")
 
-# hooks — (таблица, цепочка), где стоит DROP блок-листа. Входящие: raw/PREROUTING
-# проходит каждый пакет ещё до развилки на INPUT и FORWARD. Исходящие: в FORWARD
-# адрес назначения уже после DNAT, а mangle идёт раньше filter, где Docker и UFW
-# принимают транзит своими ACCEPT.
+# Пакет идёт от того, кто открыл соединение. Смотрим на направление, а не на
+# ESTABLISHED: бан обязан рвать и уже открытые соединения клиента. Вторая строка —
+# пакеты вне conntrack (--notrack у SYNPROXY, мусор): направления у них нет.
+OPENED_BY_PEER = (
+    ("-m", "conntrack", "--ctdir", "ORIGINAL"),
+    ("-m", "conntrack", "--ctstate", "INVALID,UNTRACKED"),
+)
+ANY_PACKET = ((),)
+
+# hooks — (таблица, цепочка), где стоит DROP блок-листа. Входящие: mangle/PREROUTING
+# проходит каждый пакет ещё до развилки на INPUT и FORWARD, но уже после conntrack.
+# Исходящие: в FORWARD адрес назначения уже после DNAT, а mangle идёт раньше filter,
+# где Docker и UFW принимают транзит своими ACCEPT.
+# superseded_hooks — где правило ставили агенты 10.36.0–10.36.3: только снимаем.
 # legacy_chain — где правило стояло раньше и где остаётся, если хуки недоступны.
 _DIR_CONFIG = {
     "in": {
         "match": "src", "perm": SET_PERMANENT, "temp": SET_TEMP,
-        "hooks": (("raw", "PREROUTING"),), "legacy_chain": "INPUT",
+        "hooks": (("mangle", "PREROUTING"),), "conntrack": OPENED_BY_PEER,
+        "superseded_hooks": (("raw", "PREROUTING"),), "legacy_chain": "INPUT",
     },
     "out": {
         "match": "dst", "perm": SET_OUT_PERMANENT, "temp": SET_OUT_TEMP,
-        "hooks": (("filter", "OUTPUT"), ("mangle", "FORWARD")), "legacy_chain": "OUTPUT",
+        "hooks": (("filter", "OUTPUT"), ("mangle", "FORWARD")), "conntrack": ANY_PACKET,
+        "superseded_hooks": (), "legacy_chain": "OUTPUT",
     },
 }
 
@@ -159,10 +172,12 @@ _ALLOW_CONFIG = {
 }
 
 
-def block_rule(chain: str, set_name: str, match: str, allow_set: str) -> list[str]:
+def block_rule(
+    chain: str, set_name: str, match: str, allow_set: str, conntrack: tuple[str, ...] = (),
+) -> list[str]:
     return [
         chain, "-m", "set", "--match-set", set_name, match,
-        "-m", "set", "!", "--match-set", allow_set, match, "-j", "DROP",
+        "-m", "set", "!", "--match-set", allow_set, match, *conntrack, "-j", "DROP",
     ]
 
 
@@ -350,13 +365,24 @@ class IpsetManager:
             return self._run_iptables
         return lambda args: self._run_iptables(["-t", table] + args)
 
-    def _hook_block_rules(self, set_name: str, direction: str) -> list[HostRule]:
-        cfg = self._get_dir_cfg(direction)
+    def _rules_on_hooks(
+        self, hooks: tuple[tuple[str, str], ...], conntrack_variants: tuple[tuple[str, ...], ...],
+        set_name: str, direction: str,
+    ) -> list[HostRule]:
+        match = self._get_dir_cfg(direction)["match"]
         allow_set = self._get_allow_cfg(direction)["set"]
         return [
-            (self._iptables_in(table), block_rule(chain, set_name, cfg["match"], allow_set))
-            for table, chain in cfg["hooks"]
+            (self._iptables_in(table), block_rule(chain, set_name, match, allow_set, conntrack))
+            for table, chain in hooks for conntrack in conntrack_variants
         ]
+
+    def _hook_block_rules(self, set_name: str, direction: str) -> list[HostRule]:
+        cfg = self._get_dir_cfg(direction)
+        return self._rules_on_hooks(cfg["hooks"], cfg["conntrack"], set_name, direction)
+
+    def _superseded_block_rules(self, set_name: str, direction: str) -> list[HostRule]:
+        hooks = self._get_dir_cfg(direction)["superseded_hooks"]
+        return self._rules_on_hooks(hooks, ANY_PACKET, set_name, direction)
 
     def _legacy_block_rules(self, set_name: str, direction: str) -> list[HostRule]:
         cfg = self._get_dir_cfg(direction)
@@ -384,18 +410,20 @@ class IpsetManager:
 
         Сет белого списка к этому моменту обязан существовать: правило ссылается
         на него, и без сета ядро правило не примет. Если хук недоступен (в ядре
-        хоста нет таблицы raw или mangle), правило остаётся на прежнем месте:
-        хост защищён, как раньше, транзит — нет.
+        хоста нет таблицы mangle), правило остаётся на прежнем месте: хост
+        защищён, как раньше, но транзит — нет, и ответы от адресов из списка
+        оно тоже режет.
         """
         hook_rules = self._hook_block_rules(set_name, direction)
+        superseded_rules = self._superseded_block_rules(set_name, direction)
         legacy_rules = self._legacy_block_rules(set_name, direction)
         legacy_chain = self._get_dir_cfg(direction)["legacy_chain"]
 
         ok, hooks_error = self._sync_rules(hook_rules, present=True)
         if ok:
-            ok, stderr = self._sync_rules(legacy_rules, present=False)
+            ok, stderr = self._sync_rules(superseded_rules + legacy_rules, present=False)
             if not ok:
-                logger.warning(f"Stale {legacy_chain} rule for {set_name} not removed: {stderr}")
+                logger.warning(f"Stale rule of the previous agent for {set_name} not removed: {stderr}")
             logger.info(f"Block rules for {set_name} in place ({direction})")
             return True, f"Rules for {set_name} added"
 
@@ -403,8 +431,8 @@ class IpsetManager:
             f"Block rules for {set_name} not installed ({hooks_error}) — "
             f"falling back to {legacy_chain}, transit traffic stays unfiltered"
         )
-        self._sync_rules(hook_rules, present=False)
         ok, stderr = self._sync_rules(legacy_rules, present=True)
+        self._sync_rules(hook_rules + superseded_rules, present=False)
         if not ok:
             return False, f"Failed to add rule: {stderr}"
         return True, f"Rule for {set_name} added to {legacy_chain} only"
@@ -412,7 +440,11 @@ class IpsetManager:
     def _remove_block_rules(self, set_name: str, direction: str = "in") -> tuple[bool, str]:
         """Снять DROP по сету отовсюду: пока на сет ссылается хоть одно правило,
         ядро не даст его уничтожить."""
-        rules = self._hook_block_rules(set_name, direction) + self._legacy_block_rules(set_name, direction)
+        rules = (
+            self._hook_block_rules(set_name, direction)
+            + self._superseded_block_rules(set_name, direction)
+            + self._legacy_block_rules(set_name, direction)
+        )
         ok, stderr = self._sync_rules(rules, present=False)
         if not ok:
             return False, f"Failed to remove rule: {stderr}"

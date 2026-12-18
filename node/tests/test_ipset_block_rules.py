@@ -22,6 +22,13 @@ from app.services import ipset_manager as im  # noqa: E402
 BLOCK_SETS = (im.SET_PERMANENT, im.SET_TEMP, im.SET_OUT_PERMANENT, im.SET_OUT_TEMP)
 
 
+def incoming_rules(*set_names: str) -> list[list[str]]:
+    return [
+        im.block_rule("PREROUTING", name, "src", im.SET_ALLOW, conntrack)
+        for name in set_names for conntrack in im.OPENED_BY_PEER
+    ]
+
+
 def referenced_sets(rule: list[str]) -> list[str]:
     return [rule[i + 1] for i, arg in enumerate(rule) if arg == "--match-set"]
 
@@ -111,11 +118,22 @@ class PlacementTest(BlockRulesTestCase):
     def test_incoming_block_sits_before_the_input_forward_split(self):
         host = FakeHost()
         self.start_agent(host)
-        self.assertCountEqual(host.block_rules("raw", "PREROUTING"), [
-            im.block_rule("PREROUTING", im.SET_PERMANENT, "src", im.SET_ALLOW),
-            im.block_rule("PREROUTING", im.SET_TEMP, "src", im.SET_ALLOW),
-        ])
+        self.assertCountEqual(
+            host.block_rules("mangle", "PREROUTING"), incoming_rules(im.SET_PERMANENT, im.SET_TEMP),
+        )
         self.assertEqual(host.block_rules("filter", "INPUT"), [])
+
+    def test_incoming_block_spares_replies_to_our_own_requests(self):
+        # Банки и CDN лежат в сетях из списка: без условия на направление сервер
+        # выбрасывал ответы на собственные запросы
+        host = FakeHost()
+        self.start_agent(host)
+        conditions = [
+            rule[rule.index("conntrack") + 1:][:2] for rule in host.block_rules("mangle", "PREROUTING")
+        ]
+        self.assertCountEqual(conditions, [
+            ["--ctdir", "ORIGINAL"], ["--ctstate", "INVALID,UNTRACKED"],
+        ] * 2)
 
     def test_outgoing_block_covers_host_and_transit(self):
         host = FakeHost()
@@ -132,7 +150,7 @@ class PlacementTest(BlockRulesTestCase):
         self.start_agent(host)
         placed = [rule for rules in host.rules.values() for rule in rules if rule[-1] == "DROP"
                   and set(referenced_sets(rule)) & set(BLOCK_SETS)]
-        self.assertEqual(len(placed), 6)
+        self.assertEqual(len(placed), 8)
         for rule in placed:
             blocked, allowed = referenced_sets(rule)
             expected = im.SET_ALLOW_OUT if blocked in (im.SET_OUT_PERMANENT, im.SET_OUT_TEMP) else im.SET_ALLOW
@@ -242,12 +260,26 @@ class UpgradeTest(BlockRulesTestCase):
             im.block_rule("OUTPUT", im.SET_OUT_PERMANENT, "dst", im.SET_ALLOW_OUT),
             im.block_rule("OUTPUT", im.SET_OUT_TEMP, "dst", im.SET_ALLOW_OUT),
         ])
-        self.assertEqual(len(host.block_rules("raw", "PREROUTING")), 2)
+        self.assertEqual(len(host.block_rules("mangle", "PREROUTING")), 4)
+
+    def test_raw_rules_of_the_previous_agent_are_removed(self):
+        # Оставшись в raw, они по-прежнему резали бы ответы на наши запросы
+        for missing in ((), ("mangle",)):
+            with self.subTest(missing_tables=missing):
+                host = FakeHost(missing_tables=missing)
+                for name in (*BLOCK_SETS, im.SET_ALLOW, im.SET_ALLOW_OUT):
+                    host.sets[name] = []
+                host.rules["raw"] = [
+                    im.block_rule("PREROUTING", name, "src", im.SET_ALLOW)
+                    for name in (im.SET_PERMANENT, im.SET_TEMP)
+                ]
+                self.start_agent(host)
+                self.assertEqual(host.block_rules("raw", "PREROUTING"), [])
 
 
 class FallbackTest(BlockRulesTestCase):
-    def test_host_without_raw_table_keeps_protecting_itself(self):
-        host = FakeHost(missing_tables=("raw",))
+    def test_host_without_mangle_table_keeps_protecting_itself(self):
+        host = FakeHost(missing_tables=("mangle",))
         with self.assertLogs(im.logger, level="ERROR") as logs:
             manager = self.start_agent(host)
         self.assertTrue(any("falling back to INPUT" in line for line in logs.output))
@@ -269,26 +301,26 @@ class FallbackTest(BlockRulesTestCase):
         ])
         self.assertEqual(host.chain("filter", "OUTPUT")[0][-1], "ACCEPT")
         self.assertTrue(manager.get_status().outgoing.iptables_rules_exist)
-        self.assertEqual(len(host.block_rules("raw", "PREROUTING")), 2)
 
 
 class StatusTest(BlockRulesTestCase):
     def test_missing_rule_on_any_hook_is_reported(self):
-        for table, rule in (
-            ("raw", im.block_rule("PREROUTING", im.SET_TEMP, "src", im.SET_ALLOW)),
-            ("mangle", im.block_rule("FORWARD", im.SET_OUT_PERMANENT, "dst", im.SET_ALLOW_OUT)),
+        for broken, rule in (
+            ("in", incoming_rules(im.SET_TEMP)[0]),
+            ("in", incoming_rules(im.SET_TEMP)[1]),
+            ("out", im.block_rule("FORWARD", im.SET_OUT_PERMANENT, "dst", im.SET_ALLOW_OUT)),
         ):
-            with self.subTest(table=table):
+            with self.subTest(rule=rule):
                 host = FakeHost()
                 manager = self.start_agent(host)
                 status = manager.get_status()
                 self.assertTrue(status.incoming.iptables_rules_exist)
                 self.assertTrue(status.outgoing.iptables_rules_exist)
 
-                host.rules[table].remove(rule)
+                host.rules["mangle"].remove(rule)
                 status = manager.get_status()
-                self.assertEqual(status.incoming.iptables_rules_exist, table != "raw")
-                self.assertEqual(status.outgoing.iptables_rules_exist, table != "mangle")
+                self.assertEqual(status.incoming.iptables_rules_exist, broken != "in")
+                self.assertEqual(status.outgoing.iptables_rules_exist, broken != "out")
 
 
 class TimeoutChangeTest(BlockRulesTestCase):
@@ -308,7 +340,7 @@ class TimeoutChangeTest(BlockRulesTestCase):
                 self.assertCountEqual(rules, before[table])
 
     def test_fallback_rule_does_not_hold_the_temp_set(self):
-        host = FakeHost(missing_tables=("raw",))
+        host = FakeHost(missing_tables=("mangle",))
         with self.assertLogs(im.logger, level="ERROR"):
             manager = self.start_agent(host)
             ok, message = manager.set_timeout(120)
