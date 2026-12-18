@@ -1,4 +1,6 @@
-import type { HAProxyIpOwners } from '../api/client'
+import type { HAProxyIpOwner, HAProxyIpOwners } from '../api/client'
+
+export type AddressRole = (owner: HAProxyIpOwner) => string
 
 export type NodeAddressKind = 'primary' | 'extra' | 'all'
 
@@ -8,6 +10,14 @@ export interface NodeAddresses {
 }
 
 const IPV4_RE = /^\d{1,3}(\.\d{1,3}){3}$/
+
+export function findOwner(owners: HAProxyIpOwners, address: string): HAProxyIpOwner | undefined {
+  return owners[address.trim().toLowerCase()]
+}
+
+export function ownerLabel(owner: HAProxyIpOwner | undefined, addressRole: AddressRole): string | undefined {
+  return owner && `${owner.name} · ${addressRole(owner)}`
+}
 
 /**
  * Разворачивает карту «адрес → нода» в «нода → её адреса». У ноды с доменом в URL основных записей две:

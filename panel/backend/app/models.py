@@ -855,7 +855,9 @@ class AlertSettings(Base):
     offline_enabled = Column(Boolean, default=True)
     offline_fail_threshold = Column(Integer, default=3)
     offline_recovery_notify = Column(Boolean, default=True)
-    
+    # Сколько основной адрес должен молчать до алерта о запасном; 0 — сообщать сразу
+    reserve_link_sustained_seconds = Column(Integer, default=600)
+
     # CPU
     cpu_enabled = Column(Boolean, default=True)
     cpu_critical_threshold = Column(Float, default=90.0)

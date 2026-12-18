@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { AlertTriangle, ChevronDown, Repeat, Replace, RotateCcw, Shield } from 'lucide-react'
 import type { QuarantineBlockedReason, QuarantineItem } from '../../api/client'
+import { CopyableIp } from '../ui/CopyableIp'
 import RowMenu, { type MenuAction } from './RowMenu'
 import { RelayWaysCard } from './RelayWays'
 import { releaseItems } from './quarantineRelease'
@@ -221,18 +222,15 @@ export default function QuarantineAddressRow({
   return (
     <li className="border-t border-dark-800/50">
       <div className="flex items-start gap-1 pl-4 pr-2.5 py-2.5 hover:bg-dark-800/30 transition-colors">
-        <button
-          type="button"
-          aria-expanded={expandable ? open : undefined}
-          disabled={!expandable}
-          onClick={() => setOpen(prev => !prev)}
-          className="flex-1 min-w-0 flex items-start gap-2.5 text-left"
+        <div
+          onClick={expandable ? () => setOpen(prev => !prev) : undefined}
+          className={`flex-1 min-w-0 flex items-start gap-2.5 ${expandable ? 'cursor-pointer' : ''}`}
         >
           <span className={`mt-[7px] w-2 h-2 rounded-full shrink-0 ${dotClass(group.items)}`} />
           <span className="flex-1 min-w-0 space-y-0.5">
             <span className="flex items-start justify-between gap-2">
               <span className="min-w-0 flex items-center gap-x-2 gap-y-0.5 flex-wrap">
-                <span className="font-mono text-sm text-dark-100 break-all">{group.key}</span>
+                <CopyableIp value={group.ip} display={group.key} className="font-mono text-sm text-dark-100 break-all" />
                 {mergePorts && (
                   <span className="font-mono text-xs text-dark-500">{group.ports.map(port => `:${port}`).join(', ')}</span>
                 )}
@@ -247,12 +245,18 @@ export default function QuarantineAddressRow({
                   </span>
                 )}
               </span>
-              <span className="shrink-0 flex items-center gap-1 text-xs leading-5 text-dark-200 whitespace-nowrap">
+              {/* Своего onClick нет: нажатие, в том числе с клавиатуры, всплывает до строки */}
+              <button
+                type="button"
+                aria-expanded={expandable ? open : undefined}
+                disabled={!expandable}
+                className="shrink-0 flex items-center gap-1 text-xs leading-5 text-dark-200 whitespace-nowrap"
+              >
                 <When items={group.items} now={now} />
                 {expandable && (
                   <ChevronDown className={`w-3.5 h-3.5 text-dark-500 transition-transform ${open ? 'rotate-180' : ''}`} />
                 )}
-              </span>
+              </button>
             </span>
             <span className="block text-xs text-dark-400"><Facts group={group} byRelay={byRelay} /></span>
             {refusals(group.items).map(([reason, relays]) => (
@@ -275,7 +279,7 @@ export default function QuarantineAddressRow({
               </span>
             ))}
           </span>
-        </button>
+        </div>
         {waysOf && (
           <RelayWaysCard {...waysOf}>
             <span className="block mt-0.5 px-1.5 py-0.5 rounded border border-dark-700 text-2xs text-dark-400 hover:text-dark-200 cursor-help whitespace-nowrap">

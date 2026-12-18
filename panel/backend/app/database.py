@@ -505,6 +505,15 @@ async def run_migrations(conn):
                 except Exception:
                     pass
 
+        if "reserve_link_sustained_seconds" not in alert_columns:
+            try:
+                await conn.execute(text(
+                    'ALTER TABLE alert_settings ADD COLUMN "reserve_link_sustained_seconds" INTEGER DEFAULT 600'
+                ))
+                logger.info("Added column: alert_settings.reserve_link_sustained_seconds")
+            except Exception:
+                pass
+
         # Подтянуть старые дефолты шумовых порогов к новым значениям.
         # Срабатывает только если пользователь не менял значения вручную —
         # т.е. они точно равны предыдущим встроенным дефолтам.
@@ -2475,7 +2484,8 @@ _SECRET_COLUMNS = [
 
 # Ключи panel_settings с секретным значением. Таблица общая для всех настроек,
 # поэтому шифруются только они: при записи — models.PanelSettings, уже лежащие — миграцией
-SECRET_SETTING_KEYS = frozenset({"wildcard_cloudflare_api_token"})
+SAVED_ROOT_PASSWORD_SETTING = "deploy_saved_root_password"
+SECRET_SETTING_KEYS = frozenset({"wildcard_cloudflare_api_token", SAVED_ROOT_PASSWORD_SETTING})
 
 
 def needs_encryption(value) -> bool:

@@ -14,6 +14,8 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.services.backend_quarantine import (  # noqa: E402
+    RELAY_PAUSE_REPEAT_SEC,
+    RELAY_PAUSE_REPORT_SEC,
     Event,
     EventKind,
     Exemptions,
@@ -541,15 +543,39 @@ class RelayTroubleTests(TrackerTestCase):
         return snap(*(reading(stalled=i < silent, ip=f"10.0.0.{i + 1}") for i in range(total)))
 
     def test_relay_losing_most_addresses_disables_nothing(self):
-        [paused] = self.step(self.fleet(4))
+        self.assertEqual(self.step(self.fleet(4)), [])
+        self.assertEqual(list(self.tracker.paused_relays()), [RELAY])
+        [paused] = self.step(self.fleet(4), advance=RELAY_PAUSE_REPORT_SEC)
         self.assertEqual((paused.kind, paused.relay_id, paused.relay_name), (EventKind.RELAY_PAUSED, RELAY, "relay1"))
         self.assertEqual(self.step(self.fleet(4), advance=600), [])
         self.assertEqual(self.tracker.desired(), {})
         self.assertEqual(list(self.tracker.paused_relays()), [RELAY])
 
+    def test_short_trouble_pauses_the_relay_without_a_message(self):
+        self.assertEqual(self.step(self.fleet(4)), [])
+        self.assertEqual(self.step(self.fleet(4), advance=RELAY_PAUSE_REPORT_SEC - 10), [])
+        # Срок сообщения истекает уже в затишье: беда кончилась, писать не о чем
+        self.assertEqual(self.step(self.fleet(0), advance=60), [])
+        self.assertEqual(list(self.tracker.paused_relays()), [RELAY])
+        self.assertEqual(self.step(self.fleet(0), advance=POLICY.sustained_sec), [])
+        self.assertEqual(self.tracker.paused_relays(), {})
+
+    def test_relay_in_and_out_of_trouble_is_reported_once_per_repeat_time(self):
+        self.step(self.fleet(4))
+        self.assertEqual(kinds(self.step(self.fleet(4), advance=RELAY_PAUSE_REPORT_SEC)), [EventKind.RELAY_PAUSED])
+        reported_at = self.now
+        self.step(self.fleet(0), advance=600)
+        self.assertEqual(self.tracker.paused_relays(), {})
+        until_repeat = reported_at + RELAY_PAUSE_REPEAT_SEC - self.now
+        self.assertEqual(self.step(self.fleet(4), advance=until_repeat - 10), [])
+        # Новая беда дожила до срока повтора — о ней пишется, и снова один раз
+        self.assertEqual(kinds(self.step(self.fleet(4), advance=10)), [EventKind.RELAY_PAUSED])
+        self.assertEqual(self.step(self.fleet(4), advance=RELAY_PAUSE_REPEAT_SEC), [])
+
     def test_relay_with_most_servers_silent_disables_nothing(self):
-        self.assertEqual(kinds(self.step(self.silent_fleet(4))), [EventKind.RELAY_PAUSED])
-        self.step(self.silent_fleet(4), advance=600)
+        self.step(self.silent_fleet(4))
+        self.assertEqual(kinds(self.step(self.silent_fleet(4), advance=RELAY_PAUSE_REPORT_SEC)),
+                         [EventKind.RELAY_PAUSED])
         self.assertEqual(self.tracker.desired(), {})
 
     def test_moderate_loss_on_every_address_is_neither_trouble_nor_a_reason(self):
@@ -675,7 +701,8 @@ class RelayTroubleTests(TrackerTestCase):
             self.disable(ip=ip)
         lossy = [reading(30.0, ip="10.0.0.1"), reading(30.0, ip="10.0.0.2"), reading(60.0, ip="10.0.0.3"),
                  reading(0.0, ip="10.0.0.4"), reading(0.0, ip="10.0.0.5")]
-        self.assertEqual(kinds(self.step(snap(*lossy), advance=10)), [EventKind.RELAY_PAUSED])
+        self.step(snap(*lossy), advance=10)
+        self.assertEqual(list(self.tracker.paused_relays()), [RELAY])
 
     def test_servers_disabled_for_silence_keep_counting_as_bad(self):
         # Молчат все адреса релея, но вердикт сначала есть у половины: отключённые
@@ -685,7 +712,8 @@ class RelayTroubleTests(TrackerTestCase):
         first = [f"10.0.0.{i}:443" for i in (1, 2, 3)]
         self.answer([answer for target in first for answer in node_answer(target)])
         rest = snap(*(reading(stalled=None if i < 3 else True, ip=f"10.0.0.{i + 1}") for i in range(6)))
-        self.assertEqual(kinds(self.step(rest, advance=60)), [EventKind.RELAY_PAUSED])
+        self.step(rest, advance=60)
+        self.assertEqual(list(self.tracker.paused_relays()), [RELAY])
         self.step(rest, advance=300)
         self.assertEqual(sorted(self.tracker.desired()[RELAY]), first)
 
@@ -951,8 +979,8 @@ class ClientProbeTests(TrackerTestCase):
 
     def test_relay_with_most_servers_silent_to_the_probe_disables_nothing(self):
         fleet = snap(*(reading(answers=i >= 4, ip=f"10.0.0.{i + 1}") for i in range(6)))
-        self.assertEqual(kinds(self.step(fleet)), [EventKind.RELAY_PAUSED])
-        self.step(fleet, advance=600)
+        self.step(fleet)
+        self.assertEqual(kinds(self.step(fleet, advance=RELAY_PAUSE_REPORT_SEC)), [EventKind.RELAY_PAUSED])
         self.assertEqual(self.tracker.desired(), {})
 
     def test_silent_server_goes_first_in_the_list_for_the_node(self):
@@ -1366,8 +1394,7 @@ class ReserveExitRelayTroubleTests(TrackerTestCase):
         return snap(*(silent(*ways, checks=checks, ip=ip) for ip in self.IPS))
 
     def test_blocked_exit_address_moves_every_server_while_the_relay_is_paused(self):
-        events = self.step(self.relay(way(checks=1)))             # запасной ещё не подтверждён
-        self.assertEqual([e.kind for e in events], [EventKind.RELAY_PAUSED])
+        self.step(self.relay(way(checks=1)))                      # запасной ещё не подтверждён
         self.step(self.relay(way()), advance=POLICY.sustained_sec)
         self.assertIn(RELAY, self.tracker.paused_relays())
         self.assertEqual({self.tracker.exit_for(RELAY, f"{ip}:443") for ip in self.IPS}, {EXIT})
@@ -1407,7 +1434,7 @@ class ReserveExitRelayTroubleTests(TrackerTestCase):
         self.step(lossy, advance=POLICY.sustained_sec)
         self.answer(node_answer())
         trouble = snap(silent(way()), *(silent(ip=ip) for ip in others[:3]), reading(ip=others[3]))
-        self.assertEqual(kinds(self.step(trouble)), [EventKind.RELAY_PAUSED])
+        self.step(trouble)
         self.step(trouble, advance=POLICY.sustained_sec)
         self.assertIn(RELAY, self.tracker.paused_relays())
         pair = self.tracker.pairs[(RELAY, TARGET)]
@@ -1424,7 +1451,8 @@ class ReserveExitRelayTroubleTests(TrackerTestCase):
 
     def test_reserve_data_after_switching_off_does_not_hide_relay_trouble(self):
         # Нода ещё досылает запасные по прежней просьбе, а переводить уже нельзя: беда — как раньше
-        self.assertEqual(kinds(self.step(self.relay(way()), policy=POLICY)), [EventKind.RELAY_PAUSED])
+        self.step(self.relay(way()), policy=POLICY)
+        self.assertIn(RELAY, self.tracker.paused_relays())
 
 
 class ReserveExitObserveTests(TrackerTestCase):

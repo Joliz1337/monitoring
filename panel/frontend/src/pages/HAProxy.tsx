@@ -30,7 +30,7 @@ import {
   FileText,
   Code,
 } from 'lucide-react'
-import { proxyApi, HAProxyRule, HAProxyStatus, HAProxyLiveStats, HAProxyStatRow, Certificate, FirewallRule, haproxyProfilesApi, portUsageApi, PortRange } from '../api/client'
+import { proxyApi, HAProxyRule, HAProxyStatus, HAProxyLiveStats, HAProxyStatRow, HAProxyIpOwners, Certificate, FirewallRule, haproxyProfilesApi, portUsageApi, PortRange } from '../api/client'
 import { useServersStore } from '../stores/serversStore'
 import NodeRestrictedNotice from '../components/servers/NodeRestrictedNotice'
 import SilentNodeBanner from '../components/servers/SilentNodeBanner'
@@ -47,6 +47,8 @@ import { Tooltip } from '../components/ui/Tooltip'
 import BackendLoss, { useAllWays } from '../components/loss/BackendLoss'
 import { FAQIcon } from '../components/FAQ'
 import { formatPortRanges, rangesCover } from '../utils/portConflicts'
+import { findOwner, ownerLabel } from '../utils/nodeAddresses'
+import { useAddressRole } from '../hooks/useAddressRole'
 
 // Статусы show stat с суффиксами вида "UP 1/3" — сравниваем по префиксу
 function statsStatusClass(status: string): string {
@@ -85,6 +87,15 @@ function QuarantinedBadge({ movedTo }: { movedTo: string | undefined }) {
         </span>
       )}
     </Tooltip>
+  )
+}
+
+function StatsAddress({ addr, owner }: { addr: string; owner: string | undefined }) {
+  return (
+    <p className="text-xs text-dark-500">
+      <span className="font-mono">{addr}</span>
+      {owner && <span className="text-dark-300"> ({owner})</span>}
+    </p>
   )
 }
 
@@ -225,6 +236,17 @@ export default function HAProxy() {
       .then(res => setDnatRanges(res.data[Number(serverId)]?.dnat_ranges ?? []))
       .catch(() => { /* предупреждение не критично */ })
   }, [serverId])
+
+  const [ipOwners, setIpOwners] = useState<HAProxyIpOwners>({})
+  const addressRole = useAddressRole()
+  useEffect(() => {
+    haproxyProfilesApi.getIpOwners()
+      .then(res => setIpOwners(res.data))
+      .catch(() => { /* без карты в таблице остаются голые адреса */ })
+  }, [])
+
+  // В show stat адрес сервера идёт с портом, в карте — без него
+  const addrOwnerLabel = (addr: string) => ownerLabel(findOwner(ipOwners, addr.replace(/:\d+$/, '')), addressRole)
 
   // Memoized filtered firewall rules (IPv4 only)
   const filteredFirewallRules = useMemo(() => 
@@ -1369,7 +1391,7 @@ export default function HAProxy() {
                                         {t('haproxy.stats_backup_badge')}
                                       </span>
                                     )}
-                                    {row.addr && <p className="text-xs text-dark-500 font-mono">{row.addr}</p>}
+                                    {row.addr && <StatsAddress addr={row.addr} owner={addrOwnerLabel(row.addr)} />}
                                   </td>
                                   <td className="px-4 py-2 whitespace-nowrap">
                                     <span className={`px-2 py-0.5 rounded text-xs font-medium border ${statsStatusClass(row.status)}`}>

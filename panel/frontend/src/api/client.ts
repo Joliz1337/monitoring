@@ -1126,6 +1126,13 @@ export const serversApi = {
     }),
   deleteRemnawaveCert: (id: number) =>
     api.delete<{ success: boolean }>(`/servers/remnawave-certs/${id}`),
+  // Сохранённый пароль root для автоустановки: панель отдаёт только факт наличия
+  savedRootPassword: () =>
+    api.get<{ saved: boolean }>('/servers/deploy/root-password'),
+  saveRootPassword: (password: string) =>
+    api.put<{ success: boolean }>('/servers/deploy/root-password', { password }),
+  deleteSavedRootPassword: () =>
+    api.delete<{ success: boolean }>('/servers/deploy/root-password'),
   // Сводная история всего парка под плитками дашборда, с folder — одной папки
   getFleetHistory: (period: string, folder?: string) =>
     api.get<FleetHistoryResponse>('/servers/fleet/history', { params: { period, folder } }),
@@ -1590,6 +1597,8 @@ export interface NicInfo {
   cpu_cores: number
   cpu_threads: number
   interfaces: NicInterface[]
+  // Режим, который панель применит при выборе «Авто»
+  auto_mode: string
 }
 
 export interface RemoveOptimizationsResponse {
@@ -2299,6 +2308,8 @@ export interface AlertSettingsData {
   offline_enabled: boolean
   offline_fail_threshold: number
   offline_recovery_notify: boolean
+  // Сколько основной адрес должен молчать до алерта о запасном, секунды; 0 — сразу
+  reserve_link_sustained_seconds: number
   cpu_enabled: boolean
   cpu_critical_threshold: number
   cpu_spike_percent: number

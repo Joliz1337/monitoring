@@ -212,6 +212,8 @@ class ServerAlertState:
         self.offline_announced_at: Optional[datetime] = None
         # Об основном адресе, который молчит, уже сообщено
         self.reserve_link_alerted: bool = False
+        # Когда алертер впервые увидел связь через запасной адрес; 0 — основной отвечает
+        self.reserve_link_since: float = 0.0
         self.samples: int = 0
 
         self.ema_cpu: float = 0.0
@@ -1536,6 +1538,11 @@ class ServerAlerter:
         if link is not None:
             if state.reserve_link_alerted or not is_online:
                 return
+            # Короткий провал основного адреса — не новость: алерт уходит,
+            # когда адрес молчит дольше заданного срока
+            state.reserve_link_since = state.reserve_link_since or now
+            if now - state.reserve_link_since < settings.reserve_link_sustained_seconds:
+                return
             if not self._cooldown_ok(state, RESERVE_LINK_ALERT, now, settings.alert_cooldown or 1800):
                 return
             state.reserve_link_alerted = True
@@ -1547,17 +1554,20 @@ class ServerAlerter:
             )
             return
 
-        if not state.reserve_link_alerted:
-            return
         if not is_online or not links.enabled:
             # Сервер замолчал целиком — дальше о нём говорит алерт «недоступен»;
             # запасные адреса выключили — сообщать о них больше нечего
+            state.reserve_link_since = 0.0
             state.reserve_link_alerted = False
             return
         # Связи нет и тогда, когда сервер упал целиком, и сразу после перезапуска
         # панели, пока она ищет запасной адрес заново. Основной адрес ожил, только
-        # если опрос дошёл до ноды именно по нему
+        # если опрос дошёл до ноды именно по нему — до тех пор и отсчёт молчания идёт
+        # дальше: смена одного запасного адреса на другой его не обнуляет
         if not links.on_primary(srv.id):
+            return
+        state.reserve_link_since = 0.0
+        if not state.reserve_link_alerted:
             return
         state.reserve_link_alerted = False
         if settings.offline_recovery_notify:

@@ -4,6 +4,7 @@ Kernel and network tuning: values are computed for each specific server rather t
 
 ## What's on the page
 
+- Servers by folder, with search by name and address. Next to the folder name: how many servers in it need an update and how many have no optimisations.
 - Per node: the applied profile, the network card mode and the tuning version.
 - Applying a profile to one node or to all of them.
 - Switching the network card mode.

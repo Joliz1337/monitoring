@@ -22,7 +22,7 @@ set -u
 
 # Bumped when the script logic changes — the panel compares this against what a
 # node reports and auto-reinstalls on drift, so updates roll out without clicks.
-WATCHDOG_VERSION="2.6.0"
+WATCHDOG_VERSION="2.6.1"
 
 STATE_DIR="/opt/monitoring/antiddos"
 STATE_FILE="$STATE_DIR/state.json"
@@ -739,6 +739,17 @@ read_forwarded() {
     [[ "$n" =~ ^[0-9]+$ ]] && echo "$n" || echo 0
 }
 
+# Интерфейсы поверх других (bond, VLAN, bridge): каждый их пакет уже посчитан на
+# карте под ними. Вместе с ней LACP-сервер показывал бы двойной pps.
+stacked_ifaces() {
+    local link
+    for link in /sys/class/net/*/lower_*; do
+        [ -e "$link" ] || continue
+        link=${link%/lower_*}
+        echo "${link##*/}"
+    done
+}
+
 
 read_listen_overflows() {
     local f="/proc/net/netstat" n
@@ -828,10 +839,11 @@ sample_signals() {
     # хотя это обычная работа релея, и режим включался бы на ровном месте.
     local cur_pkts cur_bytes prev_pkts prev_bytes dpkts dbytes pps avg
     local cur_fwd prev_fwd dfwd local_pkts
-    read cur_pkts cur_bytes < <(awk -F: '
+    read cur_pkts cur_bytes < <(awk -F: -v stacked=" $(stacked_ifaces | tr '\n' ' ')" '
         NR>2 {
             iface=$1; gsub(/^ +/, "", iface)
             if (iface=="lo" || iface ~ /^(docker|veth|br-|virbr|tap|tun)/) next
+            if (index(stacked, " " iface " ")) next
             split($2, f, " ")
             bytes+=f[1]; pkts+=f[2]
         }

@@ -31,6 +31,7 @@
 - Беда релея — он теряет больше половины своих адресов разом: дело в его
   сети, отключать нечего. Проверяется до удержания, а после выхода таймеры
   идут с нуля — иначе оставшиеся плохие адреса отключились бы залпом.
+  Пауза начинается сразу, сообщение о ней — только о беде, которая держится.
 - Запасной адрес (`exit`) — другой свой адрес релея, с которого молчащий сервер
   отвечает. Мёртвая наверняка пара переводится на него, а не просто отключается:
   тот же эпизод, те же сроки и возврат на основной по ответу сервера. Перевод
@@ -66,6 +67,10 @@ DOWNS_WINDOW_SEC = 1800
 RELAY_TROUBLE_MIN_PAIRS = 3
 RELAY_TROUBLE_ENTER_SHARE = 0.5
 RELAY_TROUBLE_EXIT_SHARE = 0.25
+# Отключать релей перестаёт сразу, а пишется об этом, только когда беда держится столько
+RELAY_PAUSE_REPORT_SEC = 600
+# О релее, который то теряет адреса, то нет, пишется не чаще раза в это время
+RELAY_PAUSE_REPEAT_SEC = 21600
 
 PairKey = tuple[int, str]
 
@@ -243,6 +248,7 @@ class RelayPause:
     since: float
     last_seen: float
     calm_since: Optional[float] = None
+    reported: bool = False
 
 
 def _trigger_loss(mode: TargetMode, policy: QuarantinePolicy) -> float:
@@ -298,6 +304,8 @@ class QuarantineTracker:
     # беда релея его не сбрасывает, иначе на паузе перевод не набрал бы удержания никогда
     _silent_since: dict[PairKey, float] = field(default_factory=dict)
     _pauses: dict[int, RelayPause] = field(default_factory=dict)
+    # Релей → когда о его беде писали в последний раз
+    _pause_reported_at: dict[int, float] = field(default_factory=dict)
     # Релей → до какого момента его падения не повод отключать: пока у релея не было
     # сети, HAProxy ронял все серверы, и эти падения лежат в окне ноды ещё полчаса
     _downs_ignored_until: dict[int, float] = field(default_factory=dict)
@@ -417,6 +425,7 @@ class QuarantineTracker:
         self._stalled.clear()
         self._silent_since.clear()
         self._pauses.clear()
+        self._pause_reported_at.clear()
         self._downs_ignored_until.clear()
         self._forget_old(now)
         return events
@@ -444,11 +453,14 @@ class QuarantineTracker:
             if bad < RELAY_TROUBLE_MIN_PAIRS or bad <= considered * RELAY_TROUBLE_ENTER_SHARE:
                 return False
             self._pauses[snapshot.server_id] = RelayPause(snapshot.name, now, now)
-            events.append(Event(EventKind.RELAY_PAUSED, snapshot.server_id, snapshot.name))
         else:
             pause.last_seen = now
             if bad > considered * RELAY_TROUBLE_EXIT_SHARE:
                 pause.calm_since = None
+                if self._pause_worth_reporting(snapshot.server_id, pause, now):
+                    pause.reported = True
+                    self._pause_reported_at[snapshot.server_id] = now
+                    events.append(Event(EventKind.RELAY_PAUSED, snapshot.server_id, snapshot.name))
             else:
                 pause.calm_since = pause.calm_since if pause.calm_since is not None else now
                 if now - pause.calm_since >= policy.sustained_sec:
@@ -458,6 +470,12 @@ class QuarantineTracker:
         for item in touched:
             self._forget_timers(item.key)
         return True
+
+    def _pause_worth_reporting(self, relay_id: int, pause: RelayPause, now: float) -> bool:
+        if pause.reported or now - pause.since < RELAY_PAUSE_REPORT_SEC:
+            return False
+        reported_at = self._pause_reported_at.get(relay_id)
+        return reported_at is None or now - reported_at >= RELAY_PAUSE_REPEAT_SEC
 
     def _forget_timers(self, key: PairKey) -> None:
         self._above.pop(key, None)
@@ -757,6 +775,10 @@ class QuarantineTracker:
         }
         self._downs_ignored_until = {
             relay_id: until for relay_id, until in self._downs_ignored_until.items() if until > now
+        }
+        self._pause_reported_at = {
+            relay_id: moment for relay_id, moment in self._pause_reported_at.items()
+            if now - moment < RELAY_PAUSE_REPEAT_SEC
         }
 
     def _forget_old(self, now: float) -> None:

@@ -563,6 +563,26 @@ rp_render panel
 grep -q '^net.ipv4.ip_local_port_range = 9101 65535$' "$rp_file" && ok \
     || fail "panel: диапазон не 9101 65535: $(grep '^net.ipv4.ip_local_port_range' "$rp_file")"
 
+echo "=== pass 12: порог pps по сумме портов LACP ==="
+# Порты бонда принимают трафик одновременно, порог по одному из них срабатывал бы
+# на половине канала. На facts_hash скорость бонда не влияет: его пересчитывает
+# агент ноды по своей формуле, и расхождение дало бы вечное «Хост изменился».
+bond_facts() {
+    MON_RENDER_ROOT="$rp_root" MON_RENDER_DRYRUN=1 \
+    MON_FACT_MEMKB=16000000 MON_FACT_CPUS=12 MON_FACT_PAGESIZE=4096 \
+    MON_FACT_LINK_MBPS=1000 MON_FACT_MTU=1500 MON_FACT_FILENR=5000 \
+        "$@" 2>/dev/null
+}
+got=$(bond_facts bash "$RENDERER" facts vpn | grep '^PPS_THRESHOLD=')
+[ "$got" = "PPS_THRESHOLD=107142" ] && ok || fail "порог для 1 Гбит/с: ожидалось 107142, получено '$got'"
+got=$(bond_facts env MON_FACT_UPLINK_MBPS=2000 bash "$RENDERER" facts vpn | grep '^PPS_THRESHOLD=')
+[ "$got" = "PPS_THRESHOLD=214285" ] && ok || fail "порог для LACP 2×1 Гбит/с: ожидалось 214285, получено '$got'"
+
+bond_hash() { grep -o '"facts_hash": "[0-9a-f]*"' "$rp_root/opt/monitoring/configs/tuning-facts.json"; }
+bond_facts bash "$RENDERER" render vpn >/dev/null; single=$(bond_hash)
+bond_facts env MON_FACT_UPLINK_MBPS=2000 bash "$RENDERER" render vpn >/dev/null
+[ -n "$single" ] && [ "$(bond_hash)" = "$single" ] && ok || fail "скорость бонда изменила facts_hash"
+
 echo
 echo "checks passed: $PASS   failed: $FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

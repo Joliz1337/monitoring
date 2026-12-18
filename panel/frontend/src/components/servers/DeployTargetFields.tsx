@@ -17,6 +17,7 @@ import type {
 } from '../../api/client'
 
 export const NGINX_DOMAIN_PLACEHOLDER = '{{DOMAIN}}'
+export const ROOT_PASSWORD_MIN_LENGTH = 8
 
 export interface DeployFormData {
   enabled: boolean
@@ -29,6 +30,7 @@ export interface DeployFormData {
   sshPreset: 'none' | 'recommended' | 'maximum'
   changePassword: boolean
   newPassword: string
+  useSavedPassword: boolean
   installWarp: boolean
   installOptimizations: boolean
   optProfile: 'vpn' | 'panel'
@@ -63,6 +65,7 @@ export const DEPLOY_DEFAULTS: DeployFormData = {
   sshPreset: 'none',
   changePassword: false,
   newPassword: '',
+  useSavedPassword: false,
   installWarp: false,
   installOptimizations: false,
   optProfile: 'vpn',
@@ -101,6 +104,11 @@ interface Props {
   savingReloadPreset: boolean
   onSaveReloadPreset: (command: string) => void
   onDeleteReloadPreset: (name: string) => void
+  rootPasswordSaved: boolean
+  savingRootPassword: boolean
+  // true — пароль сохранён, форма переключается на него
+  onSaveRootPassword: (password: string) => Promise<boolean>
+  onDeleteRootPassword: () => void
   footerSlot?: React.ReactNode
 }
 
@@ -120,9 +128,14 @@ export default function DeployTargetFields({
   savingReloadPreset,
   onSaveReloadPreset,
   onDeleteReloadPreset,
+  rootPasswordSaved,
+  savingRootPassword,
+  onSaveRootPassword,
+  onDeleteRootPassword,
   footerSlot,
 }: Props) {
   const { t } = useTranslation()
+  const usesSavedPassword = deploy.useSavedPassword && rootPasswordSaved
   const selectedNginxProfile = nginxProfiles.find(p => p.id === deploy.remnawaveNginxProfileId) ?? null
   const nginxDomainRequired = Boolean(
     selectedNginxProfile && selectedNginxProfile.config_content.includes(NGINX_DOMAIN_PLACEHOLDER),
@@ -216,18 +229,80 @@ export default function DeployTargetFields({
         <label className="flex items-center gap-2.5 cursor-pointer">
           <Checkbox
             checked={deploy.changePassword}
-            onChange={(e) => onChange({ changePassword: e.target.checked })}
+            onChange={(e) => onChange({
+              changePassword: e.target.checked,
+              useSavedPassword: e.target.checked && rootPasswordSaved,
+            })}
           />
           <span className="text-sm text-dark-200">{t('servers.deploy_change_password')}</span>
         </label>
         {deploy.changePassword && (
-          <div className="ml-6">
-            <SecretInput
-              value={deploy.newPassword}
-              onChange={(e) => onChange({ newPassword: e.target.value })}
-              placeholder={t('servers.deploy_new_password')}
-              className="input"
-            />
+          <div className="ml-6 space-y-2">
+            {rootPasswordSaved && (
+              <div className="flex flex-wrap gap-2">
+                <div
+                  className={`flex items-center rounded-lg border text-xs overflow-hidden ${
+                    usesSavedPassword
+                      ? 'border-accent-500/50 bg-accent-500/10'
+                      : 'border-dark-700/50 bg-dark-800/50'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onChange({ useSavedPassword: true })}
+                    className={`px-2.5 py-1.5 transition-colors ${
+                      usesSavedPassword ? 'text-accent-300' : 'text-dark-200 hover:text-dark-50'
+                    }`}
+                  >
+                    {t('servers.deploy_password_saved_chip')}
+                  </button>
+                  <Tooltip label={t('common.delete')}>
+                    <button
+                      type="button"
+                      onClick={onDeleteRootPassword}
+                      className="px-1.5 py-1.5 text-dark-500 hover:text-danger hover:bg-danger/10 transition-colors"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </Tooltip>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onChange({ useSavedPassword: false })}
+                  className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs transition-colors ${
+                    usesSavedPassword
+                      ? 'border-dark-700/50 bg-dark-800/50 text-dark-200 hover:text-dark-50'
+                      : 'border-accent-500/50 bg-accent-500/10 text-accent-300'
+                  }`}
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {t('servers.deploy_password_other')}
+                </button>
+              </div>
+            )}
+            {!usesSavedPassword && (
+              <>
+                <SecretInput
+                  value={deploy.newPassword}
+                  onChange={(e) => onChange({ newPassword: e.target.value })}
+                  placeholder={t('servers.deploy_new_password')}
+                  className="input"
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (await onSaveRootPassword(deploy.newPassword)) {
+                      onChange({ useSavedPassword: true, newPassword: '' })
+                    }
+                  }}
+                  disabled={savingRootPassword || deploy.newPassword.length < ROOT_PASSWORD_MIN_LENGTH}
+                  className="btn btn-secondary text-xs"
+                >
+                  {savingRootPassword ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                  {t('servers.deploy_password_save')}
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>
