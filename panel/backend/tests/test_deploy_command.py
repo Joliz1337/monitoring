@@ -53,6 +53,11 @@ class DeployCommandTests(unittest.TestCase):
     def test_unknown_commit_leaves_installer_without_mirror(self):
         self.assertNotIn("MON_EXPECTED_COMMIT", build_install_command(params()))
 
+    def test_installer_download_is_retried(self):
+        # Свежий сервер: первый DNS-запрос не прошёл — curl повторяет сам, а не валит установку
+        download = build_install_command(params()).split("||")[0]
+        self.assertIn("--retry 5 --retry-delay 3 --retry-max-time 60", download)
+
 
 class TunnelCommandTests(unittest.TestCase):
     """Установка через панель: сервер за ТСПУ качает и сам install.sh, и всё

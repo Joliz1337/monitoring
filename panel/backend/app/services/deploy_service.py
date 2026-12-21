@@ -41,6 +41,10 @@ REMOTE_SCRIPT = "/tmp/mon-install.sh"
 # Сервер не смог скачать нужное для установки: сам install.sh или пакеты.
 # Тот же код — EXIT_DOWNLOAD_FAILED в install.sh, менять вместе
 INSTALLER_DOWNLOAD_FAILED_EXIT = 21
+# На только что созданном сервере первый DNS-запрос нередко не проходит, следующий уже да.
+# Потолок по времени: где GitHub не отвечает вовсе, первая попытка сама длиннее минуты
+# и повторов не будет — ожидание кода 21 не растёт
+INSTALLER_CURL_RETRY = "--retry 5 --retry-delay 3 --retry-max-time 60"
 
 TUNNEL_DENIED_MESSAGE = (
     "sshd на сервере запрещает проброс портов (AllowTcpForwarding) — установка через "
@@ -160,7 +164,8 @@ def _render_unattended_command(env: dict[str, str], download_proxy: str | None =
     proxy_flag = f"--proxy {shlex.quote(download_proxy)} " if download_proxy else ""
     return (
         f"curl -fsSL {proxy_flag}{shlex.quote(update_channel.installer_url())} "
-        f"-o {shlex.quote(REMOTE_SCRIPT)} || exit {INSTALLER_DOWNLOAD_FAILED_EXIT}; "
+        f"-o {shlex.quote(REMOTE_SCRIPT)} {INSTALLER_CURL_RETRY} "
+        f"|| exit {INSTALLER_DOWNLOAD_FAILED_EXIT}; "
         f"{assignments} bash {shlex.quote(REMOTE_SCRIPT)} --unattended"
     )
 
