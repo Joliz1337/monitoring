@@ -11,6 +11,10 @@
 
 Сервер, которому правило HAProxy шлёт PROXY-заголовок, без него разговаривать
 не станет — заголовок уходит перед рукопожатием, тем же видом, что в правиле.
+Обратный случай — сервер, который заголовка не понимает: на него отвечает
+ошибкой не по TLS, а без него — обычным рукопожатием. Так выглядит адрес,
+который хостер отдал другому хозяину; для клиентов релея он мёртв, хотя байты
+от него идут.
 
 Правило с `source` ходит к серверу не с основного адреса релея, и путь оттуда
 бывает другим: рукопожатие уходит с того же адреса, что и трафик правила.
@@ -28,6 +32,8 @@ PROXY_V2_SIGNATURE = b"\r\n\r\n\x00\r\nQUIT\n"
 PROXY_V2_VERSION_COMMAND = b"\x21"
 PROXY_V2_TCP4 = b"\x11"
 PROXY_V2_TCP6 = b"\x21"
+# Первый байт записи TLS: алерт или рукопожатие
+TLS_REPLIES = (b"\x15", b"\x16")
 
 Endpoint = tuple[str, int]
 
@@ -35,6 +41,12 @@ Endpoint = tuple[str, int]
 class ProxyHeader(str, Enum):
     V1 = "v1"
     V2 = "v2"
+
+
+class ClientVerdict(Enum):
+    ANSWERS = "answers"
+    SILENT = "silent"
+    REFUSES_HEADER = "refuses_header"
 
 
 def proxy_header(version: ProxyHeader, source: Endpoint, destination: Endpoint) -> bytes:
@@ -73,10 +85,26 @@ def client_hello() -> bytes:
 
 
 async def probe(ip: str, port: int, proxy: Optional[ProxyHeader] = None,
-                timeout: float = CLIENT_PROBE_TIMEOUT_SEC, local_ip: Optional[str] = None) -> Optional[bool]:
-    """True — сервер ответил; False — подключение есть, ответа нет; None — подключиться
-    не удалось: это потери, а не молчание. `local_ip` — адрес релея, с которого идти
-    (`source` из правила); без него — адрес по умолчанию."""
+                timeout: float = CLIENT_PROBE_TIMEOUT_SEC,
+                local_ip: Optional[str] = None) -> Optional[ClientVerdict]:
+    """None — подключиться не удалось: это потери, а не молчание. `local_ip` — адрес релея,
+    с которого идти (`source` из правила); без него — адрес по умолчанию."""
+    reply = await _first_reply_byte(ip, port, proxy, timeout, local_ip)
+    if reply is None:
+        return None
+    if not reply:
+        return ClientVerdict.SILENT
+    if proxy is None or reply in TLS_REPLIES:
+        return ClientVerdict.ANSWERS
+    # Не TLS отвечает и живой сервер без TLS, поэтому решает повтор без заголовка
+    if await _first_reply_byte(ip, port, None, timeout, local_ip) in TLS_REPLIES:
+        return ClientVerdict.REFUSES_HEADER
+    return ClientVerdict.ANSWERS
+
+
+async def _first_reply_byte(ip: str, port: int, proxy: Optional[ProxyHeader],
+                            timeout: float, local_ip: Optional[str]) -> Optional[bytes]:
+    """Первый байт ответа на рукопожатие; пусто — сервер промолчал, None — подключиться не удалось."""
     hello = client_hello()
     try:
         reader, writer = await asyncio.wait_for(
@@ -89,11 +117,11 @@ async def probe(ip: str, port: int, proxy: Optional[ProxyHeader] = None,
             source, destination = writer.get_extra_info("sockname"), writer.get_extra_info("peername")
             if source is None or destination is None:
                 # Сервер оборвал соединение сразу после подключения: адресов для заголовка уже нет
-                return False
+                return b""
             hello = proxy_header(proxy, source[:2], destination[:2]) + hello
         writer.write(hello)
-        return bool(await asyncio.wait_for(reader.read(1), timeout))
+        return await asyncio.wait_for(reader.read(1), timeout)
     except (asyncio.TimeoutError, OSError):
-        return False
+        return b""
     finally:
         writer.transport.abort()

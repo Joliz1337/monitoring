@@ -35,8 +35,8 @@ from app.models.loss_probe import CHECK_ATTEMPTS_MAX, LossCheckRequest, LossProb
 from app.services.haproxy_down_counter import DownCounter  # noqa: E402
 from app.services.haproxy_traffic_watch import TrafficWatch  # noqa: E402
 from app.routers import loss_probe as loss_probe_router  # noqa: E402
-from app.services import loss_probe as loss_probe_module  # noqa: E402
-from app.services.client_probe import CLIENT_PROBE_TIMEOUT_SEC, ProxyHeader  # noqa: E402
+from app.services import client_probe, loss_probe as loss_probe_module  # noqa: E402
+from app.services.client_probe import CLIENT_PROBE_TIMEOUT_SEC, ClientVerdict, ProxyHeader  # noqa: E402
 from app.services.loss_probe import (  # noqa: E402
     CLIENT_PROBE_INTERVAL_SEC,
     CLIENT_PROBE_LEASE_SEC,
@@ -59,6 +59,7 @@ from app.services.loss_probe import (  # noqa: E402
     dnat_targets,
     haproxy_proxy_headers,
     haproxy_targets,
+    headerless_targets,
     parse_addr,
     readable_sources,
     target_exits,
@@ -437,6 +438,12 @@ class RealDataPathTests(unittest.TestCase):
         self.discover_with(counter, self.stats_with_chkdown(3))
         self.assertEqual(counter.downs(("10.0.0.5", 443)), 2)
 
+    def test_discovery_tells_which_addresses_are_reached_without_the_header(self):
+        stats = self.stats_with_chkdown(0)
+        for options, expected in (("send-proxy-v2", frozenset()), ("check", frozenset({("10.0.0.5", 443)}))):
+            config = f"backend backend_tcp_relay\n    server srv1 10.0.0.5:443 {options}\n"
+            self.assertEqual(self.discover_with(DownCounter(), stats, config).headerless, expected)
+
     def test_failed_stats_read_is_unknown_not_empty(self):
         counter = DownCounter()
         self.discover_with(counter, self.stats_with_chkdown(1))
@@ -786,7 +793,9 @@ class FakeClock:
 
 class FakeClientProbe:
     """Подменяет проверку «как клиент»: вердикт по адресу либо по адресу и выходному
-    адресу релея (ip, port, local_ip); None — подключиться не удалось."""
+    адресу релея (ip, port, local_ip); True — ответил, False — промолчал, None —
+    подключиться не удалось."""
+    BRIEF = {True: ClientVerdict.ANSWERS, False: ClientVerdict.SILENT}
 
     def __init__(self, verdicts: dict[tuple, object]):
         self.verdicts = verdicts
@@ -796,7 +805,11 @@ class FakeClientProbe:
     async def __call__(self, ip: str, port: int, proxy=None, local_ip=None):
         self.calls.append(((ip, port), proxy))
         self.routes.append(((ip, port), local_ip))
-        return self.verdicts.get((ip, port, local_ip), self.verdicts.get((ip, port)))
+        return self.verdict(ip, port, local_ip)
+
+    def verdict(self, ip: str, port: int, local_ip):
+        found = self.verdicts.get((ip, port, local_ip), self.verdicts.get((ip, port)))
+        return self.BRIEF.get(found, found)
 
 
 class ProxyHeaderDiscoveryTests(unittest.TestCase):
@@ -829,6 +842,14 @@ class ProxyHeaderDiscoveryTests(unittest.TestCase):
         )
         # Один адрес в двух правилах: сервер, ждущий v2, заголовок v1 не поймёт
         self.assertEqual(found, {("10.0.0.5", 443): ProxyHeader.V2, ("10.0.0.6", 443): ProxyHeader.V2})
+
+    def test_address_reached_without_a_header_by_any_rule_is_named(self):
+        rows = [((backend, name), parse_addr(addr), 0) for backend, name, addr in (
+            ("backend_tcp_lb", "srv1", "10.0.0.5:443"), ("backend_tcp_lb", "srv3", "10.0.0.7:443"),
+            ("backend_tcp_lb", "srv3", "10.0.0.5:443"), ("backend_tcp_other", "srv2", "10.0.0.6:443"),
+        )]
+        self.assertEqual(headerless_targets(rows, haproxy_proxy_headers(self.CONFIG)),
+                         {("10.0.0.5", 443), ("10.0.0.7", 443)})
 
     def test_server_named_by_a_domain_is_found_by_its_row(self):
         # В show stat у такого сервера уже IP, а в конфиге — домен
@@ -958,14 +979,15 @@ class ClientProbeRoundTests(unittest.IsolatedAsyncioTestCase):
     FORWARDED = ("10.0.0.6", 443)
 
     def make(self, verdicts: dict, proxies: dict | None = None, stalled_fn=lambda _target: None,
-             exits: dict | None = None) -> LossProbe:
+             exits: dict | None = None, headerless: frozenset = frozenset()) -> LossProbe:
         self.clock = FakeClock()
         self.client = FakeClientProbe(verdicts)
         self.targets = {self.BACKEND: {Source.HAPROXY}, self.FORWARDED: {Source.DNAT}}
         self.proxies = proxies or {}
         self.exits = exits or {}
         probe = LossProbe(
-            discover=lambda: Discovery(self.targets, proxy_headers=self.proxies, exits=self.exits),
+            discover=lambda: Discovery(self.targets, proxy_headers=self.proxies, headerless=headerless,
+                                       exits=self.exits),
             attempt_fn=FakeAttempts({}), client_probe_fn=self.client, stalled_fn=stalled_fn, clock=self.clock,
         )
         probe.refresh_targets(self.targets, proxy_headers=self.proxies, exits=self.exits)
@@ -1121,7 +1143,7 @@ class ClientProbeRoundTests(unittest.IsolatedAsyncioTestCase):
         async def flaky(ip: str, port: int, proxy=None, local_ip=None):
             if (ip, port) == self.BACKEND:
                 raise RuntimeError("probe bug")
-            return False
+            return ClientVerdict.SILENT
 
         probe = self.make({})
         probe._client_probe = flaky
@@ -1134,6 +1156,44 @@ class ClientProbeRoundTests(unittest.IsolatedAsyncioTestCase):
         probe = self.make({self.BACKEND: False, self.FORWARDED: False}, stalled_fn={self.BACKEND: False}.get)
         await self.round(probe)
         self.assertEqual(self.answers(probe), {"10.0.0.5": None, "10.0.0.6": False})
+
+    async def test_stranger_on_the_address_is_silent_though_haproxy_counts_its_bytes(self):
+        # Адрес отдали другому хозяину: на PROXY-заголовок его сервер отвечает HTTP 400, и по
+        # счётчикам HAProxy это выглядит ответом клиентам. Без заголовка он говорит TLS
+        async def stranger(reader, writer):
+            tls = await reader.read(1) == b"\x16"
+            writer.write(b"\x16\x03\x03\x00\x01\x02" if tls else b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            await writer.drain()
+            writer.close()
+
+        server = await asyncio.start_server(stranger, "127.0.0.1", 0)
+        target = ("127.0.0.1", server.sockets[0].getsockname()[1])
+        probe = self.make({}, stalled_fn=lambda _target: False)
+        probe._client_probe = client_probe.probe
+        self.targets, self.proxies = {target: {Source.HAPROXY}}, {target: ProxyHeader.V2}
+        try:
+            await self.round(probe)
+        finally:
+            server.close()
+            await server.wait_closed()
+        self.assertEqual(self.answers(probe), {"127.0.0.1": False})
+
+    async def test_server_reached_without_the_header_by_someone_is_not_dead(self):
+        # Второе правило или DNAT ведут на тот же адрес без заголовка: их клиентам сервер отвечает
+        refuses = {self.BACKEND: ClientVerdict.REFUSES_HEADER}
+        other_rule = self.make(refuses, headerless=frozenset({self.BACKEND}))
+        await self.round(other_rule)
+        self.assertIs(self.answers(other_rule)["10.0.0.5"], True)
+        self.assertIs(await other_rule.probe_as_client(self.BACKEND), True)
+
+        with_dnat = self.make(refuses)
+        self.targets[self.BACKEND] = {Source.HAPROXY, Source.DNAT}
+        await self.round(with_dnat)
+        self.assertIs(self.answers(with_dnat)["10.0.0.5"], True)
+
+    async def test_manual_check_calls_a_stranger_silent(self):
+        probe = self.make({self.BACKEND: ClientVerdict.REFUSES_HEADER})
+        self.assertIs(await probe.probe_as_client(self.BACKEND), False)
 
     async def test_addresses_the_panel_may_not_read_are_left_alone(self):
         probe = self.make({})
@@ -1413,7 +1473,7 @@ class OwnAddressClientProbe(FakeClientProbe):
 
     async def __call__(self, ip: str, port: int, proxy=None, local_ip=None):
         self.routes.append(local_ip)
-        return self.verdicts.get((ip, port, local_ip), self.verdicts.get((ip, port)))
+        return self.verdict(ip, port, local_ip)
 
 
 class FrequentProbeTests(unittest.IsolatedAsyncioTestCase):
@@ -1471,6 +1531,21 @@ class FrequentProbeTests(unittest.IsolatedAsyncioTestCase):
         self.client.routes.clear()
         await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
         self.assertEqual(sorted(self.client.routes), ["10.0.0.113", "10.0.0.114", "10.0.0.97", "10.0.0.98"])
+
+    async def test_stranger_is_moved_and_judged_whatever_its_counters_say(self):
+        # Отказ понимать PROXY-заголовок попадает в счётчики HAProxy как ответ клиентам
+        refuses = {BACKEND: ClientVerdict.REFUSES_HEADER}
+        probe = self.make(refuses, reserve=True, stalled=False, active_exit="10.0.0.113", reserve_stalled=False)
+        for _ in range(3):
+            await self.round(probe, advance=CLIENT_PROBE_INTERVAL_SEC)
+        entry = self.entry(probe)
+        self.assertEqual((entry["answers"], entry["silent_checks"]), (False, 3))
+        self.assertEqual({way["ip"]: way["answers"] for way in entry["reserve"]}, dict.fromkeys(SPARE_IPS, False))
+        self.assertEqual({way["answers"] for way in probe.ways(BACKEND)}, {False})
+
+        not_moved = self.make(refuses, reserve=True, stalled=False)
+        await self.round(not_moved)
+        self.assertIn("reserve", self.entry(not_moved))
 
     async def test_without_the_request_rounds_stay_as_before(self):
         probe = self.make({BACKEND: False}, reserve=False)

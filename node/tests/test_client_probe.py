@@ -17,10 +17,11 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from app.services.client_probe import ProxyHeader, client_hello, probe, proxy_header  # noqa: E402
+from app.services.client_probe import ClientVerdict, ProxyHeader, client_hello, probe, proxy_header  # noqa: E402
 
 TLS_HANDSHAKE_RECORD = 0x16
 CLIENT_HELLO = 0x01
+TLS_REPLY = b"\x16\x03\x03\x00\x01\x02"
 QUICK = 0.3
 
 
@@ -80,10 +81,10 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
     async def test_server_that_replies_answers(self):
         async def reply(reader, writer):
             await reader.read(1)
-            writer.write(b"\x16\x03\x03\x00\x01\x02")
+            writer.write(TLS_REPLY)
             await writer.drain()
 
-        self.assertIs(await probe("127.0.0.1", await self.serve(reply)), True)
+        self.assertIs(await probe("127.0.0.1", await self.serve(reply)), ClientVerdict.ANSWERS)
 
     async def test_any_reply_counts_even_a_refusal_of_the_handshake(self):
         # Алерт TLS от сайта-заглушки — тоже ответ: данные по пути ходят в обе стороны
@@ -93,7 +94,30 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
             await writer.drain()
             writer.close()
 
-        self.assertIs(await probe("127.0.0.1", await self.serve(alert)), True)
+        self.assertIs(await probe("127.0.0.1", await self.serve(alert)), ClientVerdict.ANSWERS)
+
+    async def test_server_that_does_not_understand_the_proxy_header_refuses_it(self):
+        # Адрес отдали другому хозяину: его nginx отвечает на PROXY-заголовок HTTP 400,
+        # а без заголовка спокойно говорит TLS. Клиенты через HAProxy там не работают
+        async def stranger(reader, writer):
+            tls = (await reader.read(1))[0] == TLS_HANDSHAKE_RECORD
+            writer.write(TLS_REPLY if tls else b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            await writer.drain()
+
+        port = await self.serve(stranger)
+        for version in ProxyHeader:
+            with self.subTest(version):
+                self.assertIs(await probe("127.0.0.1", port, version), ClientVerdict.REFUSES_HEADER)
+        self.assertIs(await probe("127.0.0.1", port), ClientVerdict.ANSWERS)
+
+    async def test_plain_http_server_behind_the_proxy_header_answers(self):
+        # Сервер без TLS отвечает 400 на любое рукопожатие: для своих клиентов он рабочий
+        async def plain_http(reader, writer):
+            await reader.read(1)
+            writer.write(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            await writer.drain()
+
+        self.assertIs(await probe("127.0.0.1", await self.serve(plain_http), ProxyHeader.V2), ClientVerdict.ANSWERS)
 
     async def test_server_that_takes_the_connection_and_says_nothing_is_silent(self):
         async def silent(reader, writer):
@@ -102,14 +126,14 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
                 await reader.read()
             writer.close()
 
-        self.assertIs(await probe("127.0.0.1", await self.serve(silent), timeout=QUICK), False)
+        self.assertIs(await probe("127.0.0.1", await self.serve(silent), timeout=QUICK), ClientVerdict.SILENT)
 
     async def test_server_that_hangs_up_without_a_byte_is_silent(self):
         async def hang_up(reader, writer):
             await reader.read(1)
             writer.close()
 
-        self.assertIs(await probe("127.0.0.1", await self.serve(hang_up), timeout=QUICK), False)
+        self.assertIs(await probe("127.0.0.1", await self.serve(hang_up), timeout=QUICK), ClientVerdict.SILENT)
 
     async def test_probe_leaves_from_the_given_address(self):
         # Выходной адрес из правила HAProxy: сервер видит проверку с него, а не с адреса по умолчанию
@@ -118,16 +142,16 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         async def reply(reader, writer):
             peers.append(writer.get_extra_info("peername")[0])
             await reader.read(1)
-            writer.write(b"\x16\x03\x03\x00\x01\x02")
+            writer.write(TLS_REPLY)
             await writer.drain()
 
-        self.assertIs(await probe("127.0.0.1", await self.serve(reply), local_ip="127.0.0.2"), True)
+        self.assertIs(await probe("127.0.0.1", await self.serve(reply), local_ip="127.0.0.2"), ClientVerdict.ANSWERS)
         self.assertEqual(peers, ["127.0.0.2"])
 
     async def test_exit_address_missing_on_the_host_is_not_judged(self):
         async def reply(reader, writer):
             await reader.read(1)
-            writer.write(b"\x16\x03\x03\x00\x01\x02")
+            writer.write(TLS_REPLY)
             await writer.drain()
 
         self.assertIsNone(await probe("127.0.0.1", await self.serve(reply), local_ip="192.0.2.77"))
@@ -154,14 +178,14 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
             return asyncio.StreamReader(), GoneWriter()
 
         with mock.patch("app.services.client_probe.asyncio.open_connection", connected):
-            self.assertIs(await probe("10.0.0.5", 443, ProxyHeader.V1), False)
+            self.assertIs(await probe("10.0.0.5", 443, ProxyHeader.V1), ClientVerdict.SILENT)
 
     async def test_server_gets_a_real_client_hello(self):
         got = asyncio.get_running_loop().create_future()
 
         async def capture(reader, writer):
             got.set_result(await reader.read(4096))
-            writer.write(b"\x00")
+            writer.write(TLS_REPLY)
             await writer.drain()
 
         await probe("127.0.0.1", await self.serve(capture))
@@ -174,11 +198,11 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         async def capture(reader, writer):
             line = await reader.readline()
             got.set_result((line, await reader.read(1)))
-            writer.write(b"\x00")
+            writer.write(TLS_REPLY)
             await writer.drain()
 
         port = await self.serve(capture)
-        self.assertIs(await probe("127.0.0.1", port, ProxyHeader.V1), True)
+        self.assertIs(await probe("127.0.0.1", port, ProxyHeader.V1), ClientVerdict.ANSWERS)
         line, first_byte = await got
         self.assertRegex(line.decode(), rf"^PROXY TCP4 127\.0\.0\.1 127\.0\.0\.1 \d+ {port}\r\n$")
         self.assertEqual(first_byte[0], TLS_HANDSHAKE_RECORD)
