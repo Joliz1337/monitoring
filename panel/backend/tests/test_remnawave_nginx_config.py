@@ -191,6 +191,12 @@ class ContentTests(unittest.TestCase):
         config = generate_full_config(ProfileOptions(), GRPC_RULES)
         self.assertIn("client_max_body_size 0;", config)
 
+    def test_client_upload_and_tabs_are_not_held_by_http2_defaults(self):
+        # Умолчания nginx: окно потока 64 КБ (7 Мбит/с при RTT 70 мс) и 128 потоков на клиента
+        http_level = generate_full_config(ProfileOptions(), GRPC_RULES).split("server {")[0]
+        self.assertIn("http2_max_concurrent_streams 1024;", http_level)
+        self.assertIn("client_body_buffer_size 512k;", http_level)
+
     def test_xhttp_packet_up_headers_fit_in_buffers(self):
         """packet-up умеет нести данные в заголовке — дефолтных буферов мало."""
         config = generate_full_config(ProfileOptions(), XHTTP_RULES)
