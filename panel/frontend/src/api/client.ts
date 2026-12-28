@@ -3538,6 +3538,8 @@ export interface RemnawaveNginxServerStatus {
 export interface RemnawaveNginxNodeStatus {
   container: { exists: boolean; running: boolean; image: string | null }
   config_hash: string | null
+  // Нет у старых агентов; null — буфер полный или задан в профиле вручную
+  reduced_upload_buffer?: { buffer_kb: number; ram_gb: number; full_ram_gb: number } | null
 }
 
 export const remnawaveNginxApi = {

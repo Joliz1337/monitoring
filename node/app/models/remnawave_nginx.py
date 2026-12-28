@@ -27,9 +27,17 @@ class NginxConfigResponse(BaseModel):
     hash: Optional[str] = None
 
 
+class ReducedUploadBuffer(BaseModel):
+    buffer_kb: int
+    ram_gb: int
+    full_ram_gb: int
+
+
 class NginxStatusResponse(BaseModel):
     container: ContainerState
     config_hash: Optional[str] = None
+    # Буфер приёма урезан нодой из-за нехватки памяти
+    reduced_upload_buffer: Optional[ReducedUploadBuffer] = None
 
 
 class NginxApplyRequest(BaseModel):

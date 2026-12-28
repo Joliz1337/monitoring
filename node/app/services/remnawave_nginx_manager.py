@@ -80,7 +80,8 @@ AUTO_MARKER = "# auto: node"
 # keepalive перечислен последним и требует пробел после имени: keepalive_requests
 # и keepalive_timeout заканчиваются на «_…», под `keepalive[ \t]+` не подпадают
 _AUTO_LINE_RE = re.compile(
-    r"^(?P<head>[ \t]*(?P<directive>worker_rlimit_nofile|worker_connections|ssl_session_cache|keepalive)[ \t]+)"
+    r"^(?P<head>[ \t]*(?P<directive>worker_rlimit_nofile|worker_connections|ssl_session_cache"
+    r"|client_body_buffer_size|keepalive)[ \t]+)"
     r"(?P<value>[^;]+);(?P<tail>[ \t]*" + re.escape(AUTO_MARKER) + r".*)$",
     re.MULTILINE,
 )
@@ -106,6 +107,12 @@ SSL_CACHE_RAM_DIVISOR = 100
 UPSTREAM_KEEPALIVE_MIN = 64
 UPSTREAM_KEEPALIVE_MAX = 512
 UPSTREAM_KEEPALIVE_DIVISOR = 64
+# Буфер тела — это и окно приёма HTTP/2-потока: при 70 мс пути 512 КБ дают
+# 55 Мбит/с отдачи на соединение, 2 МБ — 175. Но быстрая отдача копится и в Xray
+# за nginx: на ноде с 3 ГБ и буфером 2 МБ один клиент занимал лишние 160 МБ
+BODY_BUFFER_KB_MIN = 512
+BODY_BUFFER_KB_MAX = 2048
+BODY_BUFFER_KB_PER_RAM_GB = 256
 
 _DOCKER_TIMEOUT = 30
 _RELOAD_TIMEOUT = 30
@@ -190,6 +197,11 @@ def _clamp(value: int, low: int, high: int) -> int:
     return max(low, min(value, high))
 
 
+def _ram_gb(mem_mb: Optional[int]) -> int:
+    """MemTotal всегда меньше купленного: на «4 ГБ» ядро показывает 3910 МБ."""
+    return round((mem_mb or 1024) / 1024)
+
+
 def compute_host_limits(compose_nofile: Optional[int] = None) -> dict:
     """Лимиты nginx под конкретный хост.
 
@@ -213,6 +225,9 @@ def compute_host_limits(compose_nofile: Optional[int] = None) -> dict:
         "keepalive": _clamp(
             worker_connections // UPSTREAM_KEEPALIVE_DIVISOR,
             UPSTREAM_KEEPALIVE_MIN, UPSTREAM_KEEPALIVE_MAX,
+        ),
+        "client_body_buffer_size": _clamp(
+            _ram_gb(mem_mb) * BODY_BUFFER_KB_PER_RAM_GB, BODY_BUFFER_KB_MIN, BODY_BUFFER_KB_MAX
         ),
     }
 
@@ -361,11 +376,27 @@ def patch_host_limits(content: str, limits: dict) -> str:
         directive = match.group("directive")
         if directive == "ssl_session_cache":
             value = f"shared:SSL:{limits['ssl_session_cache']}m"
+        elif directive == "client_body_buffer_size":
+            value = f"{limits[directive]}k"
         else:
             value = str(limits[directive])
         return f"{match.group('head')}{value};{match.group('tail')}"
 
     return _AUTO_LINE_RE.sub(replace, content)
+
+
+def reduced_upload_buffer(content: str) -> Optional[dict]:
+    """Буфер приёма, урезанный нодой из-за нехватки памяти, — панель показывает
+    причину. None — урезать не пришлось или число задал оператор."""
+    ram_gb = _ram_gb(_read_mem_mb())
+    full_ram_gb = BODY_BUFFER_KB_MAX // BODY_BUFFER_KB_PER_RAM_GB
+    if ram_gb >= full_ram_gb:
+        return None
+    for match in _AUTO_LINE_RE.finditer(content):
+        value = match.group("value")
+        if match.group("directive") == "client_body_buffer_size" and value.endswith("k"):
+            return {"buffer_kb": int(value[:-1]), "ram_gb": ram_gb, "full_ram_gb": full_ram_gb}
+    return None
 
 
 async def _docker(*args: str, timeout: int = _DOCKER_TIMEOUT,
@@ -465,6 +496,7 @@ class RemnawaveNginxManager:
         return {
             "container": await self.container_status(),
             "config_hash": config_sha256(content) if content is not None else None,
+            "reduced_upload_buffer": reduced_upload_buffer(content or ""),
         }
 
     async def logs(self, tail: int = 100) -> str:

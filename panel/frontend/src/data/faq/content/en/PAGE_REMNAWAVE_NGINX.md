@@ -7,7 +7,8 @@ Managing nginx on Remnawave nodes from the panel. A profile is one config templa
 A profile has three parts: **options** (real-IP scheme, certificates, fallback), **rules** (locations) and **linked servers** (each with its own domain). The panel renders the config, substitutes the node's domain for `{{DOMAIN}}` and sends it; the node verifies it with `nginx -t` and applies it with a graceful reload.
 
 - Rules live between the `LOCATIONS START/END` markers. Edits **outside** the markers survive rule changes; changing options rebuilds the config from the template and drops such edits.
-- Lines tagged `# auto: node` (`worker_rlimit_nofile`, `worker_connections`, `ssl_session_cache`) are recalculated by each node from its RAM and limits. Remove the tag and your value stays.
+- Lines tagged `# auto: node` (`worker_rlimit_nofile`, `worker_connections`, `ssl_session_cache`, `client_body_buffer_size`) are recalculated by each node from its RAM and limits. Remove the tag and your value stays.
+- The "… KB buffer" label next to a server means a node with less than 8 GB of RAM reduced `client_body_buffer_size`: a single connection uploads slower, the server's total speed is the same. If the server can take more, link it to a separate profile and set the number without the tag.
 - An imported foreign config without markers works in raw mode: the rule builder stays unavailable until you press "Apply template".
 
 ## Ports

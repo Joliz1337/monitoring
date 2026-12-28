@@ -10,6 +10,7 @@ Runnable with plain stdlib:  python -m unittest discover -s node/tests
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -20,6 +21,7 @@ from app.services.remnawave_nginx_manager import (  # noqa: E402
     compute_host_limits,
     patch_compose_mount,
     patch_host_limits,
+    reduced_upload_buffer,
 )
 
 FRAGMENT_COMPOSE = """services:
@@ -44,6 +46,7 @@ events {{
 
 http {{
     ssl_session_cache shared:SSL:20m;  {AUTO_MARKER}
+    client_body_buffer_size 512k;  {AUTO_MARKER}
     keepalive_timeout 75s;
     keepalive_requests 1000000;
 
@@ -60,6 +63,7 @@ LIMITS = {
     "worker_connections": 65536,
     "ssl_session_cache": 40,
     "keepalive": 512,
+    "client_body_buffer_size": 2048,
 }
 
 
@@ -70,6 +74,7 @@ class PatchTests(unittest.TestCase):
         self.assertIn(f"worker_connections 65536;  {AUTO_MARKER}", result)
         self.assertIn(f"ssl_session_cache shared:SSL:40m;  {AUTO_MARKER}", result)
         self.assertIn(f"keepalive 512;  {AUTO_MARKER}", result)
+        self.assertIn(f"client_body_buffer_size 2048k;  {AUTO_MARKER}", result)
 
     def test_keepalive_requests_not_touched(self):
         # keepalive_requests оканчивается на «_…» — под маркерную подстановку
@@ -141,6 +146,41 @@ class ComputeTests(unittest.TestCase):
         # keepalive = clamp(worker_connections // 64, 64, 512)
         if limits["worker_connections"] == 16384:
             self.assertEqual(limits["keepalive"], 256)
+
+    def test_upload_buffer_grows_with_ram_only(self):
+        # Нода на 3 ГБ с буфером 2 МБ теряла 160 МБ за одну быструю отдачу
+        expected = {None: 512, 1950: 512, 2968: 768, 3910: 1024, 7900: 2048, 126615: 2048}
+        for mem_mb, buffer_kb in expected.items():
+            with self.subTest(mem_mb=mem_mb), mock.patch(
+                "app.services.remnawave_nginx_manager._read_mem_mb", return_value=mem_mb
+            ):
+                self.assertEqual(compute_host_limits()["client_body_buffer_size"], buffer_kb)
+
+
+class ReducedUploadBufferTests(unittest.TestCase):
+    """Панель показывает причину, только когда буфер урезала сама нода из-за памяти."""
+
+    def reduced(self, mem_mb, line):
+        with mock.patch("app.services.remnawave_nginx_manager._read_mem_mb", return_value=mem_mb):
+            return reduced_upload_buffer(f"http {{\n    {line}\n}}\n")
+
+    def test_small_node_explains_itself(self):
+        self.assertEqual(
+            self.reduced(2968, f"client_body_buffer_size 768k;  {AUTO_MARKER}"),
+            {"buffer_kb": 768, "ram_gb": 3, "full_ram_gb": 8},
+        )
+
+    def test_silent_when_there_is_nothing_to_explain(self):
+        cases = {
+            "полный буфер": (126615, f"client_body_buffer_size 2048k;  {AUTO_MARKER}"),
+            "число задал оператор": (2968, "client_body_buffer_size 512k;"),
+            "памяти хватает, профиль ещё не применён новым агентом":
+                (126615, f"client_body_buffer_size 512k;  {AUTO_MARKER}"),
+            "строки нет": (2968, "client_max_body_size 0;"),
+        }
+        for name, (mem_mb, line) in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(self.reduced(mem_mb, line))
 
 
 if __name__ == "__main__":

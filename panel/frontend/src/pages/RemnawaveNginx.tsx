@@ -2,7 +2,7 @@ import { useEffect, useState, useCallback, useMemo, useRef } from 'react'
 import { useNodeCapabilities } from '../hooks/useNodeCapabilities'
 import { useOpenIds } from '../hooks/useOpenIds'
 import { useProfileRollout } from '../hooks/useProfileRollout'
-import { Waypoints, Plus, RefreshCw, Trash2, Server, ChevronDown, ChevronRight, Edit3, Link2, Unlink, Loader2, CheckCircle2, XCircle, AlertCircle, Clock, History, X, Code, Save, AlertTriangle, Activity, Globe, Lock, RotateCw, Download, Settings2, Power, Play, Square } from 'lucide-react'
+import { Waypoints, Plus, RefreshCw, Trash2, Server, ChevronDown, ChevronRight, Edit3, Link2, Unlink, Loader2, CheckCircle2, XCircle, AlertCircle, Clock, History, X, Code, Save, AlertTriangle, Activity, Globe, Lock, RotateCw, Download, Settings2, Power, Play, Square, MemoryStick } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { motion, AnimatePresence } from 'framer-motion'
 import { toast } from 'sonner'
@@ -1090,6 +1090,7 @@ function ProfileDetailPanel({ profileId, onRefreshList }: { profileId: number; o
               {serversStatus.map(s => {
                 const nodeStatus = nodeStatuses[s.server_id]
                 const running = nodeStatus?.container?.running
+                const smallBuffer = nodeStatus?.reduced_upload_buffer
                 // У выключенного nginx остановленный контейнер — норма, о ней говорит метка;
                 // значок остаётся только для того, что успело подняться в обход панели
                 const showContainerState = s.online && running != null && (s.nginx_enabled || running)
@@ -1134,6 +1135,13 @@ function ProfileDetailPanel({ profileId, onRefreshList }: { profileId: number; o
                         </button>
                       )}
                       <SyncStatusBadge status={s.sync_status} online={s.online} />
+                      {smallBuffer && (
+                        <Tooltip label={t('remnawave_nginx.small_buffer_hint', { ram: smallBuffer.ram_gb, full: smallBuffer.full_ram_gb })}>
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs border whitespace-nowrap text-dark-300 bg-dark-700/40 border-dark-600/40">
+                            <MemoryStick className="w-3.5 h-3.5" /> {t('remnawave_nginx.small_buffer', { kb: smallBuffer.buffer_kb })}
+                          </span>
+                        </Tooltip>
+                      )}
                       {!s.nginx_enabled && (
                         <Tooltip label={t('remnawave_nginx.nginx_off_hint')}>
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs border text-dark-300 bg-dark-700/40 border-dark-600/40">

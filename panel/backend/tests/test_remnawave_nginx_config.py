@@ -183,7 +183,7 @@ class ContentTests(unittest.TestCase):
 
     def test_host_specific_limits_are_marked_auto(self):
         config = generate_full_config(ProfileOptions(), GRPC_RULES)
-        for directive in ("worker_rlimit_nofile", "worker_connections", "ssl_session_cache"):
+        for directive in ("worker_rlimit_nofile", "worker_connections", "ssl_session_cache", "client_body_buffer_size"):
             line = next(l for l in config.splitlines() if l.strip().startswith(directive))
             self.assertIn(AUTO_MARKER, line, f"{directive} должен пересчитываться нодой")
 

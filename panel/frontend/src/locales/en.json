@@ -1672,6 +1672,8 @@
     "nginx_switched_off": "nginx turned off",
     "nginx_switched_on": "nginx turned on",
     "power_error": "Failed to switch nginx",
+    "small_buffer": "{{kb}} KB buffer",
+    "small_buffer_hint": "The server has {{ram}} GB of RAM, so the receive buffer is reduced: a single connection uploads slower. The server's total speed is not affected. The full 2 MB buffer needs {{full}} GB of RAM",
     "nginx_off": "nginx is off",
     "nginx_off_hint": "Turned off in the panel: a profile rollout does not start it, and one started on the node behind the panel's back is stopped again",
     "sync_all": "Sync all",
