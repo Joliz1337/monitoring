@@ -31,6 +31,8 @@
 - Беда релея — он теряет больше половины своих адресов разом: дело в его
   сети, отключать нечего. Проверяется до удержания, а после выхода таймеры
   идут с нуля — иначе оставшиеся плохие адреса отключились бы залпом.
+  Падения паузу начинают, но держат, только пока адрес ещё теряет: в окне
+  ноды они лежат полчаса и после того, как связь вернулась.
   Пауза начинается сразу, сообщение о ней — только о беде, которая держится.
 - Запасной адрес (`exit`) — другой свой адрес релея, с которого молчащий сервер
   отвечает. Мёртвая наверняка пара переводится на него, а не просто отключается:
@@ -272,11 +274,16 @@ def _silent(reading: LossReading) -> bool:
     return reading.answers is False or bool(reading.stalled)
 
 
-def _is_bad(reading: LossReading, mode: TargetMode, policy: QuarantinePolicy) -> bool:
-    """Плохая сейчас: хотя бы один повод отключать налицо (удержание ещё не прошло)."""
+def _fell_often(reading: LossReading, mode: TargetMode, policy: QuarantinePolicy) -> bool:
+    return _counts_downs(mode) and (reading.downs or 0) >= policy.downs_threshold
+
+
+def _is_bad(reading: LossReading, mode: TargetMode, policy: QuarantinePolicy, trust_downs: bool = True) -> bool:
+    """Плохая сейчас: хотя бы один повод отключать налицо (удержание ещё не прошло).
+    Падения, которым веры нет, — повод, только пока и потери не ушли."""
     if _silent(reading) or reading.loss_pct >= _trigger_loss(mode, policy):
         return True
-    return _counts_downs(mode) and (reading.downs or 0) >= policy.downs_threshold
+    return _fell_often(reading, mode, policy) and (trust_downs or reading.loss_pct >= _recovery_bound(mode, policy))
 
 
 def fit_exits(reading: LossReading, pair: Optional[Pair], mode: TargetMode, policy: QuarantinePolicy) -> list[str]:
@@ -447,8 +454,9 @@ class QuarantineTracker:
     def _relay_paused(self, snapshot: RelaySnapshot, touched: list[_Observed], considered: int,
                       policy: QuarantinePolicy, now: float, events: list[Event]) -> bool:
         """considered — все учитываемые пары релея; плохие бывают только среди touched."""
-        bad = sum(1 for item in touched if self._counts_as_bad(item, policy))
         pause = self._pauses.get(snapshot.server_id)
+        trust_downs = pause is None and self._downs_trusted(snapshot.server_id, now)
+        bad = sum(1 for item in touched if self._counts_as_bad(item, policy, trust_downs))
         if pause is None:
             if bad < RELAY_TROUBLE_MIN_PAIRS or bad <= considered * RELAY_TROUBLE_ENTER_SHARE:
                 return False
@@ -481,13 +489,16 @@ class QuarantineTracker:
         self._above.pop(key, None)
         self._stalled.pop(key, None)
 
-    def _counts_as_bad(self, item: _Observed, policy: QuarantinePolicy) -> bool:
+    def _downs_trusted(self, relay_id: int, now: float) -> bool:
+        return now >= self._downs_ignored_until.get(relay_id, 0.0)
+
+    def _counts_as_bad(self, item: _Observed, policy: QuarantinePolicy, trust_downs: bool) -> bool:
         pair = self.pairs.get(item.key)
         # Сервер на запасном работает, а молчащий с годным запасным туда уйдёт: релей до него
         # доходит, и с заблокированного основного адреса переводить и нужно на паузе
         if pair is not None and pair.on_reserve:
             return False
-        if _is_bad(item.reading, item.mode, policy):
+        if _is_bad(item.reading, item.mode, policy, trust_downs):
             reserved = policy.reserve_exit and item.reading.answers is False
             return not (reserved and fit_exits(item.reading, pair, item.mode, policy))
         if pair is None or pair.state is not PairState.DISABLED:
@@ -579,8 +590,7 @@ class QuarantineTracker:
             return ReasonKind.NO_REPLY if reading.answers is False else ReasonKind.STALLED
         if loss_long:
             return ReasonKind.LOSS
-        downs_trusted = now >= self._downs_ignored_until.get(item.key[0], 0.0)
-        if downs_trusted and _counts_downs(item.mode) and (reading.downs or 0) >= policy.downs_threshold:
+        if self._downs_trusted(item.key[0], now) and _fell_often(reading, item.mode, policy):
             return ReasonKind.DOWNS
         return None
 

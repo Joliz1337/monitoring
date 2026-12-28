@@ -14,6 +14,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.services.backend_quarantine import (  # noqa: E402
+    DOWNS_WINDOW_SEC,
     RELAY_PAUSE_REPEAT_SEC,
     RELAY_PAUSE_REPORT_SEC,
     Event,
@@ -659,6 +660,34 @@ class RelayTroubleTests(TrackerTestCase):
         # Окно падений ноды прошло: такие падения уже новые
         self.step(after, advance=20)
         self.assertEqual(self.tracker.desired(), {RELAY: ["10.0.0.1:443"]})
+
+    def test_old_downs_do_not_hold_the_pause_of_a_healthy_relay(self):
+        # Мосту трижды сменили IP: каждый раз HAProxy ронял все серверы, а падения
+        # остаются в окне ноды ещё полчаса после того, как связь вернулась
+        def fleet(loss: float) -> RelaySnapshot:
+            return snap(*(reading(loss, downs=3, ip=f"10.0.0.{i + 1}") for i in range(6)))
+
+        self.step(fleet(97.0))
+        self.step(fleet(97.0), advance=120)
+        self.step(fleet(0.0), advance=10)
+        self.assertEqual(self.step(fleet(0.0), advance=179), [])
+        self.assertEqual(list(self.tracker.paused_relays()), [RELAY])
+        self.step(fleet(0.0), advance=1)
+        self.assertEqual(self.tracker.paused_relays(), {})
+        # Те же падения не начинают паузу заново и сами никого не отключают
+        self.assertEqual(self.step(fleet(0.0), advance=DOWNS_WINDOW_SEC - 10), [])
+        self.assertEqual((self.tracker.paused_relays(), self.tracker.desired()), ({}, {}))
+
+    def test_fresh_downs_of_most_servers_pause_the_relay_again(self):
+        flapping = snap(*(reading(downs=3, ip=f"10.0.0.{i + 1}") for i in range(6)))
+        self.step(flapping)
+        self.step(flapping, advance=10)
+        self.assertEqual(list(self.tracker.paused_relays()), [RELAY])
+        self.step(flapping, advance=POLICY.sustained_sec)
+        self.assertEqual(self.tracker.paused_relays(), {})
+        # Окно прошло, а падений столько же — они новые: снова пауза, а не залп отключений
+        self.step(flapping, advance=DOWNS_WINDOW_SEC)
+        self.assertEqual((list(self.tracker.paused_relays()), self.tracker.desired()), ([RELAY], {}))
 
     def test_loss_still_disables_while_old_downs_are_ignored(self):
         trouble = snap(*(reading(40.0, downs=6, ip=f"10.0.0.{i + 1}") for i in range(6)))
