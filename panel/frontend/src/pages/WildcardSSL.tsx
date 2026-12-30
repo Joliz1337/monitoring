@@ -2,13 +2,13 @@ import { useEffect, useState, useCallback, useMemo, useRef, FormEvent } from 're
 import { useNodeCapabilities } from '../hooks/useNodeCapabilities'
 import { useOpenIds } from '../hooks/useOpenIds'
 import { nodeAllows } from '../utils/nodeCapabilities'
-import { ShieldCheck, RefreshCw, Server, Upload, Globe, Loader2, CheckCircle2, XCircle, Trash2, Eye, EyeOff, Save, Search, Send, Settings2, Info, ChevronDown, ChevronRight, Folder, FolderOpen, ToggleLeft, ToggleRight, Lock, X, Plus, AlertTriangle } from 'lucide-react'
+import { ShieldCheck, RefreshCw, Server, Upload, Globe, Copy, Loader2, CheckCircle2, XCircle, Trash2, Eye, EyeOff, Save, Search, Send, Settings2, Info, ChevronDown, ChevronRight, Folder, FolderOpen, ToggleLeft, ToggleRight, Lock, X, Plus } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { motion, AnimatePresence } from 'framer-motion'
 import { toast } from 'sonner'
 import {
   wildcardSSLApi,
-  WILDCARD_DEPLOY_STREAM_URL,
+  wildcardDeployStreamUrl,
   WildcardCertificate,
   WildcardDeployResult,
   WildcardSSLSettings,
@@ -19,7 +19,6 @@ import {
 import { FAQIcon } from '../components/FAQ'
 import { Checkbox } from '../components/ui/Checkbox'
 import { SecretInput } from '../components/ui/SecretInput'
-import CertificateChips from '../components/wildcard/CertificateChips'
 import CertificateMaterials from '../components/wildcard/CertificateMaterials'
 import ReloadCmdPresetChips from '../components/wildcard/ReloadCmdPresetChips'
 import { WildcardDeployProgress } from '../components/wildcard/WildcardDeployProgress'
@@ -104,22 +103,11 @@ function ReloadCmdField({
 }
 
 
-export interface ServerSavePayload {
-  deploy_path: string
-  reload_cmd: string
-  fullchain_name: string
-  privkey_name: string
-  custom_path_enabled: boolean
-  custom_fullchain_path: string
-  custom_privkey_path: string
-  cert_ids: number[]
-}
-
-
 function ServerCard({
   srv,
-  certs,
-  deployingServer,
+  baseDomain,
+  deploying,
+  deployDisabled,
   expanded,
   selected,
   onToggle,
@@ -135,14 +123,15 @@ function ServerCard({
   t,
 }: {
   srv: WildcardServerConfig
-  certs: WildcardCertificate[]
-  deployingServer: number | null
+  baseDomain: string
+  deploying: boolean
+  deployDisabled: boolean
   expanded: boolean
   selected: boolean
   onToggle: (id: number, enabled: boolean) => void
   onExpand: (id: number) => void
   onSelect: (id: number) => void
-  onSave: (id: number, data: ServerSavePayload) => void
+  onSave: (id: number, data: WildcardServerConfigPatch) => Promise<boolean>
   onDeploy: (id: number) => void
   restricted: boolean
   reloadPresets: WildcardReloadCmdPreset[]
@@ -151,38 +140,33 @@ function ServerCard({
   onDeleteReloadPreset: (name: string) => void
   t: (key: string, opts?: any) => string
 }) {
-  const [localPath, setLocalPath] = useState(srv.wildcard_ssl_deploy_path)
-  const [localCmd, setLocalCmd] = useState(srv.wildcard_ssl_reload_cmd)
-  const [localFullchainName, setLocalFullchainName] = useState(srv.wildcard_ssl_fullchain_name)
-  const [localPrivkeyName, setLocalPrivkeyName] = useState(srv.wildcard_ssl_privkey_name)
-  const [localCustomMode, setLocalCustomMode] = useState(srv.wildcard_ssl_custom_path_enabled)
-  const [localCustomFullchainPath, setLocalCustomFullchainPath] = useState(srv.wildcard_ssl_custom_fullchain_path)
-  const [localCustomPrivkeyPath, setLocalCustomPrivkeyPath] = useState(srv.wildcard_ssl_custom_privkey_path)
-  const [localCertIds, setLocalCertIds] = useState(srv.wildcard_ssl_cert_ids)
+  const [localPath, setLocalPath] = useState(srv.deploy_path)
+  const [localCmd, setLocalCmd] = useState(srv.reload_cmd)
+  const [localFullchainName, setLocalFullchainName] = useState(srv.fullchain_name)
+  const [localPrivkeyName, setLocalPrivkeyName] = useState(srv.privkey_name)
+  const [localCustomMode, setLocalCustomMode] = useState(srv.custom_path_enabled)
+  const [localCustomFullchainPath, setLocalCustomFullchainPath] = useState(srv.custom_fullchain_path)
+  const [localCustomPrivkeyPath, setLocalCustomPrivkeyPath] = useState(srv.custom_privkey_path)
   const [dirty, setDirty] = useState(false)
   const [saved, setSaved] = useState(false)
-  const certIdsKey = srv.wildcard_ssl_cert_ids.join(',')
 
   useEffect(() => {
-    setLocalPath(srv.wildcard_ssl_deploy_path)
-    setLocalCmd(srv.wildcard_ssl_reload_cmd)
-    setLocalFullchainName(srv.wildcard_ssl_fullchain_name)
-    setLocalPrivkeyName(srv.wildcard_ssl_privkey_name)
-    setLocalCustomMode(srv.wildcard_ssl_custom_path_enabled)
-    setLocalCustomFullchainPath(srv.wildcard_ssl_custom_fullchain_path)
-    setLocalCustomPrivkeyPath(srv.wildcard_ssl_custom_privkey_path)
-    setLocalCertIds(srv.wildcard_ssl_cert_ids)
+    setLocalPath(srv.deploy_path)
+    setLocalCmd(srv.reload_cmd)
+    setLocalFullchainName(srv.fullchain_name)
+    setLocalPrivkeyName(srv.privkey_name)
+    setLocalCustomMode(srv.custom_path_enabled)
+    setLocalCustomFullchainPath(srv.custom_fullchain_path)
+    setLocalCustomPrivkeyPath(srv.custom_privkey_path)
     setDirty(false)
-    // certIdsKey вместо массива: новый массив с теми же id после refetch не сбрасывает правки
   }, [
-    srv.wildcard_ssl_deploy_path,
-    srv.wildcard_ssl_reload_cmd,
-    srv.wildcard_ssl_fullchain_name,
-    srv.wildcard_ssl_privkey_name,
-    srv.wildcard_ssl_custom_path_enabled,
-    srv.wildcard_ssl_custom_fullchain_path,
-    srv.wildcard_ssl_custom_privkey_path,
-    certIdsKey,
+    srv.deploy_path,
+    srv.reload_cmd,
+    srv.fullchain_name,
+    srv.privkey_name,
+    srv.custom_path_enabled,
+    srv.custom_fullchain_path,
+    srv.custom_privkey_path,
   ])
 
   const markDirty = () => {
@@ -196,16 +180,10 @@ function ServerCard({
   const handlePrivkeyNameChange = (val: string) => { setLocalPrivkeyName(val); markDirty() }
   const handleCustomFullchainPathChange = (val: string) => { setLocalCustomFullchainPath(val); markDirty() }
   const handleCustomPrivkeyPathChange = (val: string) => { setLocalCustomPrivkeyPath(val); markDirty() }
-  const handleCertIdsChange = (ids: number[]) => { setLocalCertIds(ids); markDirty() }
-  const handleCustomModeToggle = () => {
-    // Свои пути вмещают один сертификат — при включении оставляем первый из выбранных
-    if (!localCustomMode && localCertIds.length > 1) setLocalCertIds(localCertIds.slice(0, 1))
-    setLocalCustomMode(prev => !prev)
-    markDirty()
-  }
+  const handleCustomModeToggle = () => { setLocalCustomMode(prev => !prev); markDirty() }
 
-  const handleSave = () => {
-    onSave(srv.server_id, {
+  const handleSave = async () => {
+    const ok = await onSave(srv.server_id, {
       deploy_path: localPath,
       reload_cmd: localCmd,
       fullchain_name: localFullchainName,
@@ -213,27 +191,24 @@ function ServerCard({
       custom_path_enabled: localCustomMode,
       custom_fullchain_path: localCustomFullchainPath,
       custom_privkey_path: localCustomPrivkeyPath,
-      cert_ids: localCertIds,
     })
+    if (!ok) return
     setDirty(false)
     setSaved(true)
     setTimeout(() => setSaved(false), 2000)
   }
 
-  const basePath = (localPath || DEFAULT_DEPLOY_PATH).replace(/\/+$/, '')
-  const selectedCerts = certs.filter(c => localCertIds.includes(c.id))
-  const previewDomains = selectedCerts.length > 0 ? selectedCerts.map(c => c.base_domain) : ['example.com']
-  const previewPairs = localCustomMode
-    ? [[
+  const certDir = `${(localPath || DEFAULT_DEPLOY_PATH).replace(/\/+$/, '')}/${baseDomain}`
+  const [previewFullchain, previewPrivkey] = localCustomMode
+    ? [
         localCustomFullchainPath || '/etc/pve/local/pveproxy-ssl.pem',
         localCustomPrivkeyPath || '/etc/pve/local/pveproxy-ssl.key',
-      ]]
-    : previewDomains.map(domain => [
-        `${basePath}/${domain}/${localFullchainName || DEFAULT_FULLCHAIN_NAME}`,
-        `${basePath}/${domain}/${localPrivkeyName || DEFAULT_PRIVKEY_NAME}`,
-      ])
-  const isEnabled = srv.wildcard_ssl_enabled
-  const linkedCerts = certs.filter(c => srv.wildcard_ssl_cert_ids.includes(c.id))
+      ]
+    : [
+        `${certDir}/${localFullchainName || DEFAULT_FULLCHAIN_NAME}`,
+        `${certDir}/${localPrivkeyName || DEFAULT_PRIVKEY_NAME}`,
+      ]
+  const isEnabled = srv.enabled
 
   return (
     <div className={`rounded-xl border transition-all duration-200 ${
@@ -276,38 +251,19 @@ function ServerCard({
           {restricted && (
             <Lock className="w-3.5 h-3.5 text-purple shrink-0 ml-2" />
           )}
-          <span className="flex items-center gap-1.5 ml-auto pl-2 min-w-0">
-            {isEnabled && linkedCerts.length === 0 && certs.length > 0 && (
-              <span className="flex items-center gap-1 text-2xs text-yellow-400 shrink-0">
-                <AlertTriangle className="w-3.5 h-3.5" />
-                {t('wildcard_ssl.server_no_certs')}
-              </span>
-            )}
-            {/* С одним сертификатом в панели подписи лишние — он и так один на всех */}
-            {certs.length > 1 && linkedCerts.map(c => (
-              <span
-                key={c.id}
-                className={`hidden sm:inline text-2xs font-mono px-1.5 py-0.5 rounded truncate ${
-                  isEnabled ? 'bg-dark-700/60 text-dark-300' : 'bg-dark-800/60 text-dark-500'
-                }`}
-              >
-                {c.domain}
-              </span>
-            ))}
-            <ChevronRight className={`w-4 h-4 shrink-0 transition-all duration-200 ${
-              expanded ? 'rotate-90 text-accent-400' : 'text-dark-500 group-hover:text-dark-400'
-            }`} />
-          </span>
+          <ChevronRight className={`w-4 h-4 ml-auto shrink-0 transition-all duration-200 ${
+            expanded ? 'rotate-90 text-accent-400' : 'text-dark-500 group-hover:text-dark-400'
+          }`} />
         </button>
 
         {/* Deploy button */}
-        {linkedCerts.length > 0 && isEnabled && (
+        {isEnabled && (
           <button
             onClick={e => { e.stopPropagation(); onDeploy(srv.server_id) }}
-            disabled={deployingServer === srv.server_id}
+            disabled={deployDisabled}
             className="shrink-0 px-3 py-1.5 bg-blue-500/20 text-blue-400 rounded-lg text-xs hover:bg-blue-500/30 transition-colors disabled:opacity-50 flex items-center gap-1.5"
           >
-            {deployingServer === srv.server_id
+            {deploying
               ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
               : <Upload className="w-3.5 h-3.5" />}
             {t('wildcard_ssl.deploy_one')}
@@ -326,29 +282,6 @@ function ServerCard({
             className="overflow-hidden"
           >
             <div className="px-4 pb-4 space-y-3 border-t border-dark-700/40 pt-3">
-              <div className="px-1">
-                <div className="text-xs text-dark-300 font-medium mb-1.5">{t('wildcard_ssl.certificates')}</div>
-                {certs.length === 0 ? (
-                  <p className="text-2xs text-dark-500">{t('wildcard_ssl.no_certs_issued')}</p>
-                ) : (
-                  <>
-                    <CertificateChips
-                      certificates={certs}
-                      selected={localCertIds}
-                      onChange={handleCertIdsChange}
-                      single={localCustomMode}
-                    />
-                    {localCustomMode && localCertIds.length > 1 ? (
-                      <p className="text-2xs text-yellow-400 mt-1.5">{t('wildcard_ssl.custom_path_single_cert')}</p>
-                    ) : (
-                      <p className="text-2xs text-dark-500 mt-1.5">
-                        {localCustomMode ? t('wildcard_ssl.server_certs_custom_hint') : t('wildcard_ssl.server_certs_hint')}
-                      </p>
-                    )}
-                  </>
-                )}
-              </div>
-
               <div className="flex items-center justify-between gap-3 px-1">
                 <div className="min-w-0">
                   <div className="text-xs text-dark-300 font-medium">{t('wildcard_ssl.custom_path_mode')}</div>
@@ -458,14 +391,10 @@ function ServerCard({
                 </div>
               )}
 
-              <div className="text-2xs text-dark-500 font-mono bg-dark-900/50 px-2.5 py-1.5 rounded-lg break-all space-y-1">
-                {previewPairs.map(([fullchain, privkey]) => (
-                  <p key={fullchain}>
-                    ssl_certificate {fullchain};<br />
-                    ssl_certificate_key {privkey};
-                  </p>
-                ))}
-              </div>
+              <p className="text-2xs text-dark-500 font-mono bg-dark-900/50 px-2.5 py-1.5 rounded-lg break-all">
+                ssl_certificate {previewFullchain};<br />
+                ssl_certificate_key {previewPrivkey};
+              </p>
 
               {dirty && (
                 <motion.div
@@ -506,27 +435,26 @@ function ServerCard({
 const KEEP = '__keep__'
 
 type BulkTextFieldKey =
-  | 'wildcard_ssl_deploy_path'
-  | 'wildcard_ssl_reload_cmd'
-  | 'wildcard_ssl_fullchain_name'
-  | 'wildcard_ssl_privkey_name'
-  | 'wildcard_ssl_custom_fullchain_path'
-  | 'wildcard_ssl_custom_privkey_path'
+  | 'deploy_path'
+  | 'reload_cmd'
+  | 'fullchain_name'
+  | 'privkey_name'
+  | 'custom_fullchain_path'
+  | 'custom_privkey_path'
 
 const BULK_TEXT_FIELDS: { key: BulkTextFieldKey; labelKey: string; placeholder: string }[] = [
-  { key: 'wildcard_ssl_deploy_path', labelKey: 'wildcard_ssl.deploy_path', placeholder: DEFAULT_DEPLOY_PATH },
-  { key: 'wildcard_ssl_reload_cmd', labelKey: 'wildcard_ssl.reload_cmd', placeholder: '' },
-  { key: 'wildcard_ssl_fullchain_name', labelKey: 'wildcard_ssl.fullchain_filename', placeholder: DEFAULT_FULLCHAIN_NAME },
-  { key: 'wildcard_ssl_privkey_name', labelKey: 'wildcard_ssl.privkey_filename', placeholder: DEFAULT_PRIVKEY_NAME },
-  { key: 'wildcard_ssl_custom_fullchain_path', labelKey: 'wildcard_ssl.custom_fullchain_path', placeholder: '/etc/pve/local/pveproxy-ssl.pem' },
-  { key: 'wildcard_ssl_custom_privkey_path', labelKey: 'wildcard_ssl.custom_privkey_path', placeholder: '/etc/pve/local/pveproxy-ssl.key' },
+  { key: 'deploy_path', labelKey: 'wildcard_ssl.deploy_path', placeholder: DEFAULT_DEPLOY_PATH },
+  { key: 'reload_cmd', labelKey: 'wildcard_ssl.reload_cmd', placeholder: '' },
+  { key: 'fullchain_name', labelKey: 'wildcard_ssl.fullchain_filename', placeholder: DEFAULT_FULLCHAIN_NAME },
+  { key: 'privkey_name', labelKey: 'wildcard_ssl.privkey_filename', placeholder: DEFAULT_PRIVKEY_NAME },
+  { key: 'custom_fullchain_path', labelKey: 'wildcard_ssl.custom_fullchain_path', placeholder: '/etc/pve/local/pveproxy-ssl.pem' },
+  { key: 'custom_privkey_path', labelKey: 'wildcard_ssl.custom_privkey_path', placeholder: '/etc/pve/local/pveproxy-ssl.key' },
 ]
 
 // Массовое редактирование: невключённое поле не попадает в патч («не менять»),
 // включённое и пустое — сбрасывает значение к дефолту
 function WildcardBulkEditForm({
   count,
-  certs,
   saving,
   onSave,
   onClose,
@@ -535,7 +463,6 @@ function WildcardBulkEditForm({
   t,
 }: {
   count: number
-  certs: WildcardCertificate[]
   saving: boolean
   onSave: (patch: WildcardServerConfigPatch) => void
   onClose: () => void
@@ -544,7 +471,6 @@ function WildcardBulkEditForm({
   t: (key: string, opts?: any) => string
 }) {
   const [customMode, setCustomMode] = useState(KEEP)
-  const [certIds, setCertIds] = useState<{ on: boolean; value: number[] }>({ on: false, value: [] })
   const [texts, setTexts] = useState<Record<BulkTextFieldKey, { on: boolean; value: string }>>(
     () => Object.fromEntries(
       BULK_TEXT_FIELDS.map(f => [f.key, { on: false, value: '' }])
@@ -558,8 +484,7 @@ function WildcardBulkEditForm({
 
   const handleSubmit = () => {
     const patch: WildcardServerConfigPatch = {}
-    if (customMode !== KEEP) patch.wildcard_ssl_custom_path_enabled = customMode === 'on'
-    if (certIds.on) patch.wildcard_ssl_cert_ids = certIds.value
+    if (customMode !== KEEP) patch.custom_path_enabled = customMode === 'on'
     for (const field of BULK_TEXT_FIELDS) {
       const state = texts[field.key]
       if (state.on) patch[field.key] = state.value.trim()
@@ -593,10 +518,7 @@ function WildcardBulkEditForm({
           <label className="block text-xs text-dark-400 mb-1">{t('wildcard_ssl.custom_path_mode')}</label>
           <select
             value={customMode}
-            onChange={e => {
-              setCustomMode(e.target.value)
-              if (e.target.value === 'on') setCertIds(prev => ({ ...prev, value: prev.value.slice(0, 1) }))
-            }}
+            onChange={e => setCustomMode(e.target.value)}
             className="w-full sm:w-64 px-2.5 py-1.5 bg-dark-900 border border-dark-700 rounded-lg text-dark-200 text-sm focus:outline-none focus:border-accent-500"
           >
             <option value={KEEP}>{t('wildcard_ssl.bulk_keep')}</option>
@@ -604,24 +526,6 @@ function WildcardBulkEditForm({
             <option value="on">{t('wildcard_ssl.bulk_custom_on')}</option>
           </select>
         </div>
-
-        {certs.length > 0 && (
-          <div>
-            <label className="flex items-center gap-2 text-xs text-dark-400 mb-1.5 cursor-pointer w-fit">
-              <Checkbox
-                checked={certIds.on}
-                onChange={() => setCertIds(prev => ({ ...prev, on: !prev.on }))}
-              />
-              {t('wildcard_ssl.certificates')}
-            </label>
-            <CertificateChips
-              certificates={certs}
-              selected={certIds.value}
-              onChange={value => setCertIds({ on: true, value })}
-              single={customMode === 'on'}
-            />
-          </div>
-        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {BULK_TEXT_FIELDS.map(field => {
@@ -643,14 +547,14 @@ function WildcardBulkEditForm({
                   placeholder={field.placeholder || t('wildcard_ssl.reload_cmd_placeholder')}
                   className="w-full px-2.5 py-1.5 bg-dark-900 border border-dark-700 rounded-lg text-dark-200 text-sm placeholder-dark-600 focus:outline-none focus:border-accent-500 font-mono disabled:opacity-40"
                 />
-                {field.key === 'wildcard_ssl_reload_cmd' && reloadPresets.length > 0 && (
+                {field.key === 'reload_cmd' && reloadPresets.length > 0 && (
                   <div className="mt-1.5">
                     <ReloadCmdPresetChips
                       presets={reloadPresets}
                       value={state.on ? state.value : ''}
                       onPick={command => setTexts(prev => ({
                         ...prev,
-                        wildcard_ssl_reload_cmd: { on: true, value: command },
+                        reload_cmd: { on: true, value: command },
                       }))}
                       onDelete={onDeleteReloadPreset}
                     />
@@ -679,38 +583,302 @@ function WildcardBulkEditForm({
 }
 
 
-export default function WildcardSSL() {
+interface SettingsDraft {
+  token: string
+  email: string
+  autoRenew: boolean
+  renewDays: number
+}
+
+const EMPTY_SETTINGS: SettingsDraft = { token: '', email: '', autoRenew: true, renewDays: 30 }
+
+const settingsPayload = (draft: SettingsDraft) => ({
+  email: draft.email.trim(),
+  auto_renew: draft.autoRenew,
+  renew_days_before: draft.renewDays,
+})
+
+// Одни и те же поля у нового сертификата и у выпущенного; saved — выпущенный, у него
+// токен уже лежит в панели и показывается по кнопке
+function CertificateSettingsFields({
+  draft,
+  onChange,
+  saved,
+}: {
+  draft: SettingsDraft
+  onChange: (patch: Partial<SettingsDraft>) => void
+  saved?: WildcardCertificate
+}) {
   const { t } = useTranslation()
-
-  // Certificate state
-  const [certs, setCerts] = useState<WildcardCertificate[]>([])
-  const [activeCertId, setActiveCertId] = useState<number | null>(null)
-  const [showIssueForm, setShowIssueForm] = useState(false)
-  const [certLoading, setCertLoading] = useState(true)
-  const [issuing, setIssuing] = useState(false)
-  const [renewing, setRenewing] = useState(false)
-  const [issueDomain, setIssueDomain] = useState('')
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  const cert = certs.find(c => c.id === activeCertId) ?? certs[0] ?? null
-
-  // Settings state
-  const [settings, setSettings] = useState<WildcardSSLSettings | null>(null)
-  const [settingsLoading, setSettingsLoading] = useState(true)
-  const [cfToken, setCfToken] = useState('')
-  const [cfTokenRevealed, setCfTokenRevealed] = useState('')
-  const [email, setEmail] = useState('')
-  const [autoRenew, setAutoRenew] = useState(false)
-  const [renewDays, setRenewDays] = useState(30)
-  const [useForPanel, setUseForPanel] = useState(false)
   const [showToken, setShowToken] = useState(false)
+  const [savedToken, setSavedToken] = useState('')
+
+  const toggleToken = async () => {
+    if (!showToken && !draft.token && saved?.cloudflare_api_token_set) {
+      try {
+        const res = await wildcardSSLApi.getCertificateToken(saved.id)
+        setSavedToken(res.data.cloudflare_api_token)
+      } catch {
+        return
+      }
+    }
+    setShowToken(prev => !prev)
+  }
+
+  return (
+    <>
+      <div>
+        <label className="block text-sm text-dark-300 mb-1">{t('wildcard_ssl.cf_token')}</label>
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1 sm:max-w-md">
+            <SecretInput
+              revealed={showToken}
+              value={draft.token || (showToken ? savedToken : '')}
+              onChange={e => { setSavedToken(''); onChange({ token: e.target.value }) }}
+              placeholder={saved?.cloudflare_api_token || 'API Token'}
+              className="w-full px-3 py-2 bg-dark-800 border border-dark-700 rounded-lg text-dark-100 placeholder-dark-500 focus:outline-none focus:border-accent-500 pr-10"
+            />
+            <button type="button" onClick={toggleToken}
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-dark-500 hover:text-dark-300">
+              {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+            </button>
+          </div>
+          {saved && (saved.cloudflare_api_token_set ? (
+            <span className="text-xs text-green-400 flex items-center gap-1">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              {t('wildcard_ssl.cf_token_set')}
+            </span>
+          ) : (
+            <span className="text-xs text-red-400 flex items-center gap-1">
+              <XCircle className="w-3.5 h-3.5" />
+              {t('wildcard_ssl.cf_token_not_set')}
+            </span>
+          ))}
+        </div>
+        <p className="text-xs text-dark-500 mt-1">{t('wildcard_ssl.cf_token_hint')}</p>
+      </div>
+
+      <div>
+        <label className="block text-sm text-dark-300 mb-1">{t('wildcard_ssl.email')}</label>
+        <input
+          type="email"
+          value={draft.email}
+          onChange={e => onChange({ email: e.target.value })}
+          placeholder="admin@example.com"
+          className="w-full sm:w-80 px-3 py-2 bg-dark-800 border border-dark-700 rounded-lg text-dark-100 placeholder-dark-500 focus:outline-none focus:border-accent-500"
+        />
+        <p className="text-xs text-dark-500 mt-1">{t('wildcard_ssl.email_hint')}</p>
+      </div>
+
+      <div className="space-y-2">
+        <div className="flex items-center gap-4 flex-wrap">
+          <label className="flex items-center gap-2 cursor-pointer">
+            <Checkbox checked={draft.autoRenew} onChange={e => onChange({ autoRenew: e.target.checked })} />
+            <span className="text-sm text-dark-200">{t('wildcard_ssl.auto_renew')}</span>
+          </label>
+          <div className="flex items-center gap-2">
+            <span className="text-sm text-dark-400">{t('wildcard_ssl.renew_days_before')}:</span>
+            <input
+              type="number"
+              value={draft.renewDays}
+              onChange={e => onChange({ renewDays: Number(e.target.value) })}
+              min={1}
+              max={90}
+              className="w-16 px-2 py-1 bg-dark-800 border border-dark-700 rounded-lg text-dark-100 text-sm focus:outline-none focus:border-accent-500"
+            />
+          </div>
+        </div>
+        <p className="text-xs text-dark-500 flex items-center gap-1">
+          <Info className="w-3.5 h-3.5 shrink-0" />
+          {t('wildcard_ssl.auto_renew_hint')}
+        </p>
+      </div>
+    </>
+  )
+}
+
+
+// Новый сертификат ничего не наследует: свой токен, своя почта, пустые серверы.
+// main — первый сертификат панели, из него всё можно скопировать кнопкой
+function NewCertificate({
+  main,
+  issuing,
+  setIssuing,
+  onIssued,
+  onCancel,
+}: {
+  main: WildcardCertificate | null
+  issuing: boolean
+  setIssuing: (issuing: boolean) => void
+  onIssued: (domain: string) => void
+  onCancel: () => void
+}) {
+  const { t } = useTranslation()
+  const [domain, setDomain] = useState('')
+  const [draft, setDraft] = useState(EMPTY_SETTINGS)
+  const [copyServers, setCopyServers] = useState(false)
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+
+  const stopPolling = () => {
+    if (pollRef.current) clearInterval(pollRef.current)
+    pollRef.current = null
+  }
+  useEffect(() => stopPolling, [])
+
+  const fillFromMain = async () => {
+    if (!main) return
+    try {
+      const res = await wildcardSSLApi.getCertificateToken(main.id)
+      setDraft({
+        token: res.data.cloudflare_api_token,
+        email: main.email,
+        autoRenew: main.auto_renew,
+        renewDays: main.renew_days_before,
+      })
+      setCopyServers(true)
+    } catch {
+      toast.error(t('wildcard_ssl.fill_error'))
+    }
+  }
+
+  const checkIssued = async (issuedDomain: string) => {
+    try {
+      const { data } = await wildcardSSLApi.getIssueStatus()
+      if (data.in_progress) return
+      stopPolling()
+      setIssuing(false)
+      if (data.last_result !== 'success') {
+        toast.error(data.last_error || t('wildcard_ssl.issue_error'))
+        return
+      }
+      toast.success(t('wildcard_ssl.issue_success'))
+      setDomain('')
+      setDraft(EMPTY_SETTINGS)
+      setCopyServers(false)
+      onIssued(issuedDomain)
+    } catch {
+      stopPolling()
+      setIssuing(false)
+    }
+  }
+
+  const handleIssue = async (e: FormEvent) => {
+    e.preventDefault()
+    const issuedDomain = domain.trim()
+    setIssuing(true)
+    try {
+      await wildcardSSLApi.issueCertificate({
+        domain: issuedDomain,
+        cloudflare_api_token: draft.token.trim(),
+        ...settingsPayload(draft),
+        copy_servers_from: copyServers && main ? main.id : null,
+      })
+      pollRef.current = setInterval(() => checkIssued(issuedDomain), 3000)
+    } catch (err: any) {
+      setIssuing(false)
+      const detail = err?.response?.data?.detail
+      toast.error(typeof detail === 'string' ? detail : t('wildcard_ssl.issue_error'))
+    }
+  }
+
+  return (
+    <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.4 }}
+      className="card group hover:border-dark-700 transition-all">
+      <div className="flex items-center justify-between flex-wrap gap-3 mb-4">
+        <div className="flex items-center gap-2">
+          <Globe className="w-5 h-5 text-accent-400" />
+          <h2 className="text-lg font-semibold text-dark-100">{t('wildcard_ssl.add_certificate')}</h2>
+          <FAQIcon screen="WILDCARD_SSL_ACME" size="sm" />
+        </div>
+        {main && (
+          <button type="button" onClick={fillFromMain} disabled={issuing}
+            className="px-3 py-1.5 bg-accent-500/20 text-accent-400 rounded-lg text-sm hover:bg-accent-500/30 transition-colors disabled:opacity-50 flex items-center gap-1.5">
+            <Copy className="w-4 h-4" />
+            {t('wildcard_ssl.fill_from', { domain: main.domain })}
+          </button>
+        )}
+      </div>
+
+      <form onSubmit={handleIssue} className="space-y-4">
+        {!main && <p className="text-dark-400 text-sm">{t('wildcard_ssl.no_certificate')}</p>}
+        <div>
+          <label className="block text-sm text-dark-300 mb-1">{t('wildcard_ssl.domain_label')}</label>
+          <input
+            type="text"
+            value={domain}
+            onChange={e => setDomain(e.target.value)}
+            placeholder={t('wildcard_ssl.domain_placeholder')}
+            className="w-full sm:w-80 px-3 py-2 bg-dark-800 border border-dark-700 rounded-lg text-dark-100 placeholder-dark-500 focus:outline-none focus:border-accent-500"
+          />
+          <p className="text-xs text-dark-500 mt-1">{t('wildcard_ssl.domain_hint')}</p>
+          {main && <p className="text-xs text-dark-500 mt-1">{t('wildcard_ssl.issue_more_hint')}</p>}
+        </div>
+
+        <CertificateSettingsFields draft={draft} onChange={patch => setDraft(prev => ({ ...prev, ...patch }))} />
+
+        {main && (
+          <div>
+            <label className="flex items-center gap-2 cursor-pointer w-fit">
+              <Checkbox checked={copyServers} onChange={e => setCopyServers(e.target.checked)} />
+              <span className="text-sm text-dark-200">{t('wildcard_ssl.copy_servers', { domain: main.domain })}</span>
+            </label>
+            <p className="text-xs text-dark-500 mt-1">{t('wildcard_ssl.copy_servers_hint')}</p>
+          </div>
+        )}
+
+        <div className="flex items-center gap-3 flex-wrap">
+          <button type="submit" disabled={issuing || !domain.trim() || !draft.token.trim()}
+            className="px-4 py-2 bg-accent-500 text-white rounded-lg hover:bg-accent-600 transition-colors disabled:opacity-50 flex items-center gap-2">
+            {issuing ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
+            {issuing ? t('wildcard_ssl.issuing') : t('wildcard_ssl.issue_new')}
+          </button>
+          {main && !issuing && (
+            <button type="button" onClick={onCancel}
+              className="px-4 py-2 text-dark-400 hover:text-dark-200 rounded-lg transition-colors">
+              {t('common.cancel')}
+            </button>
+          )}
+          {issuing && <span className="text-xs text-dark-500">{t('wildcard_ssl.dns_note')}</span>}
+        </div>
+      </form>
+    </motion.div>
+  )
+}
+
+
+// Страница одного сертификата: настройки выпуска и серверы у каждого свои.
+// Монтируется с key по id, поэтому между сертификатами ничего не перетекает
+function CertificatePage({
+  cert,
+  certs,
+  settings,
+  onCertsChanged,
+  onSettingsChanged,
+}: {
+  cert: WildcardCertificate
+  certs: WildcardCertificate[]
+  settings: WildcardSSLSettings
+  onCertsChanged: () => void
+  onSettingsChanged: () => void
+}) {
+  const { t } = useTranslation()
+  const main = certs[0].id === cert.id ? null : certs[0]
+
+  const [renewing, setRenewing] = useState(false)
+  const [draft, setDraft] = useState<SettingsDraft>({
+    token: '',
+    email: cert.email,
+    autoRenew: cert.auto_renew,
+    renewDays: cert.renew_days_before,
+  })
+  const [useForPanel, setUseForPanel] = useState(settings.use_for_panel)
   const [savingSettings, setSavingSettings] = useState(false)
 
   // Servers state
   const [servers, setServers] = useState<WildcardServerConfig[]>([])
   const { servers: allServers } = useNodeCapabilities()
   const [serversLoading, setServersLoading] = useState(true)
-  const [deployingServer, setDeployingServer] = useState<number | null>(null)
-  const { openIds: expandedServers, toggle: toggleServerExpanded } = useOpenIds<number>('wildcard-ssl.open-servers')
+  const { openIds: expandedServers, toggle: toggleServerExpanded } = useOpenIds<number>(`wildcard-ssl.open-servers.${cert.id}`)
   const [reloadPresets, setReloadPresets] = useState<WildcardReloadCmdPreset[]>([])
   const [savingReloadPreset, setSavingReloadPreset] = useState(false)
 
@@ -728,41 +896,15 @@ export default function WildcardSSL() {
   const { progress: deployProgress, run: runDeploy, cancel: cancelDeploy, reset: resetDeploy } =
     useBulkStream<WildcardDeployResult>()
 
-  // Fetch all data
-  const fetchCerts = useCallback(async (): Promise<WildcardCertificate[]> => {
-    try {
-      const res = await wildcardSSLApi.getCertificates()
-      setCerts(res.data.certificates)
-      return res.data.certificates
-    } catch {
-      return []
-    } finally {
-      setCertLoading(false)
-    }
-  }, [])
-
-  const fetchSettings = useCallback(async () => {
-    try {
-      const res = await wildcardSSLApi.getSettings()
-      setSettings(res.data)
-      setEmail(res.data.email)
-      setAutoRenew(res.data.auto_renew_enabled)
-      setRenewDays(res.data.renew_days_before)
-      setUseForPanel(res.data.use_for_panel)
-    } catch { /* ignore */ } finally {
-      setSettingsLoading(false)
-    }
-  }, [])
-
   const fetchServers = useCallback(async () => {
     try {
-      const res = await wildcardSSLApi.getServers()
+      const res = await wildcardSSLApi.getServers(cert.id)
       setServers(res.data.servers)
       setSelectedIds(prev => prev.filter(id => res.data.servers.some(s => s.server_id === id)))
     } catch { /* ignore */ } finally {
       setServersLoading(false)
     }
-  }, [])
+  }, [cert.id])
 
   const fetchReloadPresets = useCallback(async () => {
     try {
@@ -772,61 +914,16 @@ export default function WildcardSSL() {
   }, [])
 
   useEffect(() => {
-    fetchCerts()
-    fetchSettings()
     fetchServers()
     fetchReloadPresets()
-  }, [fetchCerts, fetchSettings, fetchServers, fetchReloadPresets])
-
-  useEffect(() => {
-    return () => { if (pollRef.current) clearInterval(pollRef.current) }
-  }, [])
-
-  // Issue certificate
-  const handleIssue = async (e: FormEvent) => {
-    e.preventDefault()
-    const domain = issueDomain.trim()
-    if (!domain) return
-    setIssuing(true)
-    try {
-      await wildcardSSLApi.issueCertificate({ domain })
-      pollRef.current = setInterval(async () => {
-        try {
-          const res = await wildcardSSLApi.getIssueStatus()
-          if (!res.data.in_progress) {
-            if (pollRef.current) clearInterval(pollRef.current)
-            pollRef.current = null
-            setIssuing(false)
-            if (res.data.last_result === 'success') {
-              toast.success(t('wildcard_ssl.issue_success'))
-              const fresh = await fetchCerts()
-              const issued = fresh.find(c => c.base_domain === domain)
-              if (issued) setActiveCertId(issued.id)
-              setShowIssueForm(false)
-              setIssueDomain('')
-            } else {
-              toast.error(res.data.last_error || t('wildcard_ssl.issue_error'))
-            }
-          }
-        } catch {
-          if (pollRef.current) clearInterval(pollRef.current)
-          pollRef.current = null
-          setIssuing(false)
-        }
-      }, 3000)
-    } catch (err: any) {
-      setIssuing(false)
-      toast.error(err?.response?.data?.detail || t('wildcard_ssl.issue_error'))
-    }
-  }
+  }, [fetchServers, fetchReloadPresets])
 
   const handleRenew = async () => {
-    if (!cert) return
     setRenewing(true)
     try {
       await wildcardSSLApi.renewCertificate(cert.id)
       toast.success(t('wildcard_ssl.renew_success'))
-      fetchCerts()
+      onCertsChanged()
     } catch (err: any) {
       toast.error(err?.response?.data?.detail || t('wildcard_ssl.renew_error'))
     } finally {
@@ -850,42 +947,17 @@ export default function WildcardSSL() {
     }
   }
 
-  // Каждый включённый сервер получает закреплённые за ним сертификаты
-  const handleDeployAll = async () => {
-    const state = await runDeploy(WILDCARD_DEPLOY_STREAM_URL, { server_ids: null })
-    notifyDeployFinished(state)
-  }
-
-  const handleDeployCert = async () => {
-    if (!cert) return
-    const state = await runDeploy(WILDCARD_DEPLOY_STREAM_URL, { server_ids: null, certificate_id: cert.id })
-    notifyDeployFinished(state)
-  }
-
-  const handleDeployOne = async (serverId: number) => {
-    setDeployingServer(serverId)
-    try {
-      const res = await wildcardSSLApi.deployToServer(serverId)
-      if (res.data.success) {
-        toast.success(`${res.data.server_name}: OK`)
-      } else {
-        toast.error(`${res.data.server_name}: ${res.data.message}`)
-      }
-    } catch {
-      toast.error('Deploy failed')
-    } finally {
-      setDeployingServer(null)
-    }
+  // null — все серверы, включённые у этого сертификата
+  const handleDeploy = async (serverIds: number[] | null) => {
+    notifyDeployFinished(await runDeploy(wildcardDeployStreamUrl(cert.id), { server_ids: serverIds }))
   }
 
   const handleDelete = async () => {
-    if (!cert || !confirm(t('wildcard_ssl.delete_confirm', { domain: cert.domain }))) return
+    if (!confirm(t('wildcard_ssl.delete_confirm', { domain: cert.domain }))) return
     try {
       await wildcardSSLApi.deleteCertificate(cert.id)
-      setActiveCertId(null)
-      fetchCerts()
-      fetchServers()
       toast.success('OK')
+      onCertsChanged()
     } catch {
       toast.error('Delete failed')
     }
@@ -894,24 +966,24 @@ export default function WildcardSSL() {
   const handleSaveSettings = async () => {
     setSavingSettings(true)
     try {
-      const data: any = { email, auto_renew_enabled: autoRenew, renew_days_before: renewDays, use_for_panel: useForPanel }
-      if (cfToken) data.cloudflare_api_token = cfToken
-      const res = await wildcardSSLApi.updateSettings(data)
-      toast.success(t('wildcard_ssl.settings_saved'))
-      const panelDeploy = res.data?.panel_deploy
-      if (panelDeploy) {
-        if (panelDeploy.success) {
-          toast.success(t('wildcard_ssl.panel_applied'))
-        } else {
-          toast.error(t('wildcard_ssl.panel_apply_failed', { message: panelDeploy.message }), { duration: 8000 })
+      const token = draft.token.trim()
+      await wildcardSSLApi.updateCertificateSettings(cert.id, {
+        ...settingsPayload(draft),
+        ...(token && { cloudflare_api_token: token }),
+      })
+      if (useForPanel !== settings.use_for_panel) {
+        const { data } = await wildcardSSLApi.updateSettings({ use_for_panel: useForPanel })
+        if (data.panel_deploy?.success) toast.success(t('wildcard_ssl.panel_applied'))
+        else if (data.panel_deploy) {
+          toast.error(t('wildcard_ssl.panel_apply_failed', { message: data.panel_deploy.message }), { duration: 8000 })
         }
+        onSettingsChanged()
       }
-      setCfToken('')
-      setCfTokenRevealed('')
-      setShowToken(false)
-      fetchSettings()
+      toast.success(t('wildcard_ssl.settings_saved'))
+      setDraft(prev => ({ ...prev, token: '' }))
+      onCertsChanged()
     } catch {
-      toast.error('Error')
+      toast.error(t('wildcard_ssl.save_error'))
     } finally {
       setSavingSettings(false)
     }
@@ -943,43 +1015,44 @@ export default function WildcardSSL() {
     }
   }
 
-  // Toggle отправляется сразу, path/cmd — только по кнопке Save
-  const handleServerToggle = async (serverId: number, enabled: boolean) => {
-    setServers(prev => prev.map(s => s.server_id === serverId ? { ...s, wildcard_ssl_enabled: enabled } : s))
+  const saveServers = async (serverIds: number[], patch: WildcardServerConfigPatch): Promise<boolean> => {
     try {
-      await wildcardSSLApi.updateServer(serverId, { wildcard_ssl_enabled: enabled })
-    } catch {
-      fetchServers()
+      await wildcardSSLApi.updateServers(cert.id, { server_ids: serverIds, ...patch })
+      setServers(prev => prev.map(s => serverIds.includes(s.server_id) ? { ...s, ...patch } : s))
+      return true
+    } catch (err: any) {
+      const conflict = err?.response?.status === 409 ? err.response.data.detail : null
+      toast.error(conflict ? t('wildcard_ssl.path_conflict', { server: conflict.server, domain: conflict.domain }) : t('wildcard_ssl.save_error'), { duration: 8000 })
+      return false
     }
   }
 
-  const handleServerSave = async (serverId: number, data: ServerSavePayload) => {
-    const payload = {
-      wildcard_ssl_deploy_path: data.deploy_path,
-      wildcard_ssl_reload_cmd: data.reload_cmd,
-      wildcard_ssl_fullchain_name: data.fullchain_name,
-      wildcard_ssl_privkey_name: data.privkey_name,
-      wildcard_ssl_custom_path_enabled: data.custom_path_enabled,
-      wildcard_ssl_custom_fullchain_path: data.custom_fullchain_path,
-      wildcard_ssl_custom_privkey_path: data.custom_privkey_path,
-      wildcard_ssl_cert_ids: data.cert_ids,
-    }
+  // Переключатель срабатывает сразу, при отказе панели возвращается на место
+  const toggleServers = async (serverIds: number[], enabled: boolean) => {
+    setServers(prev => prev.map(s => serverIds.includes(s.server_id) ? { ...s, enabled } : s))
+    if (!await saveServers(serverIds, { enabled })) fetchServers()
+  }
+
+  const handleCopyServers = async () => {
+    if (!main) return
+    const configured = servers.some(s => s.enabled || s.deploy_path || s.reload_cmd || s.custom_path_enabled)
+    if (configured && !confirm(t('wildcard_ssl.copy_servers_confirm', { domain: main.domain }))) return
     try {
-      await wildcardSSLApi.updateServer(serverId, payload)
-      setServers(prev => prev.map(s =>
-        s.server_id === serverId ? { ...s, ...payload } : s
-      ))
-    } catch {
+      await wildcardSSLApi.copyServers(cert.id, main.id)
+      toast.success(t('wildcard_ssl.servers_copied'))
       fetchServers()
+    } catch {
+      toast.error(t('wildcard_ssl.save_error'))
     }
   }
 
-  const enabledCount = servers.filter(s => s.wildcard_ssl_enabled).length
-  const certServerCount = cert
-    ? servers.filter(s => s.wildcard_ssl_enabled && s.wildcard_ssl_cert_ids.includes(cert.id)).length
-    : 0
-  const panelCovered = !!settings?.panel_domain
-    && certs.some(c => wildcardCoversDomain(c.base_domain, settings.panel_domain))
+  const enabledCount = servers.filter(s => s.enabled).length
+  const coversPanel = wildcardCoversDomain(cert.base_domain, settings.panel_domain)
+  // Настройка одна на панель и видна у сертификата её домена. Если такого не осталось —
+  // у всех, иначе её было бы негде выключить
+  const showPanelOption = coversPanel || (
+    settings.use_for_panel && !certs.some(c => wildcardCoversDomain(c.base_domain, settings.panel_domain))
+  )
 
   const groupedServers = useMemo(() => {
     const folders = new Map<string, WildcardServerConfig[]>()
@@ -1084,333 +1157,126 @@ export default function WildcardSSL() {
   )
   const blockedCount = selectedIds.length - eligibleIds.length
 
-  const handleBulkToggle = async (enabled: boolean) => {
-    const ids = new Set(selectedIds)
-    setServers(prev => prev.map(s => ids.has(s.server_id) ? { ...s, wildcard_ssl_enabled: enabled } : s))
-    try {
-      await wildcardSSLApi.updateServersBulk({ server_ids: selectedIds, wildcard_ssl_enabled: enabled })
-    } catch {
-      fetchServers()
-    }
-  }
-
-  const handleBulkDeploy = async () => {
+  const handleBulkDeploy = () => {
     if (eligibleIds.length === 0) {
       toast.error(t('wildcard_ssl.bulk_deploy_blocked', { count: blockedCount }))
       return
     }
-    const state = await runDeploy(WILDCARD_DEPLOY_STREAM_URL, { server_ids: eligibleIds })
-    notifyDeployFinished(state)
+    handleDeploy(eligibleIds)
   }
 
-  const renderServerCard = (srv: WildcardServerConfig) => (
-    <ServerCard
-      key={srv.server_id}
-      srv={srv}
-      certs={certs}
-      deployingServer={deployingServer}
-      expanded={expandedServers.includes(srv.server_id)}
-      selected={selectedIds.includes(srv.server_id)}
-      onToggle={handleServerToggle}
-      onExpand={toggleServerExpanded}
-      onSelect={toggleSelect}
-      onSave={handleServerSave}
-      onDeploy={handleDeployOne}
-      restricted={!nodeAllows(allServers.find(s => s.id === srv.server_id), 'ssl', 'write')}
-      reloadPresets={reloadPresets}
-      savingReloadPreset={savingReloadPreset}
-      onSaveReloadPreset={handleSaveReloadPreset}
-      onDeleteReloadPreset={handleDeleteReloadPreset}
-      t={t}
-    />
-  )
+  const renderServerCard = (srv: WildcardServerConfig) => {
+    const restricted = !nodeAllows(allServers.find(s => s.id === srv.server_id), 'ssl', 'write')
+    return (
+      <ServerCard
+        key={srv.server_id}
+        srv={srv}
+        baseDomain={cert.base_domain}
+        deploying={deployProgress.rows.some(r => r.server_id === srv.server_id && r.state === 'running')}
+        deployDisabled={deployProgress.active || restricted}
+        expanded={expandedServers.includes(srv.server_id)}
+        selected={selectedIds.includes(srv.server_id)}
+        onToggle={(id, enabled) => toggleServers([id], enabled)}
+        onExpand={toggleServerExpanded}
+        onSelect={toggleSelect}
+        onSave={(id, patch) => saveServers([id], patch)}
+        onDeploy={id => handleDeploy([id])}
+        restricted={restricted}
+        reloadPresets={reloadPresets}
+        savingReloadPreset={savingReloadPreset}
+        onSaveReloadPreset={handleSaveReloadPreset}
+        onDeleteReloadPreset={handleDeleteReloadPreset}
+        t={t}
+      />
+    )
+  }
 
   const handleBulkEditSave = async (patch: WildcardServerConfigPatch) => {
     setBulkSaving(true)
-    try {
-      const res = await wildcardSSLApi.updateServersBulk({ server_ids: selectedIds, ...patch })
-      toast.success(t('wildcard_ssl.bulk_updated', { count: res.data.updated }))
+    if (await saveServers(selectedIds, patch)) {
+      toast.success(t('wildcard_ssl.bulk_updated', { count: selectedIds.length }))
       setShowBulkEdit(false)
-      fetchServers()
-    } catch (err: any) {
-      toast.error(err?.response?.data?.detail || 'Error')
-    } finally {
-      setBulkSaving(false)
     }
+    setBulkSaving(false)
   }
 
   return (
-    <motion.div
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      className="space-y-6"
-    >
-      {/* Header */}
-      <div className="flex items-center gap-3">
-        <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-accent-500/20 to-accent-600/20 flex items-center justify-center border border-accent-500/20">
-          <ShieldCheck className="w-5 h-5 text-accent-400" />
-        </div>
-        <div>
-          <h1 className="text-2xl font-bold text-dark-100 flex items-center gap-2">
-            {t('wildcard_ssl.title')}
-            <FAQIcon screen="PAGE_WILDCARD_SSL" />
-          </h1>
-        </div>
-      </div>
-
-      {/* Certificate Section */}
+    <>
+      {/* Certificate */}
       <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.4 }}
-        className="card group hover:border-dark-700 transition-all">
-        <div className="flex items-center gap-2 mb-4">
-          <Globe className="w-5 h-5 text-accent-400" />
-          <h2 className="text-lg font-semibold text-dark-100">{t('wildcard_ssl.certificates')}</h2>
-          <FAQIcon screen="WILDCARD_SSL_ACME" size="sm" />
+        className="card group hover:border-dark-700 transition-all space-y-4">
+        <div className="p-4 bg-dark-800/50 rounded-xl border border-dark-700/50">
+          <div className="flex items-center justify-between flex-wrap gap-3">
+            <div>
+              <div className="text-lg font-mono text-dark-100">{cert.domain}</div>
+              <div className="text-sm text-dark-400 mt-1">
+                {t('wildcard_ssl.expires')}: {cert.expiry_date ? new Date(cert.expiry_date).toLocaleDateString() : '—'}
+                <span className={`ml-2 font-medium ${certDaysColor(cert.days_left)}`}>
+                  {cert.days_left !== null
+                    ? cert.days_left <= 0
+                      ? t('wildcard_ssl.expired')
+                      : t('wildcard_ssl.days_left', { days: cert.days_left })
+                    : ''}
+                </span>
+              </div>
+              {cert.last_renewed && (
+                <div className="text-xs text-dark-500 mt-1">
+                  {t('wildcard_ssl.renew')}: {new Date(cert.last_renewed).toLocaleDateString()}
+                </div>
+              )}
+              {!serversLoading && (
+                <div className={`text-xs mt-1 flex items-center gap-1 ${
+                  enabledCount === 0 ? 'text-yellow-400' : 'text-dark-500'
+                }`}>
+                  <Server className="w-3.5 h-3.5" />
+                  {enabledCount === 0
+                    ? t('wildcard_ssl.cert_no_servers')
+                    : t('wildcard_ssl.cert_servers', { count: enabledCount })}
+                </div>
+              )}
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <button onClick={handleRenew} disabled={renewing}
+                className="px-3 py-1.5 bg-accent-500/20 text-accent-400 rounded-lg text-sm hover:bg-accent-500/30 transition-colors disabled:opacity-50 flex items-center gap-1.5">
+                {renewing ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                {renewing ? t('wildcard_ssl.renewing') : t('wildcard_ssl.renew')}
+              </button>
+              <button onClick={handleDelete}
+                className="px-3 py-1.5 bg-red-500/20 text-red-400 rounded-lg text-sm hover:bg-red-500/30 transition-colors flex items-center gap-1.5">
+                <Trash2 className="w-4 h-4" />
+                {t('wildcard_ssl.delete')}
+              </button>
+            </div>
+          </div>
         </div>
 
-        {certLoading ? (
-          <div className="flex items-center justify-center py-8">
-            <Loader2 className="w-6 h-6 text-accent-400 animate-spin" />
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {certs.length > 0 && (
-              <div className="flex flex-wrap gap-2">
-                {certs.map(c => {
-                  const active = !showIssueForm && c.id === cert?.id
-                  return (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() => { setActiveCertId(c.id); setShowIssueForm(false) }}
-                      className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border text-sm font-mono transition-colors ${
-                        active
-                          ? 'border-accent-500/50 bg-accent-500/10 text-accent-300'
-                          : 'border-dark-700/50 bg-dark-800/50 text-dark-300 hover:text-dark-100'
-                      }`}
-                    >
-                      <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${certDotColor(c.days_left)}`} />
-                      {c.domain}
-                    </button>
-                  )
-                })}
-                <button
-                  type="button"
-                  onClick={() => setShowIssueForm(true)}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-dashed text-sm transition-colors ${
-                    showIssueForm
-                      ? 'border-accent-500/50 bg-accent-500/10 text-accent-300'
-                      : 'border-dark-700 text-dark-400 hover:text-dark-100'
-                  }`}
-                >
-                  {issuing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
-                  {t('wildcard_ssl.add_certificate')}
-                </button>
-              </div>
-            )}
-
-            {cert && !showIssueForm ? (
-              <>
-                <div className="p-4 bg-dark-800/50 rounded-xl border border-dark-700/50">
-                  <div className="flex items-center justify-between flex-wrap gap-3">
-                    <div>
-                      <div className="text-lg font-mono text-dark-100">{cert.domain}</div>
-                      <div className="text-sm text-dark-400 mt-1">
-                        {t('wildcard_ssl.expires')}: {cert.expiry_date ? new Date(cert.expiry_date).toLocaleDateString() : '—'}
-                        <span className={`ml-2 font-medium ${certDaysColor(cert.days_left)}`}>
-                          {cert.days_left !== null
-                            ? cert.days_left <= 0
-                              ? t('wildcard_ssl.expired')
-                              : t('wildcard_ssl.days_left', { days: cert.days_left })
-                            : ''}
-                        </span>
-                      </div>
-                      {cert.last_renewed && (
-                        <div className="text-xs text-dark-500 mt-1">
-                          {t('wildcard_ssl.renew')}: {new Date(cert.last_renewed).toLocaleDateString()}
-                        </div>
-                      )}
-                      <div className={`text-xs mt-1 flex items-center gap-1 ${
-                        certServerCount === 0 ? 'text-yellow-400' : 'text-dark-500'
-                      }`}>
-                        <Server className="w-3.5 h-3.5" />
-                        {certServerCount === 0
-                          ? t('wildcard_ssl.cert_no_servers')
-                          : t('wildcard_ssl.cert_servers', { count: certServerCount })}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <button onClick={handleRenew} disabled={renewing}
-                        className="px-3 py-1.5 bg-accent-500/20 text-accent-400 rounded-lg text-sm hover:bg-accent-500/30 transition-colors disabled:opacity-50 flex items-center gap-1.5">
-                        {renewing ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-                        {renewing ? t('wildcard_ssl.renewing') : t('wildcard_ssl.renew')}
-                      </button>
-                      <button onClick={handleDeployCert} disabled={deployProgress.active || certServerCount === 0}
-                        className="px-3 py-1.5 bg-blue-500/20 text-blue-400 rounded-lg text-sm hover:bg-blue-500/30 transition-colors disabled:opacity-50 flex items-center gap-1.5">
-                        {deployProgress.active ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
-                        {deployProgress.active ? t('wildcard_ssl.deploying') : t('wildcard_ssl.deploy_cert')}
-                      </button>
-                      <button onClick={handleDelete}
-                        className="px-3 py-1.5 bg-red-500/20 text-red-400 rounded-lg text-sm hover:bg-red-500/30 transition-colors flex items-center gap-1.5">
-                        <Trash2 className="w-4 h-4" />
-                        {t('wildcard_ssl.delete')}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {/* key по сертификату и времени выпуска: при переключении и после продления
-                    компонент пересоздаётся и не показывает PEM другого или старого сертификата */}
-                <CertificateMaterials
-                  key={`${cert.id}-${cert.last_renewed || cert.issued_at}`}
-                  certId={cert.id}
-                />
-              </>
-            ) : (
-              <form onSubmit={handleIssue} className="space-y-4">
-                {certs.length === 0 && (
-                  <p className="text-dark-400 text-sm">{t('wildcard_ssl.no_certificate')}</p>
-                )}
-                {!settings?.cloudflare_api_token_set && (
-                  <div className="flex items-start gap-2 p-3 bg-yellow-500/10 border border-yellow-500/20 rounded-lg">
-                    <Info className="w-4 h-4 text-yellow-400 mt-0.5 shrink-0" />
-                    <span className="text-xs text-yellow-300">{t('wildcard_ssl.issue_prereq')}</span>
-                  </div>
-                )}
-                <div>
-                  <label className="block text-sm text-dark-300 mb-1">{t('wildcard_ssl.domain_label')}</label>
-                  <input
-                    type="text"
-                    value={issueDomain}
-                    onChange={e => setIssueDomain(e.target.value)}
-                    placeholder={t('wildcard_ssl.domain_placeholder')}
-                    className="w-full sm:w-80 px-3 py-2 bg-dark-800 border border-dark-700 rounded-lg text-dark-100 placeholder-dark-500 focus:outline-none focus:border-accent-500"
-                  />
-                  <p className="text-xs text-dark-500 mt-1">{t('wildcard_ssl.domain_hint')}</p>
-                  {certs.length > 0 && (
-                    <p className="text-xs text-dark-500 mt-1">{t('wildcard_ssl.issue_more_hint')}</p>
-                  )}
-                </div>
-                <div className="flex items-center gap-3 flex-wrap">
-                  <button type="submit" disabled={issuing || !issueDomain.trim() || !settings?.cloudflare_api_token_set}
-                    className="px-4 py-2 bg-accent-500 text-white rounded-lg hover:bg-accent-600 transition-colors disabled:opacity-50 flex items-center gap-2">
-                    {issuing ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
-                    {issuing ? t('wildcard_ssl.issuing') : t('wildcard_ssl.issue_new')}
-                  </button>
-                  {certs.length > 0 && !issuing && (
-                    <button type="button" onClick={() => setShowIssueForm(false)}
-                      className="px-4 py-2 text-dark-400 hover:text-dark-200 rounded-lg transition-colors">
-                      {t('common.cancel')}
-                    </button>
-                  )}
-                  {issuing && <span className="text-xs text-dark-500">{t('wildcard_ssl.dns_note')}</span>}
-                </div>
-              </form>
-            )}
-          </div>
-        )}
+        {/* key по времени выпуска: после продления компонент пересоздаётся
+            и не показывает PEM старого сертификата */}
+        <CertificateMaterials key={cert.last_renewed || cert.issued_at} certId={cert.id} />
       </motion.div>
 
-      {/* Cloudflare Settings */}
+      {/* Issue settings */}
       <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.4, delay: 0.1 }}
         className="card group hover:border-dark-700 transition-all">
         <div className="flex items-center gap-2 mb-4">
           <ShieldCheck className="w-5 h-5 text-accent-400" />
           <h2 className="text-lg font-semibold text-dark-100">{t('wildcard_ssl.settings_title')}</h2>
+          <FAQIcon screen="WILDCARD_SSL_ACME" size="sm" />
         </div>
 
-        {settingsLoading ? (
-          <div className="flex items-center justify-center py-8">
-            <Loader2 className="w-6 h-6 text-accent-400 animate-spin" />
-          </div>
-        ) : (
-          <div className="space-y-4">
-            <div>
-              <label className="block text-sm text-dark-300 mb-1">{t('wildcard_ssl.cf_token')}</label>
-              <div className="flex items-center gap-2">
-                <div className="relative flex-1 sm:max-w-md">
-                  <SecretInput
-                    revealed={showToken}
-                    value={cfToken || (showToken && cfTokenRevealed ? cfTokenRevealed : (settings?.cloudflare_api_token_set ? settings.cloudflare_api_token : ''))}
-                    onChange={e => { setCfToken(e.target.value); setCfTokenRevealed('') }}
-                    onFocus={() => { if (!cfToken && settings?.cloudflare_api_token_set && !showToken) setCfToken('') }}
-                    placeholder={settings?.cloudflare_api_token_set ? '' : 'API Token'}
-                    className="w-full px-3 py-2 bg-dark-800 border border-dark-700 rounded-lg text-dark-100 placeholder-dark-500 focus:outline-none focus:border-accent-500 pr-10"
-                  />
-                  <button type="button" onClick={async () => {
-                    if (showToken) {
-                      setShowToken(false)
-                    } else {
-                      if (cfToken) {
-                        setShowToken(true)
-                      } else if (settings?.cloudflare_api_token_set) {
-                        try {
-                          const res = await wildcardSSLApi.getTokenRaw()
-                          setCfTokenRevealed(res.data.cloudflare_api_token)
-                          setShowToken(true)
-                        } catch { /* ignore */ }
-                      }
-                    }
-                  }}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-dark-500 hover:text-dark-300">
-                    {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-                {settings?.cloudflare_api_token_set ? (
-                  <span className="text-xs text-green-400 flex items-center gap-1">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    {t('wildcard_ssl.cf_token_set')}
-                  </span>
-                ) : (
-                  <span className="text-xs text-red-400 flex items-center gap-1">
-                    <XCircle className="w-3.5 h-3.5" />
-                    {t('wildcard_ssl.cf_token_not_set')}
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-dark-500 mt-1">{t('wildcard_ssl.cf_token_hint')}</p>
-            </div>
+        <div className="space-y-4">
+          <CertificateSettingsFields
+            draft={draft}
+            onChange={patch => setDraft(prev => ({ ...prev, ...patch }))}
+            saved={cert}
+          />
 
-            <div>
-              <label className="block text-sm text-dark-300 mb-1">{t('wildcard_ssl.email')}</label>
-              <input
-                type="email"
-                value={email}
-                onChange={e => setEmail(e.target.value)}
-                placeholder="admin@example.com"
-                className="w-full sm:w-80 px-3 py-2 bg-dark-800 border border-dark-700 rounded-lg text-dark-100 placeholder-dark-500 focus:outline-none focus:border-accent-500"
-              />
-              <p className="text-xs text-dark-500 mt-1">{t('wildcard_ssl.email_hint')}</p>
-            </div>
-
-            <div className="space-y-2">
-              <div className="flex items-center gap-4 flex-wrap">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <Checkbox checked={autoRenew} onChange={e => setAutoRenew(e.target.checked)} />
-                  <span className="text-sm text-dark-200">{t('wildcard_ssl.auto_renew')}</span>
-                </label>
-                <div className="flex items-center gap-2">
-                  <span className="text-sm text-dark-400">{t('wildcard_ssl.renew_days_before')}:</span>
-                  <input
-                    type="number"
-                    value={renewDays}
-                    onChange={e => setRenewDays(Number(e.target.value))}
-                    min={1}
-                    max={90}
-                    className="w-16 px-2 py-1 bg-dark-800 border border-dark-700 rounded-lg text-dark-100 text-sm focus:outline-none focus:border-accent-500"
-                  />
-                </div>
-              </div>
-              <p className="text-xs text-dark-500 flex items-center gap-1">
-                <Info className="w-3.5 h-3.5 shrink-0" />
-                {t('wildcard_ssl.auto_renew_hint')}
-              </p>
-            </div>
-
+          {showPanelOption && (
             <div className="space-y-2">
               <label className="flex items-center gap-2 cursor-pointer">
                 <Checkbox checked={useForPanel} onChange={e => setUseForPanel(e.target.checked)} />
                 <span className="text-sm text-dark-200">{t('wildcard_ssl.use_for_panel')}</span>
-                {settings?.panel_domain && (
+                {settings.panel_domain && (
                   <span className="text-xs text-dark-500 font-mono">({settings.panel_domain})</span>
                 )}
               </label>
@@ -1418,7 +1284,7 @@ export default function WildcardSSL() {
                 <Info className="w-3.5 h-3.5 shrink-0" />
                 {t('wildcard_ssl.use_for_panel_hint')}
               </p>
-              {useForPanel && certs.length > 0 && !!settings?.panel_domain && !panelCovered && (
+              {useForPanel && !coversPanel && (
                 <div className="flex items-start gap-2 p-3 bg-yellow-500/10 border border-yellow-500/20 rounded-lg">
                   <Info className="w-4 h-4 text-yellow-400 mt-0.5 shrink-0" />
                   <span className="text-xs text-yellow-300">
@@ -1427,20 +1293,20 @@ export default function WildcardSSL() {
                 </div>
               )}
             </div>
+          )}
 
-            <button onClick={handleSaveSettings} disabled={savingSettings}
-              className="px-4 py-2 bg-accent-500 text-white rounded-lg hover:bg-accent-600 transition-colors disabled:opacity-50 flex items-center gap-2">
-              {savingSettings ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-              {t('wildcard_ssl.save_settings')}
-            </button>
-          </div>
-        )}
+          <button onClick={handleSaveSettings} disabled={savingSettings}
+            className="px-4 py-2 bg-accent-500 text-white rounded-lg hover:bg-accent-600 transition-colors disabled:opacity-50 flex items-center gap-2">
+            {savingSettings ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+            {t('wildcard_ssl.save_settings')}
+          </button>
+        </div>
       </motion.div>
 
       {/* Server Configuration */}
       <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.4, delay: 0.2 }}
         className="card group hover:border-dark-700 transition-all">
-        <div className="flex items-center justify-between mb-2">
+        <div className="flex items-center justify-between flex-wrap gap-2 mb-2">
           <div className="flex items-center gap-2">
             <Server className="w-5 h-5 text-accent-400" />
             <h2 className="text-lg font-semibold text-dark-100">{t('wildcard_ssl.servers_title')}</h2>
@@ -1450,13 +1316,22 @@ export default function WildcardSSL() {
               </span>
             )}
           </div>
-          {certs.length > 0 && enabledCount > 0 && (
-            <button onClick={handleDeployAll} disabled={deployProgress.active}
-              className="px-3 py-1.5 bg-blue-500/20 text-blue-400 rounded-lg text-sm hover:bg-blue-500/30 transition-colors disabled:opacity-50 flex items-center gap-1.5">
-              {deployProgress.active ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-              {t('wildcard_ssl.deploy_all')}
-            </button>
-          )}
+          <div className="flex items-center gap-2 flex-wrap">
+            {main && (
+              <button onClick={handleCopyServers}
+                className="px-3 py-1.5 bg-accent-500/20 text-accent-400 rounded-lg text-sm hover:bg-accent-500/30 transition-colors flex items-center gap-1.5">
+                <Copy className="w-4 h-4" />
+                {t('wildcard_ssl.fill_from', { domain: main.domain })}
+              </button>
+            )}
+            {enabledCount > 0 && (
+              <button onClick={() => handleDeploy(null)} disabled={deployProgress.active}
+                className="px-3 py-1.5 bg-blue-500/20 text-blue-400 rounded-lg text-sm hover:bg-blue-500/30 transition-colors disabled:opacity-50 flex items-center gap-1.5">
+                {deployProgress.active ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+                {t('wildcard_ssl.deploy_all')}
+              </button>
+            )}
+          </div>
         </div>
 
         <p className="text-xs text-dark-500 mb-4 flex items-center gap-1.5">
@@ -1524,31 +1399,29 @@ export default function WildcardSSL() {
                   </div>
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <button
-                      onClick={() => handleBulkToggle(true)}
+                      onClick={() => toggleServers(selectedIds, true)}
                       className="px-2.5 py-1 text-xs rounded-lg text-dark-300 hover:text-accent-400 hover:bg-dark-800/60 transition-colors flex items-center gap-1.5"
                     >
                       <ToggleRight className="w-4 h-4" />
                       {t('wildcard_ssl.bulk_enable')}
                     </button>
                     <button
-                      onClick={() => handleBulkToggle(false)}
+                      onClick={() => toggleServers(selectedIds, false)}
                       className="px-2.5 py-1 text-xs rounded-lg text-dark-300 hover:text-red-400 hover:bg-dark-800/60 transition-colors flex items-center gap-1.5"
                     >
                       <ToggleLeft className="w-4 h-4" />
                       {t('wildcard_ssl.bulk_disable')}
                     </button>
-                    {certs.length > 0 && (
-                      <button
-                        onClick={handleBulkDeploy}
-                        disabled={eligibleIds.length === 0 || deployProgress.active}
-                        className="px-2.5 py-1 text-xs rounded-lg bg-blue-500/20 text-blue-400 hover:bg-blue-500/30 transition-colors disabled:opacity-50 flex items-center gap-1.5"
-                      >
-                        {deployProgress.active
-                          ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          : <Upload className="w-3.5 h-3.5" />}
-                        {t('wildcard_ssl.bulk_deploy')}
-                      </button>
-                    )}
+                    <button
+                      onClick={handleBulkDeploy}
+                      disabled={eligibleIds.length === 0 || deployProgress.active}
+                      className="px-2.5 py-1 text-xs rounded-lg bg-blue-500/20 text-blue-400 hover:bg-blue-500/30 transition-colors disabled:opacity-50 flex items-center gap-1.5"
+                    >
+                      {deployProgress.active
+                        ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        : <Upload className="w-3.5 h-3.5" />}
+                      {t('wildcard_ssl.bulk_deploy')}
+                    </button>
                     <button
                       onClick={() => setShowBulkEdit(v => !v)}
                       className={`px-2.5 py-1 text-xs rounded-lg transition-colors flex items-center gap-1.5 ${
@@ -1573,7 +1446,6 @@ export default function WildcardSSL() {
               {showBulkEdit && selectedIds.length > 0 && (
                 <WildcardBulkEditForm
                   count={selectedIds.length}
-                  certs={certs}
                   saving={bulkSaving}
                   onSave={handleBulkEditSave}
                   onClose={() => setShowBulkEdit(false)}
@@ -1702,6 +1574,128 @@ export default function WildcardSSL() {
           </div>
         )}
       </motion.div>
+    </>
+  )
+}
+
+
+export default function WildcardSSL() {
+  const { t } = useTranslation()
+  const [certs, setCerts] = useState<WildcardCertificate[]>([])
+  const [settings, setSettings] = useState<WildcardSSLSettings>({ use_for_panel: false, panel_domain: '' })
+  const [loading, setLoading] = useState(true)
+  const [activeCertId, setActiveCertId] = useState<number | null>(null)
+  const [addingNew, setAddingNew] = useState(false)
+  const [issuing, setIssuing] = useState(false)
+  const cert = certs.find(c => c.id === activeCertId) ?? certs[0] ?? null
+  const showNew = addingNew || !cert
+
+  const fetchCerts = useCallback(async (): Promise<WildcardCertificate[]> => {
+    try {
+      const res = await wildcardSSLApi.getCertificates()
+      setCerts(res.data.certificates)
+      return res.data.certificates
+    } catch {
+      return []
+    }
+  }, [])
+
+  const fetchSettings = useCallback(async () => {
+    try {
+      const res = await wildcardSSLApi.getSettings()
+      setSettings(res.data)
+    } catch { /* ignore */ }
+  }, [])
+
+  useEffect(() => {
+    Promise.all([fetchCerts(), fetchSettings()]).then(() => setLoading(false))
+  }, [fetchCerts, fetchSettings])
+
+  const handleIssued = async (domain: string) => {
+    const issued = (await fetchCerts()).find(c => c.base_domain === domain)
+    if (issued) setActiveCertId(issued.id)
+    setAddingNew(false)
+  }
+
+  return (
+    <motion.div
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      className="space-y-6"
+    >
+      {/* Header */}
+      <div className="flex items-center gap-3">
+        <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-accent-500/20 to-accent-600/20 flex items-center justify-center border border-accent-500/20">
+          <ShieldCheck className="w-5 h-5 text-accent-400" />
+        </div>
+        <div>
+          <h1 className="text-2xl font-bold text-dark-100 flex items-center gap-2">
+            {t('wildcard_ssl.title')}
+            <FAQIcon screen="PAGE_WILDCARD_SSL" />
+          </h1>
+        </div>
+      </div>
+
+      {loading ? (
+        <div className="flex items-center justify-center py-8">
+          <Loader2 className="w-6 h-6 text-accent-400 animate-spin" />
+        </div>
+      ) : (
+        <>
+          {cert && (
+            <div className="flex flex-wrap gap-2">
+              {certs.map(c => (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => { setActiveCertId(c.id); setAddingNew(false) }}
+                  className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border text-sm font-mono transition-colors ${
+                    !showNew && c.id === cert.id
+                      ? 'border-accent-500/50 bg-accent-500/10 text-accent-300'
+                      : 'border-dark-700/50 bg-dark-800/50 text-dark-300 hover:text-dark-100'
+                  }`}
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${certDotColor(c.days_left)}`} />
+                  {c.domain}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => setAddingNew(true)}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-dashed text-sm transition-colors ${
+                  showNew
+                    ? 'border-accent-500/50 bg-accent-500/10 text-accent-300'
+                    : 'border-dark-700 text-dark-400 hover:text-dark-100'
+                }`}
+              >
+                {issuing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+                {t('wildcard_ssl.add_certificate')}
+              </button>
+            </div>
+          )}
+
+          {/* Скрыта, а не размонтирована: введённое и идущий выпуск переживают переход к другому сертификату */}
+          <div className={showNew ? '' : 'hidden'}>
+            <NewCertificate
+              main={certs[0] ?? null}
+              issuing={issuing}
+              setIssuing={setIssuing}
+              onIssued={handleIssued}
+              onCancel={() => setAddingNew(false)}
+            />
+          </div>
+          {cert && !showNew && (
+            <CertificatePage
+              key={cert.id}
+              cert={cert}
+              certs={certs}
+              settings={settings}
+              onCertsChanged={fetchCerts}
+              onSettingsChanged={fetchSettings}
+            />
+          )}
+        </>
+      )}
     </motion.div>
   )
 }

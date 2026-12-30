@@ -131,20 +131,6 @@ class Server(Base):
     # Не путать с ssh_port выше — это порт из кредов доставки образа.
     sshd_port = Column(Integer, nullable=True)
 
-    # Wildcard SSL deployment config
-    wildcard_ssl_enabled = Column(Boolean, default=False, server_default="false")
-    wildcard_ssl_deploy_path = Column(String(500), nullable=True)
-    wildcard_ssl_reload_cmd = Column(String(500), nullable=True)
-    wildcard_ssl_fullchain_name = Column(String(255), nullable=True)
-    wildcard_ssl_privkey_name = Column(String(255), nullable=True)
-    wildcard_ssl_custom_path_enabled = Column(Boolean, default=False, server_default="false")
-    wildcard_ssl_custom_fullchain_path = Column(String(500), nullable=True)
-    wildcard_ssl_custom_privkey_path = Column(String(500), nullable=True)
-    # sha256 всего, что раскатка последний раз положила на сервер: цепочки сертификатов,
-    # пути, имена файлов и reload-команда (services/wildcard_ssl.deployment_fingerprint).
-    # Расходится с текущим — сверка раскатывает сервер заново
-    wildcard_ssl_deployed_fingerprint = Column(String(64), nullable=True)
-
     # HAProxy config profile binding
     active_haproxy_profile_id = Column(Integer, ForeignKey("haproxy_config_profiles.id", ondelete="SET NULL"), nullable=True)
     haproxy_config_hash = Column(String(64), nullable=True)
@@ -1338,17 +1324,33 @@ class WildcardCertificate(Base):
     issued_at = Column(DateTime(timezone=True), server_default=func.now())
     last_renewed = Column(DateTime(timezone=True), nullable=True)
     auto_renew = Column(Boolean, default=True, server_default="true")
+    renew_days_before = Column(Integer, nullable=False, default=30, server_default="30")
+    # Домены бывают в разных аккаунтах Cloudflare — у каждого сертификата свой токен
+    cloudflare_api_token = Column(EncryptedString, nullable=True)
+    email = Column(String(255), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
 class ServerWildcardCertificate(Base):
-    """Какие wildcard-сертификаты раскатываются на сервер."""
+    """Как один wildcard-сертификат раскатывается на один сервер. Нет строки — не раскатывается."""
     __tablename__ = "server_wildcard_certificates"
 
     server_id = Column(Integer, ForeignKey("servers.id", ondelete="CASCADE"), primary_key=True)
     certificate_id = Column(
         Integer, ForeignKey("wildcard_certificates.id", ondelete="CASCADE"), primary_key=True, index=True
     )
+    enabled = Column(Boolean, nullable=False, default=False, server_default="false")
+    deploy_path = Column(String(500), nullable=True)
+    reload_cmd = Column(String(512), nullable=True)
+    fullchain_name = Column(String(255), nullable=True)
+    privkey_name = Column(String(255), nullable=True)
+    custom_path_enabled = Column(Boolean, nullable=False, default=False, server_default="false")
+    custom_fullchain_path = Column(String(500), nullable=True)
+    custom_privkey_path = Column(String(500), nullable=True)
+    # sha256 того, что раскатка последний раз положила на сервер: цепочка, пути, имена файлов
+    # и reload-команда (services/wildcard_ssl.deployment_fingerprint).
+    # Расходится с текущим — сверка раскатывает сертификат заново
+    deployed_fingerprint = Column(String(64), nullable=True)
 
 
 # ==================== Traffic Accounting ====================

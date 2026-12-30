@@ -6,19 +6,20 @@ from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select, update
+from sqlalchemy import select
 
 from app.auth import verify_auth
 from app.config import get_settings as get_app_config
 from app.database import async_session
-from app.models import WildcardCertificate, Server, PanelSettings
+from app.models import WildcardCertificate, ServerWildcardCertificate, Server, PanelSettings
 from app.services.bulk_stream import stream_ndjson
 from app.services.wildcard_ssl import (
     USE_FOR_PANEL_SETTING,
+    DeployPathConflictError,
+    copy_server_configs,
     get_wildcard_ssl_manager,
     get_issue_status,
-    linked_certificates,
-    replace_certificate_links,
+    save_server_configs,
     wildcard_covers_domain,
 )
 
@@ -37,31 +38,46 @@ MAX_RELOAD_CMD_LEN = 512
 
 # ─── Schemas ───
 
-class IssueCertRequest(BaseModel):
+class CertificateSettings(BaseModel):
+    # None — оставить сохранённый токен
+    cloudflare_api_token: Optional[str] = Field(None, min_length=1, max_length=500)
+    email: str = Field("", max_length=255)
+    auto_renew: bool
+    renew_days_before: int = Field(..., ge=1, le=90)
+
+    @field_validator("cloudflare_api_token", "email", mode="before")
+    @classmethod
+    def _strip(cls, v):
+        return v.strip() if isinstance(v, str) else v
+
+
+class IssueCertRequest(CertificateSettings):
     domain: str = Field(..., min_length=1, max_length=253)
-    email: str = ""
+    cloudflare_api_token: str = Field(..., min_length=1, max_length=500)
+    # Сертификат, с которого новому скопировать серверы и настройки раскатки
+    copy_servers_from: Optional[int] = None
 
 
 class ServerConfigUpdate(BaseModel):
-    wildcard_ssl_enabled: Optional[bool] = None
-    wildcard_ssl_deploy_path: Optional[str] = None
-    wildcard_ssl_reload_cmd: Optional[str] = None
-    wildcard_ssl_fullchain_name: Optional[str] = None
-    wildcard_ssl_privkey_name: Optional[str] = None
-    wildcard_ssl_custom_path_enabled: Optional[bool] = None
-    wildcard_ssl_custom_fullchain_path: Optional[str] = None
-    wildcard_ssl_custom_privkey_path: Optional[str] = None
-    # Набор сертификатов сервера целиком: [] — ни одного
-    wildcard_ssl_cert_ids: Optional[list[int]] = None
-
-
-class BulkServerConfigUpdate(ServerConfigUpdate):
+    """Поле не передано — не менять, "" — сбросить."""
     server_ids: list[int] = Field(..., min_length=1)
+    enabled: Optional[bool] = None
+    deploy_path: Optional[str] = Field(None, max_length=500)
+    reload_cmd: Optional[str] = Field(None, max_length=MAX_RELOAD_CMD_LEN)
+    fullchain_name: Optional[str] = Field(None, max_length=255)
+    privkey_name: Optional[str] = Field(None, max_length=255)
+    custom_path_enabled: Optional[bool] = None
+    custom_fullchain_path: Optional[str] = Field(None, max_length=500)
+    custom_privkey_path: Optional[str] = Field(None, max_length=500)
+
+
+class CopyServersRequest(BaseModel):
+    source_id: int
 
 
 class DeployStreamRequest(BaseModel):
+    # None — все серверы, где сертификат включён
     server_ids: Optional[list[int]] = None
-    certificate_id: Optional[int] = None
 
 
 class ReloadCmdPreset(BaseModel):
@@ -82,11 +98,7 @@ class ReloadCmdPresetDelete(BaseModel):
 
 
 class SettingsUpdate(BaseModel):
-    cloudflare_api_token: Optional[str] = None
-    email: Optional[str] = None
-    auto_renew_enabled: Optional[bool] = None
-    renew_days_before: Optional[int] = None
-    use_for_panel: Optional[bool] = None
+    use_for_panel: bool
 
 
 # ─── Certificates ───
@@ -112,19 +124,12 @@ async def issue_certificate(
     if status["in_progress"]:
         raise HTTPException(status_code=409, detail="Issuance already in progress")
 
-    async with async_session() as db:
-        token = await _get_setting(db, "wildcard_cloudflare_api_token")
-        if not token:
-            raise HTTPException(status_code=400, detail="Cloudflare API token not configured")
-
-    manager = get_wildcard_ssl_manager()
-    email = req.email
-
-    if not email:
-        async with async_session() as db:
-            email = await _get_setting(db, "wildcard_email") or ""
-
-    background_tasks.add_task(manager.issue_certificate, req.domain, email, token)
+    background_tasks.add_task(
+        get_wildcard_ssl_manager().issue_certificate,
+        req.domain.strip(),
+        req.model_dump(exclude={"domain", "copy_servers_from"}),
+        req.copy_servers_from,
+    )
     return {"success": True, "message": "Certificate issuance started"}
 
 
@@ -146,11 +151,7 @@ async def renew_certificate(cert_id: int, _: dict = Depends(verify_auth)):
 async def get_certificate_pem(cert_id: int, _: dict = Depends(verify_auth)):
     """Материалы сертификата для ручного переноса в CDN и сторонние панели."""
     async with async_session() as db:
-        cert = (await db.execute(
-            select(WildcardCertificate).where(WildcardCertificate.id == cert_id)
-        )).scalar_one_or_none()
-        if not cert:
-            raise HTTPException(status_code=404)
+        cert = await _require_certificate(db, cert_id)
         domain = cert.domain
         base_domain = cert.base_domain
         fullchain = cert.fullchain_pem or ""
@@ -176,31 +177,91 @@ async def get_certificate_pem(cert_id: int, _: dict = Depends(verify_auth)):
 @router.delete("/certificates/{cert_id}")
 async def delete_certificate(cert_id: int, _: dict = Depends(verify_auth)):
     async with async_session() as db:
-        cert = (await db.execute(
-            select(WildcardCertificate).where(WildcardCertificate.id == cert_id)
-        )).scalar_one_or_none()
-        if not cert:
-            raise HTTPException(status_code=404)
+        cert = await _require_certificate(db, cert_id)
         await db.delete(cert)
         await db.commit()
     return {"success": True}
 
 
-# ─── Deploy ───
+@router.get("/certificates/{cert_id}/token")
+async def get_certificate_token(cert_id: int, _: dict = Depends(verify_auth)):
+    async with async_session() as db:
+        cert = await _require_certificate(db, cert_id)
+        return {"cloudflare_api_token": cert.cloudflare_api_token or ""}
 
-# Объявлен до /deploy/{server_id}, иначе "stream" парсится как server_id
-@router.post("/deploy/stream")
-async def deploy_stream(req: DeployStreamRequest, _: dict = Depends(verify_auth)):
-    """NDJSON-стрим раскатки: каждому серверу — закреплённые за ним сертификаты.
 
-    server_ids — явный выбор, null — все включённые; certificate_id — только этот
-    сертификат и только на серверы, за которыми он закреплён.
-    """
+@router.put("/certificates/{cert_id}/settings")
+async def update_certificate_settings(
+    cert_id: int, req: CertificateSettings, _: dict = Depends(verify_auth)
+):
+    async with async_session() as db:
+        cert = await _require_certificate(db, cert_id)
+        for field, value in req.model_dump(exclude_none=True).items():
+            setattr(cert, field, value)
+        await db.commit()
+    return {"success": True}
+
+
+# ─── Servers ───
+
+@router.get("/certificates/{cert_id}/servers")
+async def get_servers(cert_id: int, _: dict = Depends(verify_auth)):
+    async with async_session() as db:
+        await _require_certificate(db, cert_id)
+        rows = (await db.execute(
+            select(Server, ServerWildcardCertificate)
+            .outerjoin(
+                ServerWildcardCertificate,
+                (ServerWildcardCertificate.server_id == Server.id)
+                & (ServerWildcardCertificate.certificate_id == cert_id),
+            )
+            .where(Server.is_active == True)
+            .order_by(Server.position)
+        )).all()
+        return {"servers": [_server_config_to_dict(server, link) for server, link in rows]}
+
+
+@router.put("/certificates/{cert_id}/servers")
+async def update_servers(cert_id: int, req: ServerConfigUpdate, _: dict = Depends(verify_auth)):
+    changes = req.model_dump(exclude_none=True, exclude={"server_ids"})
+    if not changes:
+        raise HTTPException(status_code=400, detail="No changes specified")
+
+    async with async_session() as db:
+        await _require_certificate(db, cert_id)
+        found = list((await db.execute(
+            select(Server.id).where(Server.id.in_(req.server_ids))
+        )).scalars().all())
+        if not found:
+            raise HTTPException(status_code=404, detail="No servers found")
+        try:
+            await save_server_configs(db, cert_id, found, changes)
+        except DeployPathConflictError as e:
+            raise HTTPException(status_code=409, detail={"server": e.server, "domain": e.domain})
+        await db.commit()
+    return {"success": True, "updated": len(found)}
+
+
+@router.post("/certificates/{cert_id}/copy-servers")
+async def copy_servers(cert_id: int, req: CopyServersRequest, _: dict = Depends(verify_auth)):
+    if req.source_id == cert_id:
+        raise HTTPException(status_code=400, detail="Cannot copy a certificate to itself")
+    async with async_session() as db:
+        await _require_certificate(db, cert_id)
+        await _require_certificate(db, req.source_id)
+        copied = await copy_server_configs(db, req.source_id, cert_id)
+        await db.commit()
+    return {"success": True, "copied": copied}
+
+
+@router.post("/certificates/{cert_id}/deploy/stream")
+async def deploy_stream(cert_id: int, req: DeployStreamRequest, _: dict = Depends(verify_auth)):
+    """NDJSON-стрим раскатки сертификата: server_ids — явный выбор, null — все включённые."""
     manager = get_wildcard_ssl_manager()
-    targets = await manager.get_deploy_targets(req.server_ids, req.certificate_id)
+    targets = await manager.get_deploy_targets([cert_id], req.server_ids)
     if not targets:
         raise HTTPException(status_code=400, detail="No eligible servers")
-    linked = {server.id: certs for server, certs in targets}
+    items = {server.id: server_items for server, server_items in targets}
 
     # stream_ndjson создаёт таски на все серверы разом — без семафора это
     # сотни одновременных TLS-соединений на большом флоте
@@ -208,14 +269,9 @@ async def deploy_stream(req: DeployStreamRequest, _: dict = Depends(verify_auth)
 
     async def worker(server):
         async with sem:
-            return await manager.deploy_to_node(server, linked[server.id], req.certificate_id)
+            return await manager.deploy_to_node(server, items[server.id])
 
     return stream_ndjson([s for s, _ in targets], worker, log_action="wildcard_deploy")
-
-
-@router.post("/deploy/{server_id}")
-async def deploy_to_server(server_id: int, _: dict = Depends(verify_auth)):
-    return await get_wildcard_ssl_manager().deploy_to_server(server_id)
 
 
 # ─── Settings ───
@@ -223,46 +279,21 @@ async def deploy_to_server(server_id: int, _: dict = Depends(verify_auth)):
 @router.get("/settings")
 async def get_settings(_: dict = Depends(verify_auth)):
     async with async_session() as db:
-        token = await _get_setting(db, "wildcard_cloudflare_api_token") or ""
-        masked = ("*" * (len(token) - 4) + token[-4:]) if len(token) > 4 else "****" if token else ""
         return {
-            "cloudflare_api_token": masked,
-            "cloudflare_api_token_set": bool(token),
-            "email": await _get_setting(db, "wildcard_email") or "",
-            "auto_renew_enabled": (await _get_setting(db, "wildcard_auto_renew_enabled")) == "true",
-            "renew_days_before": int(await _get_setting(db, "wildcard_renew_days_before") or "30"),
             "use_for_panel": (await _get_setting(db, USE_FOR_PANEL_SETTING)) == "true",
             "panel_domain": get_app_config().domain or "",
         }
 
 
-@router.get("/settings/token")
-async def get_token_raw(_: dict = Depends(verify_auth)):
-    async with async_session() as db:
-        token = await _get_setting(db, "wildcard_cloudflare_api_token") or ""
-        return {"cloudflare_api_token": token}
-
-
 @router.put("/settings")
 async def update_settings(req: SettingsUpdate, _: dict = Depends(verify_auth)):
-    turned_on_for_panel = False
     panel_cert_domain: Optional[str] = None
 
     async with async_session() as db:
-        if req.cloudflare_api_token is not None:
-            await _set_setting(db, "wildcard_cloudflare_api_token", req.cloudflare_api_token)
-        if req.email is not None:
-            await _set_setting(db, "wildcard_email", req.email)
-        if req.auto_renew_enabled is not None:
-            await _set_setting(db, "wildcard_auto_renew_enabled", "true" if req.auto_renew_enabled else "false")
-        if req.renew_days_before is not None:
-            await _set_setting(db, "wildcard_renew_days_before", str(req.renew_days_before))
-        if req.use_for_panel is not None:
-            was_enabled = (await _get_setting(db, USE_FOR_PANEL_SETTING)) == "true"
-            await _set_setting(db, USE_FOR_PANEL_SETTING, "true" if req.use_for_panel else "false")
-            turned_on_for_panel = req.use_for_panel and not was_enabled
+        was_enabled = (await _get_setting(db, USE_FOR_PANEL_SETTING)) == "true"
+        await _set_setting(db, USE_FOR_PANEL_SETTING, "true" if req.use_for_panel else "false")
 
-        if turned_on_for_panel:
+        if req.use_for_panel and not was_enabled:
             panel_domain = get_app_config().domain or ""
             certs = (await db.execute(select(WildcardCertificate))).scalars().all()
             covering = next(
@@ -275,7 +306,7 @@ async def update_settings(req: SettingsUpdate, _: dict = Depends(verify_auth)):
     # Применяем сразу при включении, а не ждём следующего продления.
     # Сетевые/докерные действия — после закрытия сессии БД.
     panel_deploy = None
-    if turned_on_for_panel and panel_cert_domain:
+    if panel_cert_domain:
         manager = get_wildcard_ssl_manager()
         panel_deploy = await manager.apply_to_panel(panel_cert_domain)
 
@@ -335,106 +366,45 @@ async def delete_reload_cmd_preset(req: ReloadCmdPresetDelete, _: dict = Depends
         return {"success": True, **_presets_to_response(presets)}
 
 
-# ─── Server config ───
-
-@router.get("/servers")
-async def get_servers(_: dict = Depends(verify_auth)):
-    async with async_session() as db:
-        servers = (await db.execute(
-            select(Server).where(Server.is_active == True).order_by(Server.position)
-        )).scalars().all()
-        linked = await linked_certificates(db, [s.id for s in servers])
-        return {
-            "servers": [
-                {
-                    "server_id": s.id,
-                    "server_name": s.name,
-                    "server_url": s.url or "",
-                    "folder": s.folder,
-                    "wildcard_ssl_enabled": s.wildcard_ssl_enabled or False,
-                    "wildcard_ssl_deploy_path": s.wildcard_ssl_deploy_path or "",
-                    "wildcard_ssl_reload_cmd": s.wildcard_ssl_reload_cmd or "",
-                    "wildcard_ssl_fullchain_name": s.wildcard_ssl_fullchain_name or "",
-                    "wildcard_ssl_privkey_name": s.wildcard_ssl_privkey_name or "",
-                    "wildcard_ssl_custom_path_enabled": s.wildcard_ssl_custom_path_enabled or False,
-                    "wildcard_ssl_custom_fullchain_path": s.wildcard_ssl_custom_fullchain_path or "",
-                    "wildcard_ssl_custom_privkey_path": s.wildcard_ssl_custom_privkey_path or "",
-                    "wildcard_ssl_cert_ids": [c.id for c in linked.get(s.id, [])],
-                }
-                for s in servers
-            ]
-        }
-
-
-# Объявлен до /servers/{server_id}, иначе "bulk" парсится как server_id
-@router.put("/servers/bulk")
-async def update_servers_bulk(req: BulkServerConfigUpdate, _: dict = Depends(verify_auth)):
-    """Массовое обновление настроек: поле не передано — не менять, "" — сбросить."""
-    changes = {
-        k: v
-        for k, v in req.model_dump(
-            exclude_unset=True, exclude={"server_ids", "wildcard_ssl_cert_ids"}
-        ).items()
-        if v is not None
-    }
-    if not changes and req.wildcard_ssl_cert_ids is None:
-        raise HTTPException(status_code=400, detail="No changes specified")
-
-    async with async_session() as db:
-        found = list((await db.execute(
-            select(Server.id).where(Server.id.in_(req.server_ids))
-        )).scalars().all())
-        if not found:
-            raise HTTPException(status_code=404, detail="No servers found")
-
-        if changes:
-            await db.execute(update(Server).where(Server.id.in_(found)).values(**changes))
-        if req.wildcard_ssl_cert_ids is not None:
-            await replace_certificate_links(db, found, req.wildcard_ssl_cert_ids)
-        await db.commit()
-    return {"success": True, "updated": len(found)}
-
-
-@router.put("/servers/{server_id}")
-async def update_server_config(
-    server_id: int,
-    req: ServerConfigUpdate,
-    _: dict = Depends(verify_auth),
-):
-    async with async_session() as db:
-        server = (await db.execute(
-            select(Server).where(Server.id == server_id)
-        )).scalar_one_or_none()
-        if not server:
-            raise HTTPException(status_code=404)
-
-        if req.wildcard_ssl_enabled is not None:
-            server.wildcard_ssl_enabled = req.wildcard_ssl_enabled
-        if req.wildcard_ssl_deploy_path is not None:
-            server.wildcard_ssl_deploy_path = req.wildcard_ssl_deploy_path
-        if req.wildcard_ssl_reload_cmd is not None:
-            server.wildcard_ssl_reload_cmd = req.wildcard_ssl_reload_cmd
-        if req.wildcard_ssl_fullchain_name is not None:
-            server.wildcard_ssl_fullchain_name = req.wildcard_ssl_fullchain_name
-        if req.wildcard_ssl_privkey_name is not None:
-            server.wildcard_ssl_privkey_name = req.wildcard_ssl_privkey_name
-        if req.wildcard_ssl_custom_path_enabled is not None:
-            server.wildcard_ssl_custom_path_enabled = req.wildcard_ssl_custom_path_enabled
-        if req.wildcard_ssl_custom_fullchain_path is not None:
-            server.wildcard_ssl_custom_fullchain_path = req.wildcard_ssl_custom_fullchain_path
-        if req.wildcard_ssl_custom_privkey_path is not None:
-            server.wildcard_ssl_custom_privkey_path = req.wildcard_ssl_custom_privkey_path
-        if req.wildcard_ssl_cert_ids is not None:
-            await replace_certificate_links(db, [server.id], req.wildcard_ssl_cert_ids)
-
-        await db.commit()
-    return {"success": True}
-
-
 # ─── Helpers ───
+
+async def _require_certificate(db, cert_id: int) -> WildcardCertificate:
+    cert = (await db.execute(
+        select(WildcardCertificate).where(WildcardCertificate.id == cert_id)
+    )).scalar_one_or_none()
+    if not cert:
+        raise HTTPException(status_code=404, detail="Certificate not found")
+    return cert
+
+
+def _mask_token(token: str) -> str:
+    if len(token) <= 4:
+        return "****" if token else ""
+    return "*" * (len(token) - 4) + token[-4:]
+
+
+def _server_config_to_dict(server: Server, link: Optional[ServerWildcardCertificate]) -> dict:
+    # Нет строки — сертификат на этом сервере ещё не настраивали
+    link = link or ServerWildcardCertificate()
+    return {
+        "server_id": server.id,
+        "server_name": server.name,
+        "server_url": server.url or "",
+        "folder": server.folder,
+        "enabled": link.enabled or False,
+        "deploy_path": link.deploy_path or "",
+        "reload_cmd": link.reload_cmd or "",
+        "fullchain_name": link.fullchain_name or "",
+        "privkey_name": link.privkey_name or "",
+        "custom_path_enabled": link.custom_path_enabled or False,
+        "custom_fullchain_path": link.custom_fullchain_path or "",
+        "custom_privkey_path": link.custom_privkey_path or "",
+    }
+
 
 def _cert_to_dict(cert: WildcardCertificate) -> dict:
     from datetime import datetime, timezone
+    token = cert.cloudflare_api_token or ""
     days_left = None
     expired = False
     if cert.expiry_date:
@@ -452,6 +422,10 @@ def _cert_to_dict(cert: WildcardCertificate) -> dict:
         "issued_at": cert.issued_at.isoformat() if cert.issued_at else None,
         "last_renewed": cert.last_renewed.isoformat() if cert.last_renewed else None,
         "auto_renew": cert.auto_renew,
+        "renew_days_before": cert.renew_days_before,
+        "cloudflare_api_token": _mask_token(token),
+        "cloudflare_api_token_set": bool(token),
+        "email": cert.email or "",
     }
 
 

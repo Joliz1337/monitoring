@@ -2045,37 +2045,6 @@ async def _migrate_vk_cloud_personal_balance(conn):
         logger.warning(f"Could not reset VK Cloud balance history: {e}")
 
 
-async def _migrate_wildcard_ssl(conn):
-    # Колонки wildcard SSL в servers
-    result = await conn.execute(text("""
-        SELECT column_name FROM information_schema.columns
-        WHERE table_name = 'servers'
-    """))
-    columns = {row[0] for row in result.fetchall()}
-
-    ssl_columns = [
-        ("wildcard_ssl_enabled", "BOOLEAN DEFAULT FALSE"),
-        ("wildcard_ssl_deploy_path", "VARCHAR(500)"),
-        ("wildcard_ssl_reload_cmd", "VARCHAR(500)"),
-        ("wildcard_ssl_fullchain_name", "VARCHAR(255)"),
-        ("wildcard_ssl_privkey_name", "VARCHAR(255)"),
-        ("wildcard_ssl_custom_path_enabled", "BOOLEAN DEFAULT FALSE"),
-        ("wildcard_ssl_custom_fullchain_path", "VARCHAR(500)"),
-        ("wildcard_ssl_custom_privkey_path", "VARCHAR(500)"),
-        ("wildcard_ssl_deployed_fingerprint", "VARCHAR(64)"),
-    ]
-    for col_name, col_type in ssl_columns:
-        if col_name not in columns:
-            try:
-                await conn.execute(text(
-                    f'ALTER TABLE servers ADD COLUMN "{col_name}" {col_type}'
-                ))
-                logger.info(f"Added column: servers.{col_name}")
-            except Exception as e:
-                if "already exists" not in str(e).lower():
-                    logger.warning(f"Could not add servers.{col_name}: {e}")
-
-
 # Сертификат раскатывается только на закреплённые за ним серверы. Без привязок
 # уже выпущенный сертификат после обновления не доехал бы ни до одной ноды —
 # закрепляем существующие сертификаты за всеми серверами один раз.
@@ -2102,6 +2071,117 @@ async def _migrate_wildcard_cert_links(conn):
         logger.info("Linked existing wildcard certificates to all servers")
     except Exception as e:
         logger.warning(f"Could not link wildcard certificates to servers: {e}")
+
+
+WILDCARD_PER_CERTIFICATE_MARKER = "migration_wildcard_per_certificate"
+
+# Поле server_wildcard_certificates → общая для всех сертификатов колонка servers прежней схемы
+_WILDCARD_SERVER_COLUMNS = {
+    "enabled": "wildcard_ssl_enabled",
+    "deploy_path": "wildcard_ssl_deploy_path",
+    "reload_cmd": "wildcard_ssl_reload_cmd",
+    "fullchain_name": "wildcard_ssl_fullchain_name",
+    "privkey_name": "wildcard_ssl_privkey_name",
+    "custom_path_enabled": "wildcard_ssl_custom_path_enabled",
+    "custom_fullchain_path": "wildcard_ssl_custom_fullchain_path",
+    "custom_privkey_path": "wildcard_ssl_custom_privkey_path",
+    "deployed_fingerprint": "wildcard_ssl_deployed_fingerprint",
+}
+
+
+async def _migrate_wildcard_per_certificate(conn):
+    """Токен Cloudflare, автопродление и настройки раскатки — у каждого сертификата свои.
+
+    Общие настройки раздаются уже выпущенным сертификатам один раз. Прежние колонки servers
+    и строки panel_settings остаются на месте: с ними работает откат на старую версию панели.
+    """
+    try:
+        for statement in (
+            "ALTER TABLE wildcard_certificates"
+            " ADD COLUMN IF NOT EXISTS cloudflare_api_token TEXT,"
+            " ADD COLUMN IF NOT EXISTS email VARCHAR(255),"
+            " ADD COLUMN IF NOT EXISTS renew_days_before INTEGER NOT NULL DEFAULT 30",
+            "ALTER TABLE server_wildcard_certificates"
+            " ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT FALSE,"
+            " ADD COLUMN IF NOT EXISTS deploy_path VARCHAR(500),"
+            " ADD COLUMN IF NOT EXISTS reload_cmd VARCHAR(512),"
+            " ADD COLUMN IF NOT EXISTS fullchain_name VARCHAR(255),"
+            " ADD COLUMN IF NOT EXISTS privkey_name VARCHAR(255),"
+            " ADD COLUMN IF NOT EXISTS custom_path_enabled BOOLEAN NOT NULL DEFAULT FALSE,"
+            " ADD COLUMN IF NOT EXISTS custom_fullchain_path VARCHAR(500),"
+            " ADD COLUMN IF NOT EXISTS custom_privkey_path VARCHAR(500),"
+            " ADD COLUMN IF NOT EXISTS deployed_fingerprint VARCHAR(64)",
+        ):
+            await conn.execute(text(statement))
+        # Одной транзакцией: оборвавшийся на середине перенос повторится с начала
+        async with engine.begin() as tx:
+            await _split_wildcard_settings(tx)
+    except Exception as e:
+        logger.error(f"Could not move wildcard settings to certificates: {e}")
+
+
+async def _split_wildcard_settings(conn) -> None:
+    done = await conn.execute(
+        text("SELECT 1 FROM panel_settings WHERE key = :key"), {"key": WILDCARD_PER_CERTIFICATE_MARKER},
+    )
+    if done.first():
+        return
+
+    existing = {row[0] for row in (await conn.execute(text(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'servers'"
+    ))).fetchall()}
+    # У новой установки этих колонок в servers нет — переносить нечего
+    moved = {
+        field: f"COALESCE(s.{column}, FALSE)" if field.endswith("enabled") else f"s.{column}"
+        for field, column in _WILDCARD_SERVER_COLUMNS.items() if column in existing
+    }
+    if moved:
+        assignments = ", ".join(f"{field} = {source}" for field, source in moved.items())
+        await conn.execute(text(
+            f"UPDATE server_wildcard_certificates l SET {assignments} FROM servers s WHERE s.id = l.server_id"
+        ))
+        # Сервер без сертификатов: раскатки не было и не будет, но введённые для него
+        # пути и reload-команда не должны пропасть
+        kept = {f: s for f, s in moved.items() if f not in ("enabled", "deployed_fingerprint")}
+        await conn.execute(text(
+            f"INSERT INTO server_wildcard_certificates (server_id, certificate_id, {', '.join(kept)}) "
+            f"SELECT s.id, c.id, {', '.join(kept.values())} FROM servers s "
+            "JOIN wildcard_certificates c ON c.id = (SELECT MIN(id) FROM wildcard_certificates) "
+            "WHERE NOT EXISTS (SELECT 1 FROM server_wildcard_certificates l WHERE l.server_id = s.id)"
+        ))
+        # Несколько сертификатов на одни свои пути прежняя панель не раскатывала вовсе.
+        # Теперь они затирали бы друг друга — выключаем, пути остаются первому
+        await conn.execute(text("""
+            UPDATE server_wildcard_certificates l
+            SET enabled = FALSE, custom_path_enabled = (l.certificate_id = m.first_id)
+            FROM (
+                SELECT server_id, MIN(certificate_id) AS first_id
+                FROM server_wildcard_certificates GROUP BY server_id HAVING COUNT(*) > 1
+            ) m
+            WHERE m.server_id = l.server_id AND l.custom_path_enabled
+              AND l.custom_fullchain_path <> '' AND l.custom_privkey_path <> ''
+        """))
+
+    settings = dict((await conn.execute(text(
+        "SELECT key, value FROM panel_settings WHERE key LIKE 'wildcard%'"
+    ))).fetchall())
+    days = settings.get("wildcard_renew_days_before") or ""
+    await conn.execute(
+        text("UPDATE wildcard_certificates SET cloudflare_api_token = :token, email = :email, "
+             "auto_renew = :auto_renew, renew_days_before = :days"),
+        {
+            # Как лежит, без расшифровки: формат шифротекста у колонок и настроек общий
+            "token": settings.get("wildcard_cloudflare_api_token"),
+            "email": settings.get("wildcard_email"),
+            "auto_renew": settings.get("wildcard_auto_renew_enabled") == "true",
+            "days": int(days) if days.isdigit() else 30,
+        },
+    )
+    await conn.execute(
+        text("INSERT INTO panel_settings (key, value) VALUES (:key, '1')"),
+        {"key": WILDCARD_PER_CERTIFICATE_MARKER},
+    )
+    logger.info("Wildcard settings moved to certificates")
 
 
 async def _migrate_aggregated_metrics_unique(conn):
@@ -2480,6 +2560,7 @@ _SECRET_COLUMNS = [
     ("alert_settings", "telegram_bot_token"),
     ("torrent_blocker_settings", "webhook_secret"),
     ("wildcard_certificates", "privkey_pem"),
+    ("wildcard_certificates", "cloudflare_api_token"),
 ]
 
 # Ключи panel_settings с секретным значением. Таблица общая для всех настроек,
@@ -2597,8 +2678,8 @@ async def init_db():
         await _migrate_hwid_user_id(conn)
         await _migrate_cloud_billing(conn)
         await _migrate_vk_cloud_personal_balance(conn)
-        await _migrate_wildcard_ssl(conn)
         await _migrate_wildcard_cert_links(conn)
+        await _migrate_wildcard_per_certificate(conn)
         await _migrate_aggregated_metrics_unique(conn)
         await _migrate_bigint_pk_ids(conn)
         await _migrate_drop_redundant_indexes(conn)

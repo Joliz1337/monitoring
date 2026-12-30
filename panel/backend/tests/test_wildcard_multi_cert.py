@@ -1,8 +1,7 @@
 """Раскатка нескольких wildcard-сертификатов на один сервер.
 
-Сервер получает закреплённые за ним сертификаты, служба перечитывает их один раз —
-после файлов последнего. Свои абсолютные пути вмещают только один сертификат:
-второй затирал бы первый, и при каждом продлении они сменяли бы друг друга.
+У каждого сертификата свои пути и своя reload-команда. Вместе они раскатываются так,
+чтобы служба перечитывала файлы один раз, а сломанный сертификат не задерживал остальные.
 """
 
 import os
@@ -12,112 +11,90 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from app.services.wildcard_ssl import (  # noqa: E402
-    CUSTOM_PATHS_SINGLE_CERT_MESSAGE,
-    NO_CERTIFICATES_MESSAGE,
-    WildcardSSLManager,
-)
+from app.models import ServerWildcardCertificate, WildcardCertificate  # noqa: E402
+from app.services.wildcard_ssl import WildcardSSLManager, target_files  # noqa: E402
 
-RELOAD = "systemctl reload nginx"
-
-
-def make_server(**overrides) -> SimpleNamespace:
-    fields = {
-        "id": 1,
-        "name": "node-1",
-        "wildcard_ssl_deploy_path": None,
-        "wildcard_ssl_reload_cmd": RELOAD,
-        "wildcard_ssl_fullchain_name": None,
-        "wildcard_ssl_privkey_name": None,
-        "wildcard_ssl_custom_path_enabled": False,
-        "wildcard_ssl_custom_fullchain_path": None,
-        "wildcard_ssl_custom_privkey_path": None,
-    }
-    fields.update(overrides)
-    return SimpleNamespace(**fields)
+NGINX = "systemctl reload nginx"
+HAPROXY = "systemctl reload haproxy"
+SERVER = SimpleNamespace(id=1, name="node-1")
 
 
-def make_custom_path_server() -> SimpleNamespace:
-    return make_server(
-        wildcard_ssl_custom_path_enabled=True,
-        wildcard_ssl_custom_fullchain_path="/etc/pve/local/pveproxy-ssl.pem",
-        wildcard_ssl_custom_privkey_path="/etc/pve/local/pveproxy-ssl.key",
+def item(cert_id: int, reload_cmd: str = NGINX, **link) -> tuple:
+    base_domain = f"{'abc'[cert_id - 1]}.example"
+    return (
+        ServerWildcardCertificate(server_id=1, certificate_id=cert_id, reload_cmd=reload_cmd, **link),
+        WildcardCertificate(
+            id=cert_id, domain=f"*.{base_domain}", base_domain=base_domain, fullchain_pem=f"CHAIN {base_domain}",
+        ),
     )
-
-
-def make_cert(cert_id: int, base_domain: str) -> SimpleNamespace:
-    return SimpleNamespace(
-        id=cert_id, domain=f"*.{base_domain}", base_domain=base_domain, fullchain_pem=f"CHAIN {base_domain}",
-    )
-
-
-FIRST = make_cert(1, "a.example")
-SECOND = make_cert(2, "b.example")
 
 
 class DeployToNodeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.manager = WildcardSSLManager()
         self.pushed: list[tuple[int, str]] = []
+        self.remembered: list[int] = []
         self.failing_cert_id: int | None = None
 
-        async def push(server, cert, reload_command):
+        async def push(server, link, cert, reload_command):
             self.pushed.append((cert.id, reload_command))
             if cert.id == self.failing_cert_id:
                 return False, "Reload command failed", None
             return True, "Certificate deployed successfully", None
 
-        async def remember(server_id, fingerprint):
-            pass
+        async def remember(server_id, cert_id, fingerprint):
+            self.remembered.append(cert_id)
 
         self.manager._push_certificate = push
         self.manager._remember_deployed = remember
 
     async def test_reload_runs_once_after_last_certificate(self):
-        result = await self.manager.deploy_to_node(make_server(), [FIRST, SECOND])
+        result = await self.manager.deploy_to_node(SERVER, [item(1), item(2)])
         self.assertTrue(result["success"])
-        self.assertEqual(self.pushed, [(1, ""), (2, RELOAD)])
-        self.assertIn("*.a.example", result["message"])
-        self.assertIn("*.b.example", result["message"])
+        self.assertEqual(self.pushed, [(1, ""), (2, NGINX)])
+        self.assertEqual(result["message"], "Deployed *.a.example, *.b.example")
 
-    async def test_certificate_filter_deploys_only_that_one_with_reload(self):
-        result = await self.manager.deploy_to_node(make_server(), [FIRST, SECOND], cert_id=2)
-        self.assertTrue(result["success"])
-        self.assertEqual(self.pushed, [(2, RELOAD)])
+    async def test_every_distinct_command_runs(self):
+        await self.manager.deploy_to_node(SERVER, [item(1), item(2, HAPROXY), item(3)])
+        self.assertEqual(self.pushed, [(1, ""), (2, HAPROXY), (3, NGINX)])
 
-    async def test_server_without_certificates_is_reported(self):
-        result = await self.manager.deploy_to_node(make_server(), [])
-        self.assertFalse(result["success"])
-        self.assertEqual(result["message"], NO_CERTIFICATES_MESSAGE)
-        self.assertEqual(result["server_name"], "node-1")
-        self.assertEqual(self.pushed, [])
-
-    async def test_custom_paths_refuse_several_certificates_even_when_filtered(self):
-        # Фильтр по одному сертификату не спасает: продление второго затёрло бы первый
-        result = await self.manager.deploy_to_node(make_custom_path_server(), [FIRST, SECOND], cert_id=1)
-        self.assertFalse(result["success"])
-        self.assertEqual(result["message"], CUSTOM_PATHS_SINGLE_CERT_MESSAGE)
-        self.assertEqual(self.pushed, [])
-
-    async def test_custom_paths_accept_single_certificate(self):
-        result = await self.manager.deploy_to_node(make_custom_path_server(), [FIRST])
-        self.assertTrue(result["success"])
-        self.assertEqual(self.pushed, [(1, RELOAD)])
-
-    async def test_custom_mode_without_both_paths_uses_folders(self):
-        server = make_server(
-            wildcard_ssl_custom_path_enabled=True,
-            wildcard_ssl_custom_fullchain_path="/etc/pve/local/pveproxy-ssl.pem",
-        )
-        result = await self.manager.deploy_to_node(server, [FIRST, SECOND])
-        self.assertTrue(result["success"])
-
-    async def test_failure_stops_and_names_certificate(self):
+    async def test_broken_certificate_does_not_hold_the_others(self):
         self.failing_cert_id = 1
-        result = await self.manager.deploy_to_node(make_server(), [FIRST, SECOND])
+        result = await self.manager.deploy_to_node(SERVER, [item(1), item(2)])
         self.assertFalse(result["success"])
-        self.assertTrue(result["message"].startswith("*.a.example: "))
-        self.assertEqual(self.pushed, [(1, "")])
+        self.assertEqual(result["failed_certificate_ids"], [1])
+        self.assertEqual(result["message"], "*.a.example: Reload command failed")
+        self.assertEqual(self.pushed, [(1, ""), (1, NGINX), (2, NGINX)])
+        self.assertEqual(self.remembered, [2])
+
+    async def test_failure_without_a_reason_is_still_a_failure(self):
+        # httpx.ConnectTimeout приходит с пустым текстом
+        async def push(server, link, cert, reload_command):
+            return False, "", None
+
+        self.manager._push_certificate = push
+        result = await self.manager.deploy_to_node(SERVER, [item(1)])
+        self.assertFalse(result["success"])
+        self.assertEqual(self.remembered, [])
+
+
+class TargetFilesTests(unittest.TestCase):
+    def test_own_folder_per_domain(self):
+        self.assertFalse(target_files(*item(1)) & target_files(*item(2)))
+
+    def test_custom_path_may_point_into_the_folder_of_another_certificate(self):
+        custom = item(
+            2, custom_path_enabled=True,
+            custom_fullchain_path=" /etc/letsencrypt/live//a.example/fullchain.pem",
+            custom_privkey_path="/etc/ssl/b.key",
+        )
+        self.assertEqual(
+            target_files(*item(1)) & target_files(*custom), {"/etc/letsencrypt/live/a.example/fullchain.pem"},
+        )
+
+    def test_custom_mode_without_both_paths_uses_folders(self):
+        half = item(1, custom_path_enabled=True, custom_fullchain_path="/etc/pve/local/pveproxy-ssl.pem")
+        self.assertEqual(target_files(*half), target_files(*item(1)))
 
 
 if __name__ == "__main__":

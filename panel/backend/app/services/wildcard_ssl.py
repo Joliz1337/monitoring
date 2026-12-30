@@ -4,6 +4,7 @@ import html
 import json
 import logging
 import os
+import posixpath
 import tempfile
 from collections import defaultdict
 from dataclasses import dataclass
@@ -12,7 +13,8 @@ from pathlib import Path
 from typing import Optional
 
 import docker
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import get_settings
@@ -27,11 +29,13 @@ from app.services.server_status import get_offline_threshold, resolve_status
 logger = logging.getLogger(__name__)
 
 DEFAULT_DEPLOY_PATH = "/etc/letsencrypt/live"
+# Зеркало имён ноды (node/app/services/ssl_manager.py): под ними ложатся файлы без своего имени
+DEFAULT_FULLCHAIN_NAME = "fullchain.pem"
+DEFAULT_PRIVKEY_NAME = "privkey.pem"
 PANEL_NGINX_CONTAINER = "panel-nginx"
 LETSENCRYPT_LIVE = Path("/etc/letsencrypt/live")
 LETSENCRYPT_RENEWAL = Path("/etc/letsencrypt/renewal")
 USE_FOR_PANEL_SETTING = "wildcard_use_for_panel"
-AUTO_RENEW_SETTING = "wildcard_auto_renew_enabled"
 # JSON «отпечаток → id серверов»: раскатки, о провале которых оператор уже знает
 FAILED_DEPLOYS_SETTING = "wildcard_failed_deploys"
 
@@ -46,10 +50,17 @@ NOTIFY_TEXT_CHARS = 3500
 FAILURE_LIST_CHARS = 3000
 FAILURE_REASON_CHARS = 200
 
-NO_CERTIFICATES_MESSAGE = "No certificates selected for this server"
-CUSTOM_PATHS_SINGLE_CERT_MESSAGE = (
-    "Custom paths hold a single certificate: select only one for this server"
-)
+# Один сертификат на одном сервере: настройки раскатки и сам сертификат
+DeployItem = tuple[ServerWildcardCertificate, WildcardCertificate]
+
+
+class DeployPathConflictError(Exception):
+    """Два сертификата раскатывались бы на сервере в одни и те же файлы."""
+
+    def __init__(self, server: str, domain: str):
+        super().__init__(f"{server}: files are already used by {domain}")
+        self.server = server
+        self.domain = domain
 
 
 def wildcard_covers_domain(base_domain: str, domain: str) -> bool:
@@ -66,42 +77,48 @@ def wildcard_covers_domain(base_domain: str, domain: str) -> bool:
     return domain.endswith(suffix) and "." not in domain[: -len(suffix)]
 
 
-def uses_custom_paths(server: Server) -> bool:
-    return bool(
-        server.wildcard_ssl_custom_path_enabled
-        and server.wildcard_ssl_custom_fullchain_path
-        and server.wildcard_ssl_custom_privkey_path
-    )
+def uses_custom_paths(link: ServerWildcardCertificate) -> bool:
+    return bool(link.custom_path_enabled and link.custom_fullchain_path and link.custom_privkey_path)
 
 
-def deploy_target(server: Server, cert: WildcardCertificate) -> dict:
+def deploy_target(link: ServerWildcardCertificate, cert: WildcardCertificate) -> dict:
     """Куда на сервере ложится сертификат — поля запроса к ноде."""
-    if uses_custom_paths(server):
+    if uses_custom_paths(link):
         return {
-            "custom_fullchain_path": server.wildcard_ssl_custom_fullchain_path,
-            "custom_privkey_path": server.wildcard_ssl_custom_privkey_path,
+            "custom_fullchain_path": link.custom_fullchain_path,
+            "custom_privkey_path": link.custom_privkey_path,
         }
-    base_path = server.wildcard_ssl_deploy_path or DEFAULT_DEPLOY_PATH
+    base_path = link.deploy_path or DEFAULT_DEPLOY_PATH
     target = {"deploy_path": f"{base_path.rstrip('/')}/{cert.base_domain}"}
-    if server.wildcard_ssl_fullchain_name:
-        target["fullchain_filename"] = server.wildcard_ssl_fullchain_name
-    if server.wildcard_ssl_privkey_name:
-        target["privkey_filename"] = server.wildcard_ssl_privkey_name
+    if link.fullchain_name:
+        target["fullchain_filename"] = link.fullchain_name
+    if link.privkey_name:
+        target["privkey_filename"] = link.privkey_name
     return target
 
 
-def deployment_fingerprint(server: Server, certs: list[WildcardCertificate]) -> str:
-    """Отпечаток того, что раскатка кладёт на сервер: цепочки, пути и reload-команда.
+def target_files(link: ServerWildcardCertificate, cert: WildcardCertificate) -> set[str]:
+    target = deploy_target(link, cert)
+    if "deploy_path" in target:
+        paths = (
+            f"{target['deploy_path']}/{target.get('fullchain_filename', DEFAULT_FULLCHAIN_NAME)}",
+            f"{target['deploy_path']}/{target.get('privkey_filename', DEFAULT_PRIVKEY_NAME)}",
+        )
+    else:
+        paths = target.values()
+    return {posixpath.normpath(path.strip()) for path in paths}
 
-    Продление сертификата и смена настроек сервера дают другой отпечаток — по
-    расхождению с сохранённым сверка понимает, что сервер надо раскатать заново.
+
+def deployment_fingerprint(link: ServerWildcardCertificate, cert: WildcardCertificate) -> str:
+    """Отпечаток того, что раскатка кладёт на сервер: цепочка, пути и reload-команда.
+
+    Продление сертификата и смена настроек раскатки дают другой отпечаток — по
+    расхождению с сохранённым сверка понимает, что сертификат надо раскатать заново.
     """
     state = {
-        "reload_command": server.wildcard_ssl_reload_cmd or "",
-        "certificates": [
-            {**deploy_target(server, cert), "fullchain_pem": cert.fullchain_pem}
-            for cert in sorted(certs, key=lambda c: c.id)
-        ],
+        "reload_command": link.reload_cmd or "",
+        # Список из одного сертификата: от формы зависят отпечатки, уже сохранённые в базах
+        "certificates": [{**deploy_target(link, cert), "fullchain_pem": cert.fullchain_pem}],
     }
     return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
 
@@ -119,47 +136,70 @@ def certificate_expired(cert: WildcardCertificate, now: datetime) -> bool:
 class ReconcileState:
     offline_threshold: int
     alerts: Optional[AlertSettings]
-    # id сервера → отпечаток, раскатка которого уже падала
-    failed: dict[int, str]
+    cert_ids: list[int]
+    # (id сервера, отпечаток) раскаток, которые уже падали
+    failed: set[tuple[int, str]]
 
 
-async def linked_certificates(db, server_ids: list[int]) -> dict[int, list[WildcardCertificate]]:
-    """Закреплённые за серверами сертификаты: server_id → список в порядке выпуска."""
-    if not server_ids:
-        return {}
-    # Связи и сертификаты отдельными запросами: JOIN тянул бы PEM на каждую пару
-    # сервер–сертификат, на сотнях нод это мегабайты одинаковых строк
-    links = (await db.execute(
-        select(ServerWildcardCertificate.server_id, ServerWildcardCertificate.certificate_id)
-        .where(ServerWildcardCertificate.server_id.in_(server_ids))
-        .order_by(ServerWildcardCertificate.certificate_id)
-    )).all()
-    if not links:
-        return {}
-    certs = {
-        c.id: c for c in (await db.execute(
-            select(WildcardCertificate).where(WildcardCertificate.id.in_({cert_id for _, cert_id in links}))
-        )).scalars().all()
-    }
-    by_server: dict[int, list[WildcardCertificate]] = defaultdict(list)
-    for server_id, cert_id in links:
-        by_server[server_id].append(certs[cert_id])
-    return by_server
-
-
-async def replace_certificate_links(db, server_ids: list[int], cert_ids: list[int]) -> None:
-    """Задать серверам ровно этот набор сертификатов (несуществующие id пропускаются)."""
-    known = list((await db.execute(
-        select(WildcardCertificate.id).where(WildcardCertificate.id.in_(cert_ids))
-    )).scalars().all()) if cert_ids else []
+async def save_server_configs(db, cert_id: int, server_ids: list[int], changes: dict) -> None:
+    """Изменить настройки раскатки сертификата на серверах; незаданные поля остаются прежними."""
     await db.execute(
-        delete(ServerWildcardCertificate).where(ServerWildcardCertificate.server_id.in_(server_ids))
+        insert(ServerWildcardCertificate)
+        .values([{"server_id": server_id, "certificate_id": cert_id, **changes} for server_id in server_ids])
+        .on_conflict_do_update(index_elements=["server_id", "certificate_id"], set_=changes)
     )
-    if known:
-        await db.execute(
-            insert(ServerWildcardCertificate),
-            [{"server_id": s, "certificate_id": c} for s in server_ids for c in known],
+    await _refuse_shared_files(db, cert_id, server_ids)
+
+
+async def _refuse_shared_files(db, cert_id: int, server_ids: list[int]) -> None:
+    """Включённые сертификаты сервера не должны писать в одни файлы: при каждом
+    продлении они сменяли бы друг друга."""
+    links = (await db.execute(
+        select(ServerWildcardCertificate).where(
+            ServerWildcardCertificate.server_id.in_(server_ids),
+            ServerWildcardCertificate.enabled == True,
         )
+    )).scalars().all()
+    certs = {c.id: c for c in (await db.execute(select(WildcardCertificate))).scalars().all()}
+    own = {
+        link.server_id: target_files(link, certs[cert_id])
+        for link in links if link.certificate_id == cert_id
+    }
+    for link in links:
+        other = certs[link.certificate_id]
+        if other.id == cert_id or not own.get(link.server_id, set()) & target_files(link, other):
+            continue
+        server_name = (await db.execute(
+            select(Server.name).where(Server.id == link.server_id)
+        )).scalar_one()
+        raise DeployPathConflictError(server_name, other.domain)
+
+
+async def copy_server_configs(db, source_id: int, target_id: int) -> int:
+    """Заменить серверы сертификата копией серверов другого. Возвращает их число."""
+    await db.execute(
+        delete(ServerWildcardCertificate).where(ServerWildcardCertificate.certificate_id == target_id)
+    )
+    source = (await db.execute(
+        select(ServerWildcardCertificate).where(ServerWildcardCertificate.certificate_id == source_id)
+    )).scalars().all()
+    for link in source:
+        # Свои пути заняты исходным сертификатом — копия ждёт выключенной, пока ей не дадут другие
+        path_taken = uses_custom_paths(link)
+        db.add(ServerWildcardCertificate(
+            server_id=link.server_id,
+            certificate_id=target_id,
+            enabled=link.enabled and not path_taken,
+            deploy_path=link.deploy_path,
+            reload_cmd=link.reload_cmd,
+            fullchain_name=link.fullchain_name,
+            privkey_name=link.privkey_name,
+            custom_path_enabled=link.custom_path_enabled and not path_taken,
+            custom_fullchain_path=link.custom_fullchain_path,
+            custom_privkey_path=link.custom_privkey_path,
+        ))
+    return len(source)
+
 
 # Статус выпуска/продления (in-memory, для polling)
 _issue_status = {
@@ -218,7 +258,10 @@ class WildcardSSLManager:
 
     # ─── Issue ───
 
-    async def issue_certificate(self, base_domain: str, email: str, cf_token: str) -> tuple[bool, str]:
+    async def issue_certificate(
+        self, base_domain: str, settings: dict, copy_servers_from: Optional[int] = None
+    ) -> tuple[bool, str]:
+        """settings — поля WildcardCertificate: токен, почта и автопродление."""
         _issue_status["in_progress"] = True
         _issue_status["last_error"] = None
         _issue_status["output"] = None
@@ -226,7 +269,9 @@ class WildcardSSLManager:
         _issue_status["completed_at"] = None
 
         try:
-            result = await self._run_certbot(base_domain, email, cf_token, force_renewal=False)
+            result = await self._run_certbot(
+                base_domain, settings["email"], settings["cloudflare_api_token"], force_renewal=False
+            )
             if not result[0]:
                 _issue_status["last_result"] = "failed"
                 _issue_status["last_error"] = result[1]
@@ -239,20 +284,25 @@ class WildcardSSLManager:
                 return False, "Certificate files not found after issuance"
 
             async with async_session() as db:
-                # Повторный выпуск домена обновляет запись на месте: id и закреплённые
-                # за сертификатом серверы сохраняются. Новый сертификат ни за кем не
-                # закрепляется — серверы для него выбирает пользователь
+                # Повторный выпуск домена обновляет запись на месте: id и настроенные
+                # для сертификата серверы сохраняются
                 cert = (await db.execute(
                     select(WildcardCertificate).where(WildcardCertificate.base_domain == base_domain)
                 )).scalars().first()
-                if cert is None:
+                is_new = cert is None
+                if is_new:
                     cert = WildcardCertificate(domain=f"*.{base_domain}", base_domain=base_domain)
                     db.add(cert)
+                for field, value in settings.items():
+                    setattr(cert, field, value)
                 cert.fullchain_pem = fullchain
                 cert.privkey_pem = privkey
                 cert.expiry_date = expiry
                 cert.issued_at = datetime.now(timezone.utc)
                 cert.last_renewed = None
+                if is_new and copy_servers_from is not None:
+                    await db.flush()
+                    await copy_server_configs(db, copy_servers_from, cert.id)
                 await db.commit()
 
             _issue_status["last_result"] = "success"
@@ -280,9 +330,7 @@ class WildcardSSLManager:
             if not cert:
                 return False, "Certificate not found"
 
-            cf_token = await self._get_setting(db, "wildcard_cloudflare_api_token")
-            email = await self._get_setting(db, "wildcard_email")
-            if not cf_token:
+            if not cert.cloudflare_api_token:
                 return False, "Cloudflare API token not configured"
 
             old_expiry = cert.expiry_date
@@ -296,7 +344,8 @@ class WildcardSSLManager:
             cert_name = lineage[0] if lineage else cert.base_domain
 
             result = await self._run_certbot(
-                cert.base_domain, email or "", cf_token, force_renewal=True, cert_name=cert_name
+                cert.base_domain, cert.email or "", cert.cloudflare_api_token,
+                force_renewal=True, cert_name=cert_name,
             )
             if not result[0]:
                 return result
@@ -331,46 +380,48 @@ class WildcardSSLManager:
 
     # ─── Deploy ───
 
-    async def deploy_to_server(self, server_id: int) -> dict:
-        async with async_session() as db:
-            server = (await db.execute(
-                select(Server).where(Server.id == server_id)
-            )).scalar_one_or_none()
-            if not server:
-                return {"success": False, "message": "Server not found", "server_id": server_id}
-
-            if not server_allows(server, Capability.SSL, write=True):
-                return {"success": False, "message": "Node restricts SSL section",
-                        "server_id": server.id, "server_name": server.name}
-
-            linked = (await linked_certificates(db, [server.id])).get(server.id, [])
-
-        return await self.deploy_to_node(server, linked)
-
     async def get_deploy_targets(
-        self, server_ids: Optional[list[int]] = None, cert_id: Optional[int] = None
-    ) -> list[tuple[Server, list[WildcardCertificate]]]:
-        """Серверы для раскатки и закреплённые за каждым сертификаты.
+        self, cert_ids: list[int], server_ids: Optional[list[int]] = None
+    ) -> list[tuple[Server, list[DeployItem]]]:
+        """Серверы и то, что на каждый из них раскатать.
 
-        server_ids — явный выбор (он и есть согласие, wildcard_ssl_enabled не нужен),
-        None — все включённые. cert_id оставляет только серверы с этим сертификатом.
+        server_ids — явный выбор (он и есть согласие, включать сервер у сертификата не нужно),
+        None — все, где сертификат включён.
         """
         async with async_session() as db:
-            query = select(Server).where(Server.is_active == True)
+            certs = (await db.execute(
+                select(WildcardCertificate)
+                .where(WildcardCertificate.id.in_(cert_ids)).order_by(WildcardCertificate.id)
+            )).scalars().all()
+            query = select(ServerWildcardCertificate).where(
+                ServerWildcardCertificate.certificate_id.in_(cert_ids)
+            )
             if server_ids is None:
-                query = query.where(Server.wildcard_ssl_enabled == True)
-            else:
-                query = query.where(Server.id.in_(server_ids))
-            servers = [
-                s for s in (await db.execute(query.order_by(Server.position))).scalars().all()
-                if server_allows(s, Capability.SSL, write=True)
-            ]
-            linked = await linked_certificates(db, [s.id for s in servers])
+                query = query.where(ServerWildcardCertificate.enabled == True)
+            links = {
+                (link.server_id, link.certificate_id): link
+                for link in (await db.execute(query)).scalars().all()
+            }
+            wanted = {server_id for server_id, _ in links} if server_ids is None else server_ids
+            servers = (await db.execute(
+                select(Server).where(Server.is_active == True, Server.id.in_(wanted)).order_by(Server.position)
+            )).scalars().all()
 
-        targets = [(s, linked.get(s.id, [])) for s in servers]
-        if cert_id is None:
-            return targets
-        return [(s, certs) for s, certs in targets if any(c.id == cert_id for c in certs)]
+        targets = []
+        for server in servers:
+            if not server_allows(server, Capability.SSL, write=True):
+                continue
+            items = []
+            for cert in certs:
+                link = links.get((server.id, cert.id))
+                if link is None and server_ids is not None:
+                    # Сервер ещё не настраивали — раскатка с путями и именами по умолчанию
+                    link = ServerWildcardCertificate(server_id=server.id, certificate_id=cert.id)
+                if link is not None:
+                    items.append((link, cert))
+            if items:
+                targets.append((server, items))
+        return targets
 
     async def reconcile_deployments(self, retry_failed: bool = False) -> None:
         """Довезти сертификаты на включённые серверы, где лежит не то, что должно.
@@ -384,48 +435,56 @@ class WildcardSSLManager:
             return
 
         now = datetime.now(timezone.utc)
-        still_failed: dict[int, str] = {}
-        queue: list[tuple[Server, list[WildcardCertificate], str]] = []
+        still_failed: set[tuple[int, str]] = set()
+        queue: list[tuple[Server, list[DeployItem]]] = []
         offline = 0
-        for server, linked in await self.get_deploy_targets():
-            certs = [c for c in linked if not certificate_expired(c, now)]
-            if not certs:
-                continue
-            fingerprint = deployment_fingerprint(server, certs)
-            if server.wildcard_ssl_deployed_fingerprint == fingerprint:
-                continue
-            if state.failed.get(server.id) == fingerprint:
-                still_failed[server.id] = fingerprint
-                if not retry_failed:
+        for server, items in await self.get_deploy_targets(state.cert_ids):
+            diverged = []
+            for link, cert in items:
+                fingerprint = deployment_fingerprint(link, cert)
+                if certificate_expired(cert, now) or link.deployed_fingerprint == fingerprint:
                     continue
+                if (server.id, fingerprint) in state.failed:
+                    still_failed.add((server.id, fingerprint))
+                    if not retry_failed:
+                        continue
+                diverged.append((link, cert))
+            if not diverged:
+                continue
             if resolve_status(server, state.offline_threshold) != "online":
                 offline += 1
                 continue
-            queue.append((server, certs, fingerprint))
+            queue.append((server, diverged))
 
         # Bounded fan-out: на сотнях нод не открываем разом сотни TLS-соединений.
         semaphore = asyncio.Semaphore(DEPLOY_CONCURRENCY)
 
-        async def deploy(server: Server, certs: list[WildcardCertificate]) -> dict:
+        async def deploy(server: Server, items: list[DeployItem]) -> dict:
             async with semaphore:
                 try:
-                    return await self.deploy_to_node(server, certs)
+                    return await self.deploy_to_node(server, items)
                 except Exception as e:  # noqa: BLE001 — одна нода не должна срывать проход по остальным
                     return {
                         "server_id": server.id, "server_name": server.name,
                         "success": False, "message": str(e) or type(e).__name__,
+                        "failed_certificate_ids": [cert.id for _, cert in items],
                     }
 
-        results = await asyncio.gather(*(deploy(server, certs) for server, certs, _ in queue))
+        results = await asyncio.gather(*(deploy(server, items) for server, items in queue))
 
         new_failures: list[dict] = []
-        for (server, certs, fingerprint), result in zip(queue, results):
-            if result["success"]:
-                still_failed.pop(server.id, None)
-                continue
-            if server.id not in still_failed:
-                new_failures.append({**result, "domains": ", ".join(c.domain for c in certs)})
-            still_failed[server.id] = fingerprint
+        for (server, items), result in zip(queue, results):
+            new_domains = []
+            for link, cert in items:
+                key = (server.id, deployment_fingerprint(link, cert))
+                if cert.id not in result["failed_certificate_ids"]:
+                    still_failed.discard(key)
+                    continue
+                if key not in still_failed:
+                    new_domains.append(cert.domain)
+                still_failed.add(key)
+            if new_domains:
+                new_failures.append({**result, "domains": ", ".join(new_domains)})
 
         if still_failed != state.failed:
             await self._save_failed_deploys(still_failed)
@@ -445,38 +504,42 @@ class WildcardSSLManager:
             )
 
     async def _load_reconcile_state(self) -> Optional[ReconcileState]:
-        """None — автопродление выключено: без него панель сама ничего не раскатывает."""
+        """None — автопродление выключено у всех: без него панель сама ничего не раскатывает."""
         async with async_session() as db:
-            if await self._get_setting(db, AUTO_RENEW_SETTING) != "true":
+            cert_ids = list((await db.execute(
+                select(WildcardCertificate.id).where(WildcardCertificate.auto_renew == True)
+            )).scalars().all())
+            if not cert_ids:
                 return None
             return ReconcileState(
                 offline_threshold=await get_offline_threshold(db),
                 alerts=(await db.execute(select(AlertSettings).limit(1))).scalar_one_or_none(),
+                cert_ids=cert_ids,
                 failed=self._parse_failed_deploys(await self._get_setting(db, FAILED_DEPLOYS_SETTING)),
             )
 
     @staticmethod
-    def _parse_failed_deploys(raw: Optional[str]) -> dict[int, str]:
+    def _parse_failed_deploys(raw: Optional[str]) -> set[tuple[int, str]]:
         try:
             stored = json.loads(raw or "{}")
             return {
-                int(server_id): fingerprint
+                (int(server_id), fingerprint)
                 for fingerprint, server_ids in stored.items()
                 for server_id in server_ids
             }
         except (ValueError, AttributeError, TypeError):
-            return {}
+            return set()
 
     @staticmethod
-    def _dump_failed_deploys(failed: dict[int, str]) -> str:
+    def _dump_failed_deploys(failed: set[tuple[int, str]]) -> str:
         # Ключом — отпечаток: у серверов с одинаковыми настройками он общий, и значение
         # не растёт на 64 символа с каждой нодой (его целиком отдаёт GET /api/settings)
         by_fingerprint: dict[str, list[int]] = defaultdict(list)
-        for server_id, fingerprint in failed.items():
+        for server_id, fingerprint in sorted(failed):
             by_fingerprint[fingerprint].append(server_id)
         return json.dumps(by_fingerprint)
 
-    async def _save_failed_deploys(self, failed: dict[int, str]) -> None:
+    async def _save_failed_deploys(self, failed: set[tuple[int, str]]) -> None:
         value = self._dump_failed_deploys(failed)
         async with async_session() as db:
             row = (await db.execute(
@@ -489,61 +552,64 @@ class WildcardSSLManager:
             await db.commit()
 
     @staticmethod
-    async def _remember_deployed(server_id: int, fingerprint: str) -> None:
+    async def _remember_deployed(server_id: int, cert_id: int, fingerprint: str) -> None:
         try:
             async with async_session() as db:
                 await db.execute(
-                    update(Server).where(Server.id == server_id)
-                    .values(wildcard_ssl_deployed_fingerprint=fingerprint)
+                    update(ServerWildcardCertificate).where(
+                        ServerWildcardCertificate.server_id == server_id,
+                        ServerWildcardCertificate.certificate_id == cert_id,
+                    ).values(deployed_fingerprint=fingerprint)
                 )
                 await db.commit()
         except (SQLAlchemyError, OSError) as e:
             # Сертификат уже на ноде: без этой записи сверка лишь раскатает его ещё раз
             logger.error(f"Failed to store deployed wildcard fingerprint for server {server_id}: {e}")
 
-    async def deploy_to_node(
-        self, server: Server, linked: list[WildcardCertificate], cert_id: Optional[int] = None
-    ) -> dict:
-        """Раскатать закреплённые за сервером сертификаты, cert_id — только один из них."""
-        result = {"server_id": server.id, "server_name": server.name}
-        if not linked:
-            return {**result, "success": False, "message": NO_CERTIFICATES_MESSAGE}
-        # Свои пути — одна пара файлов на сервер: второй сертификат затирал бы первый,
-        # и при каждом продлении они сменяли бы друг друга
-        if len(linked) > 1 and uses_custom_paths(server):
-            return {**result, "success": False, "message": CUSTOM_PATHS_SINGLE_CERT_MESSAGE}
+    async def deploy_to_node(self, server: Server, items: list[DeployItem]) -> dict:
+        """Раскатать сертификаты на сервер. Не вышло вместе — каждый раскатывается отдельно:
+        один сломанный не должен оставлять остальные без обновления."""
+        error, reload_result = await self._deploy_together(server, items)
+        errors = {cert.id: error for _, cert in items} if error else {}
+        if error and len(items) > 1:
+            errors = {}
+            for item in items:
+                error, reload_result = await self._deploy_together(server, [item])
+                if error:
+                    errors[item[1].id] = f"{item[1].domain}: {error}"
+        return {
+            "server_id": server.id,
+            "server_name": server.name,
+            "success": not errors,
+            "message": "; ".join(errors.values()) or f"Deployed {', '.join(cert.domain for _, cert in items)}",
+            "reload_result": reload_result,
+            "failed_certificate_ids": list(errors),
+        }
 
-        certs = [c for c in linked if cert_id is None or c.id == cert_id]
-        reload_command = server.wildcard_ssl_reload_cmd or ""
+    async def _deploy_together(self, server: Server, items: list[DeployItem]) -> tuple[str, Optional[dict]]:
+        """Возвращает текст ошибки (пустой — всё на месте) и результат reload-команды."""
+        commands = [link.reload_cmd or "" for link, _ in items]
         reload_result = None
-        message = ""
-        for index, cert in enumerate(certs):
-            # Службу перечитываем один раз — после того как легли файлы всех сертификатов
-            is_last = index == len(certs) - 1
+        for index, (link, cert) in enumerate(items):
+            # Службу перечитываем один раз — когда легли файлы всех сертификатов с этой командой
+            is_last = commands[index] not in commands[index + 1:]
             ok, message, reload_result = await self._push_certificate(
-                server, cert, reload_command if is_last else ""
+                server, link, cert, commands[index] if is_last else ""
             )
             if not ok:
-                if len(certs) > 1:
-                    message = f"{cert.domain}: {message}"
-                return {**result, "success": False, "message": message, "reload_result": reload_result}
-
-        if len(certs) > 1:
-            message = f"Deployed {', '.join(c.domain for c in certs)}"
-        # Отпечаток описывает весь набор сервера: раскатка одного сертификата из
-        # нескольких не подтверждает, что остальные на месте
-        if len(certs) == len(linked):
-            await self._remember_deployed(server.id, deployment_fingerprint(server, linked))
-        return {**result, "success": True, "message": message, "reload_result": reload_result}
+                return message or "Unknown error", reload_result
+        for link, cert in items:
+            await self._remember_deployed(server.id, cert.id, deployment_fingerprint(link, cert))
+        return "", reload_result
 
     async def _push_certificate(
-        self, server: Server, cert: WildcardCertificate, reload_command: str
+        self, server: Server, link: ServerWildcardCertificate, cert: WildcardCertificate, reload_command: str
     ) -> tuple[bool, str, Optional[dict]]:
         payload = {
             "fullchain_pem": cert.fullchain_pem,
             "privkey_pem": cert.privkey_pem,
             "reload_command": reload_command,
-            **deploy_target(server, cert),
+            **deploy_target(link, cert),
         }
 
         try:
@@ -695,13 +761,6 @@ class WildcardSSLManager:
 
     async def _check_and_renew(self):
         async with async_session() as db:
-            enabled = await self._get_setting(db, AUTO_RENEW_SETTING)
-            if enabled != "true":
-                return
-
-            days_before_str = await self._get_setting(db, "wildcard_renew_days_before")
-            days_before = int(days_before_str) if days_before_str else 30
-
             certs = (await db.execute(
                 select(WildcardCertificate).where(WildcardCertificate.auto_renew == True)
             )).scalars().all()
@@ -712,7 +771,7 @@ class WildcardSSLManager:
                 if not cert.expiry_date:
                     continue
                 days_left = (cert.expiry_date - now).days
-                if days_left > days_before:
+                if days_left > cert.renew_days_before:
                     continue
 
                 # Раскатывает продлённый сертификат сверка — она идёт следом в том же проходе

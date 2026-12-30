@@ -3077,7 +3077,19 @@ export interface WildcardCertificate {
   expired: boolean
   issued_at: string | null
   last_renewed: string | null
+  // Замаскированный: в открытом виде токен отдаёт getCertificateToken
+  cloudflare_api_token: string
+  cloudflare_api_token_set: boolean
+  email: string
   auto_renew: boolean
+  renew_days_before: number
+}
+
+export interface WildcardCertificateSettings {
+  cloudflare_api_token?: string
+  email: string
+  auto_renew: boolean
+  renew_days_before: number
 }
 
 export interface WildcardCertificateMaterial {
@@ -3090,29 +3102,24 @@ export interface WildcardCertificateMaterial {
 }
 
 export interface WildcardSSLSettings {
-  cloudflare_api_token: string
-  cloudflare_api_token_set: boolean
-  email: string
-  auto_renew_enabled: boolean
-  renew_days_before: number
   use_for_panel: boolean
   panel_domain: string
 }
 
+// Настройки раскатки одного сертификата на один сервер
 export interface WildcardServerConfig {
   server_id: number
   server_name: string
   server_url: string
   folder: string | null
-  wildcard_ssl_enabled: boolean
-  wildcard_ssl_deploy_path: string
-  wildcard_ssl_reload_cmd: string
-  wildcard_ssl_fullchain_name: string
-  wildcard_ssl_privkey_name: string
-  wildcard_ssl_custom_path_enabled: boolean
-  wildcard_ssl_custom_fullchain_path: string
-  wildcard_ssl_custom_privkey_path: string
-  wildcard_ssl_cert_ids: number[]
+  enabled: boolean
+  deploy_path: string
+  reload_cmd: string
+  fullchain_name: string
+  privkey_name: string
+  custom_path_enabled: boolean
+  custom_fullchain_path: string
+  custom_privkey_path: string
 }
 
 export interface WildcardDeployResult {
@@ -3136,13 +3143,13 @@ export interface WildcardReloadCmdPreset {
 }
 
 // Стриминговый деплой не идёт через axios — нужен полный путь с /api для fetch.
-// Тело: { server_ids: number[] | null, certificate_id?: number }
-export const WILDCARD_DEPLOY_STREAM_URL = '/api/wildcard-ssl/deploy/stream'
+// Тело: { server_ids: number[] | null }, null — все включённые серверы сертификата
+export const wildcardDeployStreamUrl = (certId: number) => `/api/wildcard-ssl/certificates/${certId}/deploy/stream`
 
 export const wildcardSSLApi = {
   getCertificates: () =>
     api.get<{ certificates: WildcardCertificate[] }>('/wildcard-ssl/certificates'),
-  issueCertificate: (data: { domain: string; email?: string }) =>
+  issueCertificate: (data: WildcardCertificateSettings & { domain: string; copy_servers_from?: number | null }) =>
     api.post<{ success: boolean; message: string }>('/wildcard-ssl/certificates/issue', data),
   getIssueStatus: () =>
     api.get<{ in_progress: boolean; last_result: string | null; last_error: string | null; output: string | null }>('/wildcard-ssl/issue-status'),
@@ -3152,20 +3159,20 @@ export const wildcardSSLApi = {
     api.get<WildcardCertificateMaterial>(`/wildcard-ssl/certificates/${id}/pem`),
   deleteCertificate: (id: number) =>
     api.delete(`/wildcard-ssl/certificates/${id}`),
-  deployToServer: (serverId: number) =>
-    api.post<WildcardDeployResult>(`/wildcard-ssl/deploy/${serverId}`),
+  getCertificateToken: (id: number) =>
+    api.get<{ cloudflare_api_token: string }>(`/wildcard-ssl/certificates/${id}/token`),
+  updateCertificateSettings: (id: number, data: WildcardCertificateSettings) =>
+    api.put<{ success: boolean }>(`/wildcard-ssl/certificates/${id}/settings`, data),
+  getServers: (certId: number) =>
+    api.get<{ servers: WildcardServerConfig[] }>(`/wildcard-ssl/certificates/${certId}/servers`),
+  updateServers: (certId: number, data: { server_ids: number[] } & WildcardServerConfigPatch) =>
+    api.put<{ success: boolean; updated: number }>(`/wildcard-ssl/certificates/${certId}/servers`, data),
+  copyServers: (certId: number, sourceId: number) =>
+    api.post<{ success: boolean; copied: number }>(`/wildcard-ssl/certificates/${certId}/copy-servers`, { source_id: sourceId }),
   getSettings: () =>
     api.get<WildcardSSLSettings>('/wildcard-ssl/settings'),
-  getTokenRaw: () =>
-    api.get<{ cloudflare_api_token: string }>('/wildcard-ssl/settings/token'),
-  updateSettings: (data: Partial<WildcardSSLSettings>) =>
-    api.put<{ success: boolean; panel_deploy?: { success: boolean; message: string } | null }>('/wildcard-ssl/settings', data),
-  getServers: () =>
-    api.get<{ servers: WildcardServerConfig[] }>('/wildcard-ssl/servers'),
-  updateServer: (serverId: number, data: Partial<WildcardServerConfig>) =>
-    api.put(`/wildcard-ssl/servers/${serverId}`, data),
-  updateServersBulk: (data: { server_ids: number[] } & WildcardServerConfigPatch) =>
-    api.put<{ success: boolean; updated: number }>('/wildcard-ssl/servers/bulk', data),
+  updateSettings: (data: { use_for_panel: boolean }) =>
+    api.put<{ success: boolean; panel_deploy: { success: boolean; message: string } | null }>('/wildcard-ssl/settings', data),
   getReloadCmdPresets: () =>
     api.get<{ presets: WildcardReloadCmdPreset[] }>('/wildcard-ssl/reload-cmd-presets'),
   saveReloadCmdPreset: (name: string, command: string) =>

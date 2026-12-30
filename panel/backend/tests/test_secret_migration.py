@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from sqlalchemy import Boolean, String, Text  # noqa: E402
+from sqlalchemy import Boolean, Text  # noqa: E402
 
 from app import crypto, database  # noqa: E402
 from app.database import Base, needs_encryption  # noqa: E402
@@ -27,6 +27,7 @@ NEW_SECRET_COLUMNS = [
     ("alert_settings", "telegram_bot_token"),
     ("torrent_blocker_settings", "webhook_secret"),
     ("wildcard_certificates", "privkey_pem"),
+    ("wildcard_certificates", "cloudflare_api_token"),
 ]
 
 
@@ -254,11 +255,6 @@ class NewColumnsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(host_key.type, Text)
         self.assertTrue(host_key.nullable)
 
-        fingerprint = Server.__table__.c.wildcard_ssl_deployed_fingerprint
-        self.assertIsInstance(fingerprint.type, String)
-        self.assertEqual(fingerprint.type.length, 64)
-        self.assertTrue(fingerprint.nullable)
-
         verify_tls = RemnawaveSettings.__table__.c.verify_tls
         self.assertIsInstance(verify_tls.type, Boolean)
         self.assertFalse(verify_tls.nullable)
@@ -281,22 +277,6 @@ class NewColumnsTests(unittest.IsolatedAsyncioTestCase):
         await database.run_migrations(conn)
 
         self.assertFalse([sql for sql in conn.altered if "ssh_host_key" in sql or "verify_tls" in sql])
-
-    async def test_wildcard_fingerprint_is_added_to_an_existing_database(self):
-        conn = FakeConn(schema_rows=[("id",), ("name",), ("wildcard_ssl_enabled",)])
-
-        await database._migrate_wildcard_ssl(conn)
-
-        self.assertIn(
-            'ALTER TABLE servers ADD COLUMN "wildcard_ssl_deployed_fingerprint" VARCHAR(64)', conn.altered,
-        )
-
-    async def test_wildcard_fingerprint_is_not_added_twice(self):
-        conn = FakeConn(schema_rows=[("id",), ("wildcard_ssl_deployed_fingerprint",)])
-
-        await database._migrate_wildcard_ssl(conn)
-
-        self.assertFalse([sql for sql in conn.altered if "wildcard_ssl_deployed_fingerprint" in sql])
 
 
 if __name__ == "__main__":

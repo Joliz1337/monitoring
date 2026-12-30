@@ -5,8 +5,6 @@ interface Props {
   certificates: WildcardCertificate[]
   selected: number[]
   onChange: (ids: number[]) => void
-  // Свои абсолютные пути вмещают одну пару файлов — выбор как у радиокнопок
-  single?: boolean
   disabled?: boolean
 }
 
@@ -15,7 +13,6 @@ export default function CertificateChips({
   certificates,
   selected,
   onChange,
-  single = false,
   disabled = false,
 }: Props) {
   const toggle = (id: number) => {
@@ -23,7 +20,7 @@ export default function CertificateChips({
       onChange(selected.filter(x => x !== id))
       return
     }
-    onChange(single ? [id] : certificates.map(c => c.id).filter(x => x === id || selected.includes(x)))
+    onChange(certificates.map(c => c.id).filter(x => x === id || selected.includes(x)))
   }
 
   return (

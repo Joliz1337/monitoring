@@ -53,15 +53,6 @@ NODE_READY_TIMEOUT = 180
 NODE_READY_POLL_INTERVAL = 3
 
 
-def _wildcard_cert_expired(cert) -> bool:
-    if not cert.expiry_date:
-        return True
-    expiry = cert.expiry_date
-    if expiry.tzinfo is None:
-        expiry = expiry.replace(tzinfo=timezone.utc)
-    return expiry <= datetime.now(timezone.utc)
-
-
 @dataclass
 class PostDeployOptions:
     """Постустановочные шаги, выполняемые после успешного развёртывания."""
@@ -547,7 +538,7 @@ class DeployJobManager:
         server_id: int,
         post_opts: PostDeployOptions,
     ) -> None:
-        """Включение сервера в Wildcard SSL и раскатка выбранных сертификатов.
+        """Включение сервера у выбранных wildcard-сертификатов и их раскатка.
         Best-effort: настройки сохраняются в любом случае, раскатку можно повторить
         со страницы Wildcard SSL."""
         if not post_opts.wildcard_ssl_enabled:
@@ -557,7 +548,7 @@ class DeployJobManager:
         from app.models import WildcardCertificate
         from app.services.node_capabilities import Capability, server_allows
         from app.services.wildcard_ssl import (
-            get_wildcard_ssl_manager, linked_certificates, replace_certificate_links,
+            certificate_expired, get_wildcard_ssl_manager, save_server_configs,
         )
 
         try:
@@ -566,21 +557,23 @@ class DeployJobManager:
                 server = result.scalar_one_or_none()
                 if not server:
                     return
-                server.wildcard_ssl_enabled = True
+                query = select(WildcardCertificate)
+                if post_opts.wildcard_ssl_cert_ids is not None:
+                    query = query.where(WildcardCertificate.id.in_(post_opts.wildcard_ssl_cert_ids))
+                certs = (await db.execute(query)).scalars().all()
+
+                changes = {"enabled": True}
                 if post_opts.wildcard_ssl_reload_cmd:
-                    server.wildcard_ssl_reload_cmd = post_opts.wildcard_ssl_reload_cmd
-                cert_ids = post_opts.wildcard_ssl_cert_ids
-                if cert_ids is None:
-                    cert_ids = list((await db.execute(select(WildcardCertificate.id))).scalars().all())
-                await replace_certificate_links(db, [server_id], cert_ids)
-                # Коммит до раскатки: deploy_to_node читает команду из объекта сервера
+                    changes["reload_cmd"] = post_opts.wildcard_ssl_reload_cmd
+                for cert in certs:
+                    await save_server_configs(db, cert.id, [server_id], changes)
                 await db.commit()
+            if certs:
+                self._log(job, "[panel] Сервер включён в Wildcard SSL")
 
-                linked = (await linked_certificates(db, [server_id])).get(server_id, [])
-            self._log(job, "[panel] Сервер включён в Wildcard SSL")
-
-            valid = [c for c in linked if not _wildcard_cert_expired(c)]
-            if not valid:
+            now = datetime.now(timezone.utc)
+            valid_ids = [c.id for c in certs if not certificate_expired(c, now)]
+            if not valid_ids:
                 self._log(job, "[panel] Действующего wildcard-сертификата нет — "
                                "раскатайте его позже со страницы Wildcard SSL")
                 return
@@ -588,7 +581,9 @@ class DeployJobManager:
                 self._log(job, "[panel] Нода закрыла раздел SSL — раскатка сертификата пропущена")
                 return
 
-            result = await get_wildcard_ssl_manager().deploy_to_node(server, valid)
+            manager = get_wildcard_ssl_manager()
+            [(server, items)] = await manager.get_deploy_targets(valid_ids, [server_id])
+            result = await manager.deploy_to_node(server, items)
             if result.get("success"):
                 self._log(job, "[panel] Wildcard-сертификат раскатан")
             else:

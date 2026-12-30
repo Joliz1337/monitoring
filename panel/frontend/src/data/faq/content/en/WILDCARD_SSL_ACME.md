@@ -17,7 +17,7 @@ The token needs permission to read the zone and edit its DNS records. Scope it t
 | Symptom | Cause |
 |---|---|
 | Authorisation error | The token is wrong, revoked or lacks DNS edit rights |
-| Zone not found | The domain isn't served by Cloudflare, or it's mistyped |
+| Zone not found | The domain isn't served by Cloudflare, it's mistyped, or the token has no access to its zone |
 | Validation failed | The DNS record hasn't propagated — retrying in a few minutes usually helps |
 | Rate limit reached | Let's Encrypt caps issuance per domain: wait, and don't reissue without reason |
 
