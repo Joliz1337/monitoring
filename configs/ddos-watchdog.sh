@@ -22,7 +22,7 @@ set -u
 
 # Bumped when the script logic changes — the panel compares this against what a
 # node reports and auto-reinstalls on drift, so updates roll out without clicks.
-WATCHDOG_VERSION="2.6.1"
+WATCHDOG_VERSION="2.7.0"
 
 STATE_DIR="/opt/monitoring/antiddos"
 STATE_FILE="$STATE_DIR/state.json"
@@ -220,6 +220,32 @@ detect_docker_ports() {
         }' | sort -un | grep -xF -f <(detect_client_ports)
 }
 
+# Фильтр контейнеров, который завёл администратор: в DOCKER-USER есть что-то
+# кроме одинокого RETURN — его ставят сами старые версии Docker.
+container_filter_present() {
+    iptables -S DOCKER-USER 2>/dev/null | grep '^-A ' | grep -qvxF -- '-A DOCKER-USER -j RETURN'
+}
+
+# Соединение с контейнером SYNPROXY открывает сам, через OUTPUT, и DOCKER-USER
+# такого клиента не проверяет: порт, закрытый фильтром, открылся бы всем. Поэтому
+# при фильтре порты контейнеров остаются на обычном пути, под лимитом
+# ANTIDDOS_TRANSIT.
+synproxy_ports() {
+    if container_filter_present; then
+        detect_client_ports | grep -vxF -f <(detect_docker_ports)
+    else
+        detect_client_ports
+    fi
+}
+
+# Порт контейнера уже под SYNPROXY, а фильтр появился позже
+synproxy_bypasses_filter() {
+    container_filter_present || return 1
+    iptables -t raw -S PREROUTING 2>/dev/null \
+        | sed -n 's/.*--dport \([0-9]*\) .*-j CT --notrack$/\1/p' \
+        | grep -qxF -f <(detect_docker_ports)
+}
+
 # ── ipset allowlist ─────────────────────────────────────────────────────────
 
 ensure_allow_set() {
@@ -339,8 +365,15 @@ chunk_ports() {
 port_chunks() { detect_client_ports | chunk_ports; }
 
 build_chain() {
-    local ports; ports=$(ports_csv)
+    local ports syn_ports
+    ports=$(ports_csv)
+    # Один список на SYNPROXY и notrack: порт только с notrack теряет все новые соединения
+    syn_ports=$(synproxy_ports)
+    container_filter_present \
+        && log "DOCKER-USER has its own rules — container ports stay out of SYNPROXY, rate limit only"
 
+    # notrack прошлой сборки мог остаться на портах, которых в списке уже нет
+    teardown_synproxy_raw
     ipt -N "$CHAIN"           # create (ignore "exists")
     ipt -F "$CHAIN"           # rebuild from scratch (ports may have changed)
     ipt_mangle -N "$HANDSHAKE_CHAIN"
@@ -392,7 +425,7 @@ build_chain() {
                 -m conntrack --ctstate INVALID,UNTRACKED \
                 -j SYNPROXY --sack-perm --timestamp \
                 --wscale "$SYNPROXY_WSCALE" --mss "$SYNPROXY_MSS" || synproxy_applied=0
-        done < <(port_chunks)
+        done < <(chunk_ports <<< "$syn_ports")
         if [ "$synproxy_applied" != "1" ]; then
             log "a SYNPROXY rule was rejected — falling back to hashlimit-only"
             synproxy_ok=0
@@ -429,19 +462,18 @@ build_chain() {
     #    Installing --notrack without a working SYNPROXY is itself the blackhole,
     #    so the order is inverted relative to the old code and gated on success.
     if [ "$synproxy_ok" = "1" ]; then
-        for p in $(detect_client_ports); do
+        for p in $syn_ports; do
             ipt_raw -C PREROUTING -p tcp --dport "$p" --syn -j CT --notrack \
                 || ipt_raw -A PREROUTING -p tcp --dport "$p" --syn -j CT --notrack || true
         done
-        build_synproxy_helpers
-    else
-        teardown_synproxy_raw
+        build_synproxy_helpers "$syn_ports"
     fi
 }
 
+# Порты под SYNPROXY — первым аргументом, по одному в строке
 build_synproxy_helpers() {
-    build_handshake_rules
-    build_trusted_rules
+    build_handshake_rules "$1"
+    build_trusted_rules "$1"
 }
 
 teardown_synproxy_raw() {
@@ -474,7 +506,7 @@ build_trusted_rules() {
         [ -z "$chunk" ] && continue
         ipt_raw -A "$TRUSTED_CHAIN" -p tcp -m tcp --syn -m multiport --dports "$chunk" \
             -m set --match-set "$ALLOW_SET" src -j ACCEPT
-    done < <(detect_docker_ports | chunk_ports)
+    done < <(detect_docker_ports | grep -xF -f <(printf '%s\n' "$1") | chunk_ports)
 }
 
 # SYNPROXY завершает рукопожатие с сервером собственным ACK, и его же хук
@@ -498,7 +530,7 @@ build_handshake_rules() {
             ipt_mangle -A "$HANDSHAKE_CHAIN" -j RETURN
             return 0
         fi
-    done < <(port_chunks)
+    done < <(chunk_ports <<< "$1")
 }
 
 # Транзит — соединения, пришедшие через DNAT: опубликованные порты контейнеров
@@ -653,7 +685,9 @@ safety_net_cleared() {
 # пустую цепочку с тем же именем, и по одному её существованию режим считался бы
 # целым, хотя не делает ничего.
 selfheal() {
-    chain_has_rules filter "$CHAIN" || build_chain
+    if ! chain_has_rules filter "$CHAIN" || synproxy_bypasses_filter; then
+        build_chain
+    fi
     chain_has_rules mangle "$TRANSIT_CHAIN" || build_transit_chain
     # Режим мог включить сторож прежней версии: правила SYNPROXY стоят, а
     # вспомогательных цепочек к ним ещё нет
@@ -661,7 +695,7 @@ selfheal() {
         ipt_mangle -N "$HANDSHAKE_CHAIN"
         ipt_raw -N "$TRUSTED_CHAIN"
         ipt_raw -F "$TRUSTED_CHAIN"
-        build_synproxy_helpers
+        build_synproxy_helpers "$(synproxy_ports)"
     fi
     add_jump
 }
@@ -762,6 +796,39 @@ read_listen_overflows() {
 }
 
 
+# SyncookiesSent каждого сетевого пространства, строками «pid значение». Ядро
+# ведёт счётчик отдельно для каждого контейнера: SYN-флуд по опубликованному
+# порту в счётчике хоста не виден. pid 1 — сам хост.
+read_syncookies() {
+    local pid files=""
+    while read -r _ pid; do
+        [[ $pid =~ ^[0-9]+$ ]] && files="$files /proc/$pid/net/netstat"
+    done < <(lsns -rn -t net -o NS,PID 2>/dev/null)
+    grep -H '^TcpExt:' ${files:-/proc/1/net/netstat} 2>/dev/null | awk '
+        { sub(/\/net\/netstat:.*/, "", $1); sub(/.*\//, "", $1) }
+        $1 != pid { pid = $1; col = 0; for (i = 2; i <= NF; i++) if ($i == "SyncookiesSent") col = i; next }
+        col { print pid, $col }'
+}
+
+# Прирост за цикл: «всего из_них_в_контейнерах». Разность берётся по каждому
+# пространству отдельно: контейнер, пропущенный одним замером, вернулся бы в
+# общую сумму всем накопленным счётчиком и выглядел бы флудом.
+syncookies_delta() {
+    local prev_file="$RUN_DIR/syncookies" cur prev
+    cur=$(read_syncookies)
+    prev=$(cat "$prev_file" 2>/dev/null)
+    printf '%s\n' "$cur" > "$prev_file" 2>/dev/null || true
+
+    printf '%s\n===\n%s\n' "$prev" "$cur" | awk '
+        /^===$/ { second = 1; next }
+        !second { if (NF == 2) sent[$1] = $2; next }
+        ($1 in sent) && $2 > sent[$1] {
+            all += $2 - sent[$1]
+            if ($1 != 1) inside += $2 - sent[$1]
+        }
+        END { print all + 0, inside + 0 }'
+}
+
 # Busiest single CPU in softirq. On a multi-queue NIC one pegged core is the
 # early symptom long before the aggregate moves, and the aggregate is the only
 # thing the old code looked at.
@@ -816,19 +883,13 @@ sample_signals() {
         SIG_REASON="${SIG_REASON:+$SIG_REASON, }conntrack ${fill}%"
     fi
 
-    # SyncookiesSent delta (active SYN flood). /proc/net/netstat has a TcpExt
-    # header row (names) followed by a values row — find the column in the
-    # header, read that field from the values row.
-    local cur_sc prev_sc dsc
-    cur_sc=$(awk '/^TcpExt:/ { if (!hdr) { for(i=1;i<=NF;i++) if($i=="SyncookiesSent") col=i; hdr=1 } else if (col) { print $col+0; exit } }' /proc/net/netstat 2>/dev/null)
-    [ -n "$cur_sc" ] || cur_sc=0
-    prev_sc=$(read_prev syncookies)
-    save_prev syncookies "$cur_sc"
-    dsc=$(( cur_sc - prev_sc ))
-    [ "$dsc" -lt 0 ] && dsc=0
-    if [ "$dsc" -ge "$SYNCOOKIE_DELTA" ] 2>/dev/null; then
+    # SyncookiesSent delta (active SYN flood) — host and containers
+    local dsc dsc_inside
+    read -r dsc dsc_inside < <(syncookies_delta)
+    if [ "${dsc:-0}" -ge "$SYNCOOKIE_DELTA" ] 2>/dev/null; then
         SIG_STRONG=1
         SIG_REASON="${SIG_REASON:+$SIG_REASON, }syncookies +${dsc}/cycle"
+        [ "$dsc_inside" -gt 0 ] && SIG_REASON="$SIG_REASON (containers +${dsc_inside})"
     fi
 
     # pps + avg packet size (flood of tiny packets). /proc/net/dev rows are
@@ -1112,6 +1173,11 @@ do_self_test() {
         ok=1
     elif [ -n "$syn_line" ] && [ "${raw_count:-0}" -eq 0 ]; then
         echo "self-test: WARN  SYNPROXY present but no raw --notrack rules"
+    fi
+
+    if synproxy_bypasses_filter; then
+        echo "self-test: FAIL  a container port is under SYNPROXY — DOCKER-USER rules are bypassed"
+        ok=1
     fi
 
     if [ "$(sysctl -n net.ipv4.tcp_timestamps 2>/dev/null || echo 0)" != "1" ] \
